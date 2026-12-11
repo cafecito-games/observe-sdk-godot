@@ -59,29 +59,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
-            cmake \
-            ninja-build
+            python3 \
+            scons
 
       - name: Fetch pinned doctest
         run: ./scripts/fetch-deps.sh doctest
 
       - name: Build and test core-debug
         run: |
-          cmake --preset core-debug
-          cmake --build --preset core-debug
-          ctest --test-dir build/core-debug --output-on-failure
+          scons tests_only=yes -j"$(nproc)"
+          ./scripts/run-cpp-tests.sh build/core-debug/bin
 
       - name: Build and test core-asan
         run: |
-          cmake --preset core-asan
-          cmake --build --preset core-asan
-          ctest --test-dir build/core-asan --output-on-failure
+          scons tests_only=yes use_asan=yes -j"$(nproc)"
+          ./scripts/run-cpp-tests.sh build/core-asan/bin
 
       - name: Build and test core-tsan
         run: |
-          cmake --preset core-tsan
-          cmake --build --preset core-tsan
-          ctest --test-dir build/core-tsan --output-on-failure
+          scons tests_only=yes use_tsan=yes -j"$(nproc)"
+          ./scripts/run-cpp-tests.sh build/core-tsan/bin
 
   linux-build-headless:
     name: Linux x86_64 Build & Headless
@@ -96,12 +93,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             binutils \
             build-essential \
-            cmake \
             file \
             libcurl4-openssl-dev \
-            ninja-build \
             pkg-config \
             python3 \
+            scons \
             unzip
 
       - name: Cache verified dependency downloads
@@ -123,23 +119,18 @@ jobs:
           ./scripts/dump-extension-api.sh \
             --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
 
-      - name: Build linux-x86_64-debug
+      - name: Build linux-x86_64 template_debug
         run: |
-          cmake --preset linux-x86_64-debug
-          cmake --build --preset linux-x86_64-debug
-          if [ -f build/linux-x86_64-debug/CTestTestfile.cmake ]; then
-            ctest --test-dir build/linux-x86_64-debug --output-on-failure
-          fi
+          scons platform=linux arch=x86_64 target=template_debug -j"$(nproc)"
 
-      - name: Build linux-x86_64-relwithdebinfo
+      - name: Build linux-x86_64 template_release
         run: |
-          cmake --preset linux-x86_64-relwithdebinfo
-          cmake --build --preset linux-x86_64-relwithdebinfo
+          scons platform=linux arch=x86_64 target=template_release debug_symbols=yes optimize=speed_trace -j"$(nproc)"
 
       - name: Inspect built Linux x86_64 ELF libraries
         run: |
           set -euo pipefail
-          for preset in linux-x86_64-debug linux-x86_64-relwithdebinfo; do
+          for preset in linux-x86_64-template_debug linux-x86_64-template_release; do
             so_file="$(find "build/${preset}" -maxdepth 4 -type f -name '*observe*.so' | head -n 1 || true)"
             if [ -z "${so_file}" ]; then
               echo "error: no Observe shared library found in build/${preset}" >&2
@@ -258,10 +249,8 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Ensure CMake and Ninja are installed
-        run: |
-          command -v cmake >/dev/null 2>&1 || brew install cmake
-          command -v ninja >/dev/null 2>&1 || brew install ninja
+      - name: Ensure SCons is installed
+        run: command -v scons >/dev/null 2>&1 || brew install scons
 
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
@@ -277,9 +266,8 @@ jobs:
 
       - name: Build and test core-debug on macOS arm64
         run: |
-          cmake --preset core-debug
-          cmake --build --preset core-debug
-          ctest --test-dir build/core-debug --output-on-failure
+          scons tests_only=yes -j"$(sysctl -n hw.ncpu)"
+          ./scripts/run-cpp-tests.sh build/core-debug/bin
 
       - name: Run Apple Swift tests on macOS arm64
         run: swift test --package-path apple

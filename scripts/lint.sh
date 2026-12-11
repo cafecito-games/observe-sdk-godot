@@ -107,8 +107,8 @@ find_compile_commands_dir() {
 
     local candidates=(
         "${REPO_ROOT}/build/core-debug"
-        "${REPO_ROOT}/build/macos-arm64-debug"
-        "${REPO_ROOT}/build/linux-x86_64-debug"
+        "${REPO_ROOT}/build/macos-arm64-template_debug"
+        "${REPO_ROOT}/build/linux-x86_64-template_debug"
         "${REPO_ROOT}/build"
     )
     for dir in "${candidates[@]}"; do
@@ -138,7 +138,7 @@ run_clang_tidy() {
 
     local db_dir=""
     if ! db_dir="$(find_compile_commands_dir)"; then
-        echo "[skip] compile_commands.json not found; build a CMake preset to enable clang-tidy"
+        echo "[skip] compile_commands.json not found; run 'scons tests_only=yes' to enable clang-tidy"
         return 0
     fi
 

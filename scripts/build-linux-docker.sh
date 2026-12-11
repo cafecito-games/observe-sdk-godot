@@ -3,14 +3,14 @@
 # SPDX-License-Identifier: MIT
 #
 # Reproducible Linux x86_64 Docker wrapper (ubuntu:24.04, --platform linux/amd64)
-# for configuring, building, and testing CMake presets from macOS or other hosts.
+# for building and testing SCons targets from macOS or other hosts.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-IMAGE_NAME="observe-sdk-godot-linux-builder:ubuntu24.04"
+IMAGE_NAME="observe-sdk-godot-linux-builder:ubuntu24.04-scons"
 PRESET="linux-x86_64-debug"
 RUN_TESTS=1
 REBUILD_IMAGE=0
@@ -19,7 +19,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/build-linux-docker.sh [--preset <preset>] [--no-test] [--rebuild-image] [preset]
 
-Builds and tests a CMake preset inside a reproducible ubuntu:24.04 linux/amd64
+Builds and tests an SCons target inside a reproducible ubuntu:24.04 linux/amd64
 Docker container.
 
 Supported presets:
@@ -27,7 +27,7 @@ Supported presets:
   core-asan
   core-tsan
   linux-x86_64-debug         (default)
-  linux-x86_64-relwithdebinfo
+  linux-x86_64-release
 EOF
 }
 
@@ -66,7 +66,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${PRESET}" in
-    core-debug|core-asan|core-tsan|linux-x86_64-debug|linux-x86_64-relwithdebinfo)
+    core-debug|core-asan|core-tsan|linux-x86_64-debug|linux-x86_64-release)
         ;;
     *)
         echo "error: unsupported Linux Docker preset: ${PRESET}" >&2
@@ -95,7 +95,7 @@ ensure_builder_image() {
         extra_args+=(--no-cache)
     fi
 
-    echo "[docker] building reproducible Linux x86_64 image ${IMAGE_NAME}"
+    echo "[docker] building reproducible Linux x86_64 SCons image ${IMAGE_NAME}"
     docker build \
         --platform linux/amd64 \
         "${extra_args[@]}" \
@@ -109,13 +109,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         binutils \
         build-essential \
         ca-certificates \
-        cmake \
         curl \
         file \
         libcurl4-openssl-dev \
-        ninja-build \
         pkg-config \
         python3 \
+        scons \
         tar \
         unzip \
     && rm -rf /var/lib/apt/lists/*
@@ -124,7 +123,7 @@ EOF
 
 ensure_builder_image
 
-echo "[docker] running preset '${PRESET}' inside ${IMAGE_NAME} (linux/amd64)"
+echo "[docker] running SCons preset '${PRESET}' inside ${IMAGE_NAME} (linux/amd64)"
 docker run \
     --rm \
     --platform linux/amd64 \
@@ -142,27 +141,45 @@ docker run \
 
         preset="${OBSERVE_DOCKER_PRESET}"
         run_tests="${OBSERVE_DOCKER_RUN_TESTS}"
+        jobs="$(nproc)"
 
-        build_dir="build/${preset}"
         case "${preset}" in
-            core-*)
-                build_dir="build/linux-${preset}"
-                ;;
-            linux-x86_64-*)
-                if [[ ! -d ".cache/deps/src/godot-cpp" ]]; then
-                    ./scripts/fetch-deps.sh godot-cpp
+            core-debug)
+                ./scripts/fetch-deps.sh doctest
+                scons tests_only=yes build_dir=build/linux-core-debug -j"${jobs}"
+                if [[ "${run_tests}" -eq 1 ]]; then
+                    ./scripts/run-cpp-tests.sh build/linux-core-debug/bin
                 fi
+                ;;
+            core-asan)
+                ./scripts/fetch-deps.sh doctest
+                scons tests_only=yes use_asan=yes build_dir=build/linux-core-asan -j"${jobs}"
+                if [[ "${run_tests}" -eq 1 ]]; then
+                    ./scripts/run-cpp-tests.sh build/linux-core-asan/bin
+                fi
+                ;;
+            core-tsan)
+                ./scripts/fetch-deps.sh doctest
+                scons tests_only=yes use_tsan=yes build_dir=build/linux-core-tsan -j"${jobs}"
+                if [[ "${run_tests}" -eq 1 ]]; then
+                    ./scripts/run-cpp-tests.sh build/linux-core-tsan/bin
+                fi
+                ;;
+            linux-x86_64-debug)
+                ./scripts/fetch-deps.sh godot-cpp
                 if [[ ! -f ".cache/deps/src/godot-api/extension_api.json" ]]; then
                     ./scripts/fetch-deps.sh godot-linux-editor
                     ./scripts/dump-extension-api.sh --godot ".cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64"
                 fi
+                scons platform=linux arch=x86_64 target=template_debug -j"${jobs}"
+                ;;
+            linux-x86_64-release)
+                ./scripts/fetch-deps.sh godot-cpp
+                if [[ ! -f ".cache/deps/src/godot-api/extension_api.json" ]]; then
+                    ./scripts/fetch-deps.sh godot-linux-editor
+                    ./scripts/dump-extension-api.sh --godot ".cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64"
+                fi
+                scons platform=linux arch=x86_64 target=template_release debug_symbols=yes optimize=speed_trace -j"${jobs}"
                 ;;
         esac
-
-        cmake --preset "${preset}" -B "${build_dir}"
-        cmake --build "${build_dir}"
-
-        if [[ "${run_tests}" -eq 1 && -f "${build_dir}/CTestTestfile.cmake" ]]; then
-            ctest --test-dir "${build_dir}" --output-on-failure
-        fi
     '

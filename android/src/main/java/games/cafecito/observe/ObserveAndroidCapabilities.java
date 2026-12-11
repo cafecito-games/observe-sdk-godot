@@ -9,10 +9,18 @@ import java.util.List;
 /**
  * Immutable capability snapshot and platform primitives for the Android bridge.
  *
- * <p>All methods are pure Java, thread-safe, return caller-owned copies, and perform no network
+ * <p>All methods are pure Java 17, thread-safe, return caller-owned copies, and perform no network
  * I/O or Godot object access.
  */
-public final class ObserveAndroidCapabilities {
+public record ObserveAndroidCapabilities(
+        String pluginName,
+        String bridgeVersion,
+        int minSdkFloor,
+        int targetSdk,
+        List<String> supportedAbis,
+        boolean jvmExceptionHandlerAvailable,
+        boolean anrDetectorAvailable,
+        boolean secureRandomAvailable) {
     public static final String PLUGIN_NAME = "ObserveAndroidPlugin";
     public static final String BRIDGE_VERSION = "0.1.0";
     public static final int MIN_SDK_FLOOR = 24;
@@ -23,39 +31,15 @@ public final class ObserveAndroidCapabilities {
     private static final List<String> SUPPORTED_ABIS = List.of("arm64-v8a", "x86_64");
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-    private final String pluginName;
-    private final String bridgeVersion;
-    private final int minSdkFloor;
-    private final int targetSdk;
-    private final List<String> supportedAbis;
-    private final boolean jvmExceptionHandlerAvailable;
-    private final boolean anrDetectorAvailable;
-    private final boolean secureRandomAvailable;
-
-    private ObserveAndroidCapabilities(
-            String pluginName,
-            String bridgeVersion,
-            int minSdkFloor,
-            int targetSdk,
-            List<String> supportedAbis,
-            boolean jvmExceptionHandlerAvailable,
-            boolean anrDetectorAvailable,
-            boolean secureRandomAvailable) {
-        this.pluginName = pluginName;
-        this.bridgeVersion = bridgeVersion;
-        this.minSdkFloor = minSdkFloor;
-        this.targetSdk = targetSdk;
-        this.supportedAbis = List.copyOf(supportedAbis);
-        this.jvmExceptionHandlerAvailable = jvmExceptionHandlerAvailable;
-        this.anrDetectorAvailable = anrDetectorAvailable;
-        this.secureRandomAvailable = secureRandomAvailable;
+    public ObserveAndroidCapabilities {
+        supportedAbis = List.copyOf(supportedAbis);
     }
 
     /**
      * Returns the immutable default capability snapshot for the Android plugin bridge.
      *
      * <p>Thread affinity: safe to call from any thread.
-     * Ownership: returns an immutable value object.
+     * Ownership: returns an immutable value record.
      * Failure behavior: never throws.
      */
     public static ObserveAndroidCapabilities snapshot() {
@@ -95,40 +79,8 @@ public final class ObserveAndroidCapabilities {
             throw new IllegalArgumentException(
                     "count must be in [1, " + MAX_SECURE_RANDOM_BYTE_COUNT + "], got " + count);
         }
-        byte[] bytes = new byte[count];
+        var bytes = new byte[count];
         SECURE_RANDOM.nextBytes(bytes);
         return bytes;
-    }
-
-    public String getPluginName() {
-        return pluginName;
-    }
-
-    public String getBridgeVersion() {
-        return bridgeVersion;
-    }
-
-    public int getMinSdkFloor() {
-        return minSdkFloor;
-    }
-
-    public int getTargetSdk() {
-        return targetSdk;
-    }
-
-    public List<String> getSupportedAbis() {
-        return supportedAbis;
-    }
-
-    public boolean isJvmExceptionHandlerAvailable() {
-        return jvmExceptionHandlerAvailable;
-    }
-
-    public boolean isAnrDetectorAvailable() {
-        return anrDetectorAvailable;
-    }
-
-    public boolean isSecureRandomAvailable() {
-        return secureRandomAvailable;
     }
 }

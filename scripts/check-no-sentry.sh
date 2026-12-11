@@ -53,7 +53,7 @@ MANIFEST_FILES=(
     "apple/Package.resolved"
     "android/build.gradle"
     "android/settings.gradle"
-    "CMakeLists.txt"
+    "SConstruct"
 )
 
 PUBLIC_PATTERN='Sentry|SENTRY_|[Ss][Ee][Nn][Tt][Rr][Yy][_-]|[Xx]-[Ss][Ee][Nn][Tt][Rr][Yy]|[Gg][Ee][Tt][Ss][Ee][Nn][Tt][Rr][Yy]|[Ii][Oo]\.[Ss][Ee][Nn][Tt][Rr][Yy]|[Ss][Ee][Nn][Tt][Rr][Yy]/'

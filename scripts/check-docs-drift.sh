@@ -116,16 +116,16 @@ resolve_extension_bin() {
         Darwin)
             ext_glob='*observe*.dylib'
             search_dirs=(
-                "${REPO_ROOT}/build/macos-arm64-debug"
-                "${REPO_ROOT}/build/macos-arm64-relwithdebinfo"
+                "${REPO_ROOT}/build/macos-arm64-template_debug"
+                "${REPO_ROOT}/build/macos-arm64-template_release"
                 "${ADDON_DIR}/bin"
             )
             ;;
         Linux)
             ext_glob='*observe*.so'
             search_dirs=(
-                "${REPO_ROOT}/build/linux-x86_64-debug"
-                "${REPO_ROOT}/build/linux-x86_64-relwithdebinfo"
+                "${REPO_ROOT}/build/linux-x86_64-template_debug"
+                "${REPO_ROOT}/build/linux-x86_64-template_release"
                 "${ADDON_DIR}/bin"
             )
             ;;

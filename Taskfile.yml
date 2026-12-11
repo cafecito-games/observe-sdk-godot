@@ -45,27 +45,24 @@ tasks:
       - ./scripts/lint.sh
 
   test:
-    desc: Build and run core C++ unit tests (and Apple Swift tests on macOS)
+    desc: Build and run core C++ doctest unit tests (and Apple Swift tests on macOS)
     cmds:
       - ./scripts/fetch-deps.sh doctest
-      - cmake --preset core-debug
-      - cmake --build --preset core-debug
-      - ctest --test-dir build/core-debug --output-on-failure
+      - scons tests_only=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+      - ./scripts/run-cpp-tests.sh build/core-debug/bin
       - |
         if [ "$(uname -s)" = "Darwin" ] && [ -f apple/Package.swift ]; then
             swift test --package-path apple
         fi
 
   test:sanitizers:
-    desc: Build and run core C++ unit tests under AddressSanitizer and ThreadSanitizer
+    desc: Build and run core C++ doctest unit tests under AddressSanitizer and ThreadSanitizer
     cmds:
       - ./scripts/fetch-deps.sh doctest
-      - cmake --preset core-asan
-      - cmake --build --preset core-asan
-      - ctest --test-dir build/core-asan --output-on-failure
-      - cmake --preset core-tsan
-      - cmake --build --preset core-tsan
-      - ctest --test-dir build/core-tsan --output-on-failure
+      - scons tests_only=yes use_asan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+      - ./scripts/run-cpp-tests.sh build/core-asan/bin
+      - scons tests_only=yes use_tsan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+      - ./scripts/run-cpp-tests.sh build/core-tsan/bin
 
   build:macos:
     desc: Dump verified Godot extension API and build the macOS arm64 GDExtension
@@ -73,8 +70,7 @@ tasks:
     cmds:
       - ./scripts/fetch-deps.sh godot-cpp
       - ./scripts/dump-extension-api.sh
-      - cmake --preset macos-arm64-debug
-      - cmake --build --preset macos-arm64-debug
+      - scons platform=macos arch=arm64 target=template_debug -j"$(sysctl -n hw.ncpu)"
 
   build:linux:
     desc: Build the Linux x86_64 GDExtension natively on Linux or via Docker on macOS
@@ -90,11 +86,7 @@ tasks:
                     ./scripts/dump-extension-api.sh --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
                 fi
             fi
-            cmake --preset linux-x86_64-debug
-            cmake --build --preset linux-x86_64-debug
-            if [ -f build/linux-x86_64-debug/CTestTestfile.cmake ]; then
-                ctest --test-dir build/linux-x86_64-debug --output-on-failure
-            fi
+            scons platform=linux arch=x86_64 target=template_debug -j"$(nproc)"
         else
             ./scripts/build-linux-docker.sh --preset linux-x86_64-debug
         fi
@@ -144,11 +136,13 @@ tasks:
       - |
         if [ -x scripts/test-integration.sh ]; then
             ./scripts/test-integration.sh {{.CLI_ARGS}}
+        elif [ -x scripts/test-wire-blackbox.sh ]; then
+            ./scripts/test-wire-blackbox.sh {{.CLI_ARGS}}
         elif [ "${OBSERVE_REQUIRE_INTEGRATION:-0}" = "1" ]; then
-            echo "error: scripts/test-integration.sh is required but not yet present" >&2
+            echo "error: live Observe integration suite is required but not yet present" >&2
             exit 1
         else
-            echo "[pending] live Observe integration suite (scripts/test-integration.sh) is not yet installed"
+            echo "[pending] live Observe integration suite is not yet installed"
         fi
 
   package:test:

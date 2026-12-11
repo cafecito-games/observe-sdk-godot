@@ -16,24 +16,25 @@ import org.junit.Test;
 public final class ObserveAndroidCapabilitiesTest {
     @Test
     public void snapshotExposesExpectedPluginAndPlatformFloors() {
-        ObserveAndroidCapabilities capabilities = ObserveAndroidCapabilities.snapshot();
+        var capabilities = ObserveAndroidCapabilities.snapshot();
 
-        assertEquals("ObserveAndroidPlugin", capabilities.getPluginName());
-        assertEquals(ObserveAndroidCapabilities.BRIDGE_VERSION, capabilities.getBridgeVersion());
-        assertEquals(24, capabilities.getMinSdkFloor());
-        assertEquals(36, capabilities.getTargetSdk());
-        assertEquals(List.of("arm64-v8a", "x86_64"), capabilities.getSupportedAbis());
-        assertTrue(capabilities.isJvmExceptionHandlerAvailable());
-        assertTrue(capabilities.isAnrDetectorAvailable());
-        assertTrue(capabilities.isSecureRandomAvailable());
+        assertEquals("ObserveAndroidPlugin", capabilities.pluginName());
+        assertEquals(ObserveAndroidCapabilities.BRIDGE_VERSION, capabilities.bridgeVersion());
+        assertEquals(24, capabilities.minSdkFloor());
+        assertEquals(36, capabilities.targetSdk());
+        assertEquals(List.of("arm64-v8a", "x86_64"), capabilities.supportedAbis());
+        assertTrue(capabilities.jvmExceptionHandlerAvailable());
+        assertTrue(capabilities.anrDetectorAvailable());
+        assertTrue(capabilities.secureRandomAvailable());
+        assertEquals(capabilities, ObserveAndroidCapabilities.snapshot());
     }
 
     @Test
     public void supportedAbisListIsUnmodifiable() {
-        ObserveAndroidCapabilities capabilities = ObserveAndroidCapabilities.snapshot();
+        var capabilities = ObserveAndroidCapabilities.snapshot();
         assertThrows(
                 UnsupportedOperationException.class,
-                () -> capabilities.getSupportedAbis().add("armeabi-v7a"));
+                () -> capabilities.supportedAbis().add("armeabi-v7a"));
     }
 
     @Test
@@ -57,9 +58,9 @@ public final class ObserveAndroidCapabilitiesTest {
                 () -> ObserveAndroidCapabilities.secureRandomBytes(
                         ObserveAndroidCapabilities.MAX_SECURE_RANDOM_BYTE_COUNT + 1));
 
-        byte[] first = ObserveAndroidCapabilities.secureRandomBytes(32);
-        byte[] second = ObserveAndroidCapabilities.secureRandomBytes(32);
-        byte[] zeros = new byte[32];
+        var first = ObserveAndroidCapabilities.secureRandomBytes(32);
+        var second = ObserveAndroidCapabilities.secureRandomBytes(32);
+        var zeros = new byte[32];
 
         assertEquals(32, first.length);
         assertEquals(32, second.length);

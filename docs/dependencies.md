@@ -44,7 +44,7 @@ Base URL: `https://github.com/cafecito-games/godot/releases/download/v4.7.2-2026
 
 | Tool | Pinned identity | Status | Evidence & acquisition |
 | --- | --- | --- | --- |
-| Primary C++ build system | CMake (`>= 3.28`, local `4.2.0`) + Ninja (`1.13.2`) | verified (ADR 0008) | Native `godot-cpp 10.0.0-stable` CMake support, C++20 target isolation, `CTest` + ASan/TSan/UBSan, `compile_commands.json`. Release builds use `RelWithDebInfo` + explicit DIF extract + strip. |
+| Primary C++ build system | SCons (`>= 4.0`, local `4.10.1`) | verified (ADR 0009) | Matches Godot and `godot-cpp 10.0.0-stable` `SConstruct`; isolates C++20 on Observe targets, builds Godot-free `doctest` suites (`tests_only=yes`), ASan/TSan, and `compile_commands.json`. Release builds use `debug_symbols=yes optimize=speed_trace` + explicit DIF extract + strip. |
 | C++ compilers | AppleClang 21 (macOS/iOS), GCC 13 / Clang (Linux `ubuntu:24.04` x86_64), NDK `29.0.14206865` Clang 21 (Android) | verified | C++20 for Observe targets; C++17 isolated to `godot-cpp`. |
 | Xcode / Apple SDK | `Xcode 26.4.1` (`17E202`, `macosx26.4`, `iphoneos26.4`, `iphonesimulator26.4`, Swift `6.3.x`); optional `Xcode 27.2` on release CI | verified (ADR 0008) | Runtime deployment targets (`minos`): **iOS `17.0`**, **macOS `14.0`** (arm64 only). Matches `SwiftGodot` and `MobileKit`. |
 | Java / Gradle / AGP / NDK | Temurin Java `17.0.19`, Gradle Wrapper `8.11.1`, AGP `8.6.1`, Android SDK `compileSdk 36` / `targetSdk 36` / `minSdk 24` / `buildTools 36.1.0`, NDK `29.0.14206865` | verified | Matches `cafecito-games/godot` `v4.7.2-20261128.1` `config.gradle`. `gradle-8.11.1-bin.zip` SHA-256 `f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6`. |
