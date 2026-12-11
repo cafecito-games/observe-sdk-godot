@@ -369,9 +369,11 @@ else:
             observe_env.Append(LINKFLAGS=["-framework", "Security", "-framework", "Foundation"])
     elif plat == "linux":
         observe_env.AppendUnique(CCFLAGS=["-pthread"])
-        observe_env.AppendUnique(LINKFLAGS=["-pthread"])
+        observe_env.AppendUnique(LINKFLAGS=["-pthread", "-Wl,--build-id=sha1"])
         configure_linux_libunwind(observe_env)
         observe_env.AppendUnique(LIBS=["dl"])
+    elif plat == "android":
+        observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id=sha1"])
 
     libs = build_core_libraries(
         observe_env,
