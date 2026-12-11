@@ -29,11 +29,13 @@ public:
 	ObserveLog() = default;
 	~ObserveLog() override = default;
 
+	/// Creates a log record with `body`, severity `level`, and synchronously copied `attributes`.
 	static godot::Ref<ObserveLog>
 	create(const godot::String &body,
 		   int32_t level = static_cast<int32_t>(core::SeverityLevel::Info),
 		   const godot::Dictionary &attributes = godot::Dictionary());
 
+	/// Wraps a core LogRecord for `before_send_log` hook inspection or mutation.
 	[[nodiscard]] static godot::Ref<ObserveLog> from_core(const core::LogRecord &record);
 
 	void set_timestamp(double value);
@@ -57,6 +59,7 @@ public:
 	void set_attribute(const godot::String &key, const godot::Variant &value);
 	void remove_attribute(const godot::String &key);
 
+	/// Validates and materializes an immutable core LogRecord.
 	[[nodiscard]] core::Status to_core(core::LogRecord &out_record) const;
 
 private:
@@ -75,19 +78,26 @@ public:
 	ObserveLogger() = default;
 	~ObserveLogger() override = default;
 
+	/// Emits a structured trace-level log; deep-copies `attributes` synchronously. Thread-safe.
 	godot::Ref<ObserveCaptureResult>
 	trace(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
+	/// Emits a structured debug-level log; deep-copies `attributes` synchronously. Thread-safe.
 	godot::Ref<ObserveCaptureResult>
 	debug(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
+	/// Emits a structured info-level log; deep-copies `attributes` synchronously. Thread-safe.
 	godot::Ref<ObserveCaptureResult>
 	info(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
+	/// Emits a structured warning-level log; deep-copies `attributes` synchronously. Thread-safe.
 	godot::Ref<ObserveCaptureResult>
 	warn(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
+	/// Emits a structured error-level log; deep-copies `attributes` synchronously. Thread-safe.
 	godot::Ref<ObserveCaptureResult>
 	error(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
+	/// Emits a structured fatal-level log; deep-copies `attributes` synchronously. Thread-safe.
 	godot::Ref<ObserveCaptureResult>
 	fatal(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
 
+	/// Shared implementation validating, copying, and admitting a structured log record.
 	[[nodiscard]] static godot::Ref<ObserveCaptureResult>
 	emit_log(core::SeverityLevel level, const godot::String &body,
 			 const godot::Dictionary &attributes);
@@ -104,11 +114,14 @@ public:
 	ObserveMetric() = default;
 	~ObserveMetric() override = default;
 
+	/// Creates a metric sample with `kind`, `name`, finite `value`, optional `unit`, and copied
+	/// `attributes`.
 	static godot::Ref<ObserveMetric>
 	create(int32_t kind, const godot::String &name, double value,
 		   const godot::String &unit = godot::String(),
 		   const godot::Dictionary &attributes = godot::Dictionary());
 
+	/// Wraps a core MetricRecord for `before_send_metric` hook inspection or mutation.
 	[[nodiscard]] static godot::Ref<ObserveMetric> from_core(const core::MetricRecord &record);
 
 	void set_timestamp(double value);
@@ -138,6 +151,7 @@ public:
 	void set_attribute(const godot::String &key, const godot::Variant &value);
 	void remove_attribute(const godot::String &key);
 
+	/// Validates and materializes an immutable core MetricRecord.
 	[[nodiscard]] core::Status to_core(core::MetricRecord &out_record) const;
 
 private:
@@ -156,20 +170,25 @@ public:
 	ObserveMetrics() = default;
 	~ObserveMetrics() override = default;
 
+	/// Records an additive counter metric sample; validates finite `value` and copies `attributes`.
 	godot::Ref<ObserveCaptureResult>
 	count(const godot::String &name, double value = 1.0,
 		  const godot::String &unit = godot::String(),
 		  const godot::Dictionary &attributes = godot::Dictionary());
 
+	/// Records a point-in-time gauge metric sample; validates finite `value` and copies
+	/// `attributes`.
 	godot::Ref<ObserveCaptureResult>
 	gauge(const godot::String &name, double value, const godot::String &unit = godot::String(),
 		  const godot::Dictionary &attributes = godot::Dictionary());
 
+	/// Records a distribution metric sample; validates finite `value` and copies `attributes`.
 	godot::Ref<ObserveCaptureResult>
 	distribution(const godot::String &name, double value,
 				 const godot::String &unit = godot::String(),
 				 const godot::Dictionary &attributes = godot::Dictionary());
 
+	/// Shared implementation validating, copying, and admitting a metric sample.
 	[[nodiscard]] static godot::Ref<ObserveCaptureResult>
 	emit_metric(core::MetricKind kind, const godot::String &name, double value,
 				const godot::String &unit, const godot::Dictionary &attributes);

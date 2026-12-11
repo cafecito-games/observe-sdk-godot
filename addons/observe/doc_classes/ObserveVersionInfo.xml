@@ -1,8 +1,19 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveVersionInfo" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Immutable build, version, platform bridge, and crash backend metadata for the loaded Observe SDK.
 	</brief_description>
 	<description>
+		[ObserveVersionInfo] is returned by [method ObserveSDK.get_version_info] to inspect the loaded Observe GDExtension build at runtime for support diagnostics or debug overlays.
+		[codeblock]
+		var info := ObserveSDK.get_version_info()
+		print("Observe %s (%s) bridge=%s crash=%s" % [
+			info.get_version(),
+			info.get_build_variant(),
+			info.get_platform_bridge(),
+			info.get_crash_backend(),
+		])
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -10,26 +21,31 @@
 		<method name="get_build_variant" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the build variant string of the loaded native binary (for example, [code]"template_debug"[/code] or [code]"template_release"[/code]).
 			</description>
 		</method>
 		<method name="get_commit" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the source Git commit hash embedded when this Observe SDK binary was built.
 			</description>
 		</method>
 		<method name="get_crash_backend" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the identifier of the active native crash capture backend on the current platform (or [code]"none"[/code] when disabled or unavailable).
 			</description>
 		</method>
 		<method name="get_platform_bridge" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the identifier of the active platform bridge (such as native C++, Apple Swift, or Android Java).
 			</description>
 		</method>
 		<method name="get_version" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the semantic version string of the Observe SDK.
 			</description>
 		</method>
 	</methods>

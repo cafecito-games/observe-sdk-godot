@@ -26,6 +26,7 @@ using BeforeSendFeedbackHook = std::function<std::optional<FeedbackRecord>(Feedb
 using BeforeBreadcrumbHook = std::function<std::optional<BreadcrumbRecord>(BreadcrumbRecord)>;
 using HookDiagnosticCallback = std::function<void(ErrorCode, std::string_view)>;
 
+/// Outcome of running a pre-admission hook; `record` is empty when filtered out or failed closed.
 template <typename RecordType> struct HookResult {
 	Status status = Status::success();
 	std::optional<RecordType> record;
@@ -56,37 +57,59 @@ public:
 	HookRegistry &operator=(HookRegistry &&) = delete;
 	~HookRegistry() = default;
 
+	/// Registers or replaces the `before_send_event` hook. Thread-safe.
 	void set_before_send_event(BeforeSendEventHook hook);
+	/// Clears the registered `before_send_event` hook. Thread-safe.
 	void clear_before_send_event();
 
+	/// Registers or replaces the `before_send_log` hook. Thread-safe.
 	void set_before_send_log(BeforeSendLogHook hook);
+	/// Clears the registered `before_send_log` hook. Thread-safe.
 	void clear_before_send_log();
 
+	/// Registers or replaces the `before_send_metric` hook. Thread-safe.
 	void set_before_send_metric(BeforeSendMetricHook hook);
+	/// Clears the registered `before_send_metric` hook. Thread-safe.
 	void clear_before_send_metric();
 
+	/// Registers or replaces the `before_send_transaction` hook. Thread-safe.
 	void set_before_send_transaction(BeforeSendTransactionHook hook);
+	/// Clears the registered `before_send_transaction` hook. Thread-safe.
 	void clear_before_send_transaction();
 
+	/// Registers or replaces the `before_send_feedback` hook. Thread-safe.
 	void set_before_send_feedback(BeforeSendFeedbackHook hook);
+	/// Clears the registered `before_send_feedback` hook. Thread-safe.
 	void clear_before_send_feedback();
 
+	/// Registers or replaces the `before_breadcrumb` hook. Thread-safe.
 	void set_before_breadcrumb(BeforeBreadcrumbHook hook);
+	/// Clears the registered `before_breadcrumb` hook. Thread-safe.
 	void clear_before_breadcrumb();
 
+	/// Registers a diagnostic callback invoked when a user hook fails or recurses.
 	void set_diagnostic_callback(HookDiagnosticCallback callback);
+	/// Clears the hook diagnostic callback.
 	void clear_diagnostic_callback();
 
+	/// Clears all registered processing hooks and the diagnostic callback. Thread-safe.
 	void clear_all();
 
+	/// Executes `before_send_event` on the calling thread with bounded reentrancy.
 	[[nodiscard]] HookResult<EventRecord> run_before_send_event(EventRecord record) const;
+	/// Executes `before_send_log` on the calling thread with bounded reentrancy.
 	[[nodiscard]] HookResult<LogRecord> run_before_send_log(LogRecord record) const;
+	/// Executes `before_send_metric` on the calling thread with bounded reentrancy.
 	[[nodiscard]] HookResult<MetricRecord> run_before_send_metric(MetricRecord record) const;
+	/// Executes `before_send_transaction` on the calling thread with bounded reentrancy.
 	[[nodiscard]] HookResult<TransactionRecord>
 	run_before_send_transaction(TransactionRecord record) const;
+	/// Executes `before_send_feedback` on the calling thread with bounded reentrancy.
 	[[nodiscard]] HookResult<FeedbackRecord> run_before_send_feedback(FeedbackRecord record) const;
+	/// Executes `before_breadcrumb` on the calling thread with bounded reentrancy.
 	[[nodiscard]] HookResult<BreadcrumbRecord> run_before_breadcrumb(BreadcrumbRecord record) const;
 
+	/// Returns the calling thread's current hook reentrancy nesting depth.
 	[[nodiscard]] static uint32_t current_reentrancy_depth() noexcept;
 
 private:

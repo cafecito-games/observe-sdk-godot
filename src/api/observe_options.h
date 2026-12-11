@@ -233,9 +233,11 @@ public:
 	void set_android_attach_anr_thread_dump(bool value);
 	[[nodiscard]] bool get_android_attach_anr_thread_dump() const;
 
-	// Internal C++ helpers (not bound to Godot)
+	/// Seeds the underlying configuration defaults without marking fields as explicitly overridden.
 	void load_base_config(const core::ObserveConfig &base);
+	/// Returns the merged ObserveConfig view stored in this options object.
 	[[nodiscard]] const core::ObserveConfig &to_config() const noexcept;
+	/// Returns only the fields explicitly mutated by callers on this options object.
 	[[nodiscard]] const core::ObserveConfigOverrides &explicit_overrides() const noexcept;
 
 private:

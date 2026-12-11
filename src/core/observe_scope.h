@@ -22,6 +22,7 @@
 
 namespace observe::core {
 
+/// Immutable point-in-time copy of all scope fields and active trace identifiers.
 struct ScopeSnapshot {
 	std::map<std::string, std::string> tags;
 	AttributeMap attributes;
@@ -229,12 +230,18 @@ public:
 	/// event.level because EventRecord::level does not carry an unset sentinel.
 	void apply_to_event(EventRecord &event, const CommonFields &config_common) const;
 
+	/// Enriches `log` with effective scope attributes, active trace/span IDs, and `config_common`.
 	void apply_to_log(LogRecord &log, const CommonFields &config_common) const;
 
+	/// Enriches `metric` with effective scope attributes, active trace/span IDs, and
+	/// `config_common`.
 	void apply_to_metric(MetricRecord &metric, const CommonFields &config_common) const;
 
+	/// Enriches `feedback` with effective scope tags/user, active trace/span IDs, and
+	/// `config_common`.
 	void apply_to_feedback(FeedbackRecord &feedback, const CommonFields &config_common) const;
 
+	/// Enriches `transaction` with effective scope tags/data and `config_common`.
 	void apply_to_transaction(TransactionRecord &transaction,
 							  const CommonFields &config_common) const;
 

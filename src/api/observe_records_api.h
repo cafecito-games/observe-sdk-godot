@@ -34,10 +34,12 @@ public:
 	ObserveBreadcrumb() = default;
 	~ObserveBreadcrumb() override = default;
 
+	/// Creates a breadcrumb with `message`, optional `category`, and severity `level`.
 	static godot::Ref<ObserveBreadcrumb>
 	create(const godot::String &message, const godot::String &category = godot::String(),
 		   int32_t level = static_cast<int32_t>(core::SeverityLevel::Info));
 
+	/// Wraps an immutable core breadcrumb record for Godot hook or property access.
 	[[nodiscard]] static godot::Ref<ObserveBreadcrumb>
 	from_core(const core::BreadcrumbRecord &record);
 
@@ -59,6 +61,7 @@ public:
 	void set_data(const godot::Dictionary &value);
 	[[nodiscard]] godot::Dictionary get_data() const;
 
+	/// Validates and exports this breadcrumb to an immutable core record.
 	[[nodiscard]] core::Status to_core(core::BreadcrumbRecord &out_record) const;
 
 private:
@@ -78,16 +81,19 @@ public:
 	ObserveAttachment();
 	~ObserveAttachment() override = default;
 
+	/// Creates a byte-backed attachment by synchronously deep-copying `bytes`.
 	static godot::Ref<ObserveAttachment>
 	from_bytes(const godot::PackedByteArray &bytes, const godot::String &filename,
 			   const godot::String &content_type = godot::String("application/octet-stream"),
 			   const godot::String &attachment_type = godot::String("event.attachment"));
 
+	/// Creates a file-backed attachment whose path is canonicalized and bounded at capture time.
 	static godot::Ref<ObserveAttachment>
 	from_file(const godot::String &path, const godot::String &filename = godot::String(),
 			  const godot::String &content_type = godot::String("application/octet-stream"),
 			  const godot::String &attachment_type = godot::String("event.attachment"));
 
+	/// Wraps a core attachment record for Godot inspection.
 	[[nodiscard]] static godot::Ref<ObserveAttachment>
 	from_core(const core::AttachmentRecord &record);
 
@@ -103,9 +109,12 @@ public:
 	void set_file_path(const godot::String &value);
 	[[nodiscard]] godot::String get_file_path() const;
 
+	/// Returns a fresh copy of in-memory attachment bytes (empty for unread file attachments).
 	[[nodiscard]] godot::PackedByteArray get_bytes() const;
+	/// Returns the size in bytes of the loaded in-memory payload.
 	[[nodiscard]] int64_t get_size() const;
 
+	/// Validates bounds/path containment and materializes an immutable core AttachmentRecord.
 	[[nodiscard]] core::Status to_core(core::AttachmentRecord &out_record,
 									   const core::ObserveConfig *config = nullptr) const;
 
@@ -127,10 +136,12 @@ public:
 	ObserveEvent() = default;
 	~ObserveEvent() override = default;
 
+	/// Creates an event initialized with `message` and severity `level`.
 	static godot::Ref<ObserveEvent>
 	create_message(const godot::String &message,
 				   int32_t level = static_cast<int32_t>(core::SeverityLevel::Error));
 
+	/// Wraps a core event record for pre-admission hook inspection or mutation.
 	[[nodiscard]] static godot::Ref<ObserveEvent> from_core(const core::EventRecord &record);
 
 	void set_event_id(const godot::String &value);
@@ -194,6 +205,7 @@ public:
 	void add_breadcrumb(const godot::Ref<ObserveBreadcrumb> &breadcrumb);
 	void add_attachment(const godot::Ref<ObserveAttachment> &attachment);
 
+	/// Validates all fields and attachments and materializes an immutable core EventRecord.
 	[[nodiscard]] core::Status to_core(core::EventRecord &out_record,
 									   const core::ObserveConfig *config = nullptr) const;
 
@@ -220,11 +232,13 @@ public:
 	ObserveFeedback() = default;
 	~ObserveFeedback() override = default;
 
+	/// Creates a feedback item with required `message` and optional event ID and contact details.
 	static godot::Ref<ObserveFeedback>
 	create(const godot::String &message, const godot::String &associated_event_id = godot::String(),
 		   const godot::String &name = godot::String(),
 		   const godot::String &contact_email = godot::String());
 
+	/// Wraps a core feedback record for pre-admission hook inspection or mutation.
 	[[nodiscard]] static godot::Ref<ObserveFeedback> from_core(const core::FeedbackRecord &record);
 
 	void set_associated_event_id(const godot::String &value);
@@ -244,6 +258,7 @@ public:
 
 	void add_attachment(const godot::Ref<ObserveAttachment> &attachment);
 
+	/// Validates all fields and attachments and materializes an immutable core FeedbackRecord.
 	[[nodiscard]] core::Status to_core(core::FeedbackRecord &out_record,
 									   const core::ObserveConfig *config = nullptr) const;
 

@@ -7,7 +7,10 @@
 
 namespace observe::api {
 
+/// GDExtension initialization callback registering Observe classes, singleton, and integrations.
 void initialize_observe_module(godot::ModuleInitializationLevel p_level);
+
+/// GDExtension uninitialization callback shutting down integrations and unregistering ObserveSDK.
 void uninitialize_observe_module(godot::ModuleInitializationLevel p_level);
 
 } // namespace observe::api

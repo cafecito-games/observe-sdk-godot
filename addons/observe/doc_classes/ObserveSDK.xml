@@ -1,8 +1,26 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveSDK" inherits="Object" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Main Godot Engine singleton for initializing and sending telemetry with the Observe SDK.
 	</brief_description>
 	<description>
+		[ObserveSDK] is the entry point for configuring the Observe SDK, capturing events, structured logs, metrics, spans, feedback, and breadcrumbs, managing scopes and sessions, and flushing or shutting down telemetry delivery.
+		All producer methods validate inputs synchronously, deep-copy caller-owned [Dictionary], [Array], and [PackedByteArray] arguments before returning, and enqueue records non-blockingly for asynchronous durable delivery. Signals are always emitted on the main thread.
+		[codeblock]
+		var opts := ObserveOptions.new()
+		opts.endpoint = "https://observe.example.com"
+		opts.project_id = "my-game"
+		opts.project_key = "pub_ingest_key"
+		opts.environment = "production"
+		opts.release = "1.0.0"
+
+		if ObserveSDK.initialize(opts) == ObserveSDK.ERROR_OK:
+			ObserveSDK.log_info("Game started", {"scene": "title"})
+			ObserveSDK.count("game.launches")
+			var result := ObserveSDK.capture_message("Startup check complete", ObserveSDK.LEVEL_INFO)
+			if result.is_accepted():
+				print("Accepted event: ", result.get_event_id())
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -11,18 +29,21 @@
 			<return type="ObserveCaptureResult" />
 			<param index="0" name="breadcrumb" type="ObserveBreadcrumb" />
 			<description>
+				Validates and appends [param breadcrumb] to the current effective scope's bounded FIFO breadcrumb trail, running any registered [code]before_breadcrumb[/code] hook first. Thread-safe; copies caller-owned data synchronously before returning.
 			</description>
 		</method>
 		<method name="capture_event">
 			<return type="ObserveCaptureResult" />
 			<param index="0" name="event" type="ObserveEvent" />
 			<description>
+				Synchronously validates and deep-copies [param event], enriches it with the current scope and common fields, runs the [code]before_send_event[/code] hook, and admits it to the bounded delivery queue. Returns an [ObserveCaptureResult] containing an event ID only when accepted.
 			</description>
 		</method>
 		<method name="capture_feedback">
 			<return type="ObserveCaptureResult" />
 			<param index="0" name="feedback" type="ObserveFeedback" />
 			<description>
+				Synchronously validates and deep-copies [param feedback], enriches it with the current scope, runs the [code]before_send_feedback[/code] hook, and admits it to the delivery queue. Returns an [ObserveCaptureResult] indicating synchronous acceptance or rejection.
 			</description>
 		</method>
 		<method name="capture_message">
@@ -30,11 +51,13 @@
 			<param index="0" name="message" type="String" />
 			<param index="1" name="level" type="int" enum="ObserveSDK.SeverityLevel" default="4" />
 			<description>
+				Captures a message event at [param level] (default [constant LEVEL_ERROR]), applying current scope enrichment, sampling, and [code]before_send_event[/code] processing before queuing. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="clear_user">
 			<return type="void" />
 			<description>
+				Clears the user context on the current effective scope for the calling thread.
 			</description>
 		</method>
 		<method name="count">
@@ -44,6 +67,7 @@
 			<param index="2" name="unit" type="String" default="&quot;&quot;" />
 			<param index="3" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Records a counter metric increment named [param name] with finite numeric [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="distribution">
@@ -53,17 +77,20 @@
 			<param index="2" name="unit" type="String" default="&quot;&quot;" />
 			<param index="3" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Records a distribution metric sample named [param name] with finite numeric [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="end_session">
 			<return type="int" enum="ObserveSDK.ErrorCode" />
 			<description>
+				Ends the currently active session, emitting an exited or errored session update to the delivery pipeline. Returns [constant ERROR_OK] on success or a non-zero [enum ErrorCode] if the SDK is not running.
 			</description>
 		</method>
 		<method name="flush">
 			<return type="ObserveOperation" />
 			<param index="0" name="timeout_ms" type="int" default="2000" />
 			<description>
+				Flushes all previously accepted telemetry up to the current sequence watermark, waiting up to [param timeout_ms] milliseconds before timing out. Timing out or cancelling ends the wait without deleting queued or spooled telemetry.
 			</description>
 		</method>
 		<method name="gauge">
@@ -73,88 +100,105 @@
 			<param index="2" name="unit" type="String" default="&quot;&quot;" />
 			<param index="3" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Records a point-in-time gauge metric named [param name] with finite numeric [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="get_current_scope" qualifiers="const">
 			<return type="ObserveScope" />
 			<description>
+				Returns a thread-aware [ObserveScope] bound to the calling thread's active forked scope (inside [method with_scope]), or to the global scope when no forked scope is active.
 			</description>
 		</method>
 		<method name="get_delivery_stats" qualifiers="const">
 			<return type="ObserveDeliveryStats" />
 			<description>
+				Returns an immutable point-in-time [ObserveDeliveryStats] snapshot of accepted, sent, acknowledged, retried, spooled, recovered, rejected, and failed counters. Thread-safe.
 			</description>
 		</method>
 		<method name="get_global_scope" qualifiers="const">
 			<return type="ObserveScope" />
 			<description>
+				Returns an [ObserveScope] bound directly to the process-wide global scope shared across threads.
 			</description>
 		</method>
 		<method name="get_lifecycle_state" qualifiers="const">
 			<return type="int" enum="ObserveSDK.LifecycleState" />
 			<description>
+				Returns the current SDK [enum LifecycleState] (such as [constant STATE_UNINITIALIZED], [constant STATE_RUNNING], or [constant STATE_STOPPED]). Thread-safe.
 			</description>
 		</method>
 		<method name="get_logger" qualifiers="const">
 			<return type="ObserveLogger" />
 			<description>
+				Returns an [ObserveLogger] facade for emitting structured trace, debug, info, warn, error, and fatal logs.
 			</description>
 		</method>
 		<method name="get_metrics" qualifiers="const">
 			<return type="ObserveMetrics" />
 			<description>
+				Returns an [ObserveMetrics] facade for recording counter, gauge, and distribution metrics.
 			</description>
 		</method>
 		<method name="get_platform_capabilities" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
+				Returns a [Dictionary] describing detected host platform capabilities, including [code]os_name[/code], [code]architecture[/code], [code]secure_random[/code], [code]atomic_fs[/code], [code]native_http[/code], [code]native_crash_capture[/code], [code]hang_or_anr_detection[/code], [code]metrickit[/code], and [code]debug_image_enumeration[/code].
 			</description>
 		</method>
 		<method name="get_redacted_config_summary" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns a deterministic diagnostic summary of the active SDK configuration with [member ObserveOptions.project_key] always redacted.
 			</description>
 		</method>
 		<method name="get_sdk_name" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the canonical Observe SDK identifier string (for example, [code]"observe-godot"[/code]).
 			</description>
 		</method>
 		<method name="get_sdk_version" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the semantic version string of the loaded Observe SDK build.
 			</description>
 		</method>
 		<method name="get_version_info" qualifiers="const">
 			<return type="ObserveVersionInfo" />
 			<description>
+				Returns an [ObserveVersionInfo] containing the SDK version, Git commit, build variant, platform bridge, and active crash backend.
 			</description>
 		</method>
 		<method name="initialize">
 			<return type="int" enum="ObserveSDK.ErrorCode" />
 			<param index="0" name="options" type="ObserveOptions" default="null" />
 			<description>
+				Initializes the SDK on the main thread by resolving explicit [param options] over allowlisted environment variables, Project Settings, and SDK defaults. Fails closed without entering [constant STATE_RUNNING] if configuration validation fails.
 			</description>
 		</method>
 		<method name="initialize_from_project_settings">
 			<return type="int" enum="ObserveSDK.ErrorCode" />
 			<description>
+				Initializes the SDK on the main thread using Observe Project Settings overridden by allowlisted environment variables. Returns [constant ERROR_OK] on success or a descriptive [enum ErrorCode] on failure.
 			</description>
 		</method>
 		<method name="initialize_with_callable">
 			<return type="int" enum="ObserveSDK.ErrorCode" />
 			<param index="0" name="configure_callable" type="Callable" />
 			<description>
+				Constructs an [ObserveOptions] pre-populated from Project Settings and environment overrides, passes it to [param configure_callable] for programmatic adjustments, and initializes the SDK. Returns [constant ERROR_INVALID_ARGUMENT] if [param configure_callable] is invalid.
 			</description>
 		</method>
 		<method name="is_enabled" qualifiers="const">
 			<return type="bool" />
 			<description>
+				Returns [code]true[/code] when the SDK is initialized and actively enabled for telemetry capture. Thread-safe.
 			</description>
 		</method>
 		<method name="is_initialized" qualifiers="const">
 			<return type="bool" />
 			<description>
+				Returns [code]true[/code] when the SDK has completed initialization and is currently running. Thread-safe.
 			</description>
 		</method>
 		<method name="log_debug">
@@ -162,6 +206,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log record at [constant LEVEL_DEBUG] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="log_error">
@@ -169,6 +214,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log record at [constant LEVEL_ERROR] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="log_fatal">
@@ -176,6 +222,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log record at [constant LEVEL_FATAL] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="log_info">
@@ -183,6 +230,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log record at [constant LEVEL_INFO] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="log_trace">
@@ -190,6 +238,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log record at [constant LEVEL_TRACE] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="log_warn">
@@ -197,29 +246,34 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log record at [constant LEVEL_WARNING] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="poll_main_thread">
 			<return type="void" />
 			<description>
+				Drains queued background delivery outcomes, drop notifications, and diagnostics and emits the corresponding signals on the main thread. Normally scheduled automatically via deferred calls, but can be invoked explicitly in headless tests or custom loops.
 			</description>
 		</method>
 		<method name="remove_attribute">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the attribute named [param key] from the current effective scope on the calling thread.
 			</description>
 		</method>
 		<method name="remove_context">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the structured context named [param key] from the current effective scope on the calling thread.
 			</description>
 		</method>
 		<method name="remove_tag">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the tag named [param key] from the current effective scope on the calling thread.
 			</description>
 		</method>
 		<method name="set_attribute">
@@ -227,42 +281,49 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets a validated scalar or homogeneous scalar-array attribute [param key] to [param value] on the current effective scope. Values are copied synchronously.
 			</description>
 		</method>
 		<method name="set_before_breadcrumb">
 			<return type="void" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Registers a pre-admission hook invoked with an [ObserveBreadcrumb] before adding it to a scope. Return the modified breadcrumb to keep it, return [code]null[/code] to drop it, or pass an invalid [Callable] to clear the hook.
 			</description>
 		</method>
 		<method name="set_before_send_event">
 			<return type="void" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Registers a pre-admission hook invoked with an [ObserveEvent] before queuing it for delivery. Return the modified event to keep it, return [code]null[/code] to drop it (producing [constant ERROR_FILTERED_OUT]), or pass an invalid [Callable] to clear the hook.
 			</description>
 		</method>
 		<method name="set_before_send_feedback">
 			<return type="void" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Registers a pre-admission hook invoked with an [ObserveFeedback] before queuing it for delivery. Return the modified feedback to keep it, return [code]null[/code] to drop it, or pass an invalid [Callable] to clear the hook.
 			</description>
 		</method>
 		<method name="set_before_send_log">
 			<return type="void" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Registers a pre-admission hook invoked with an [ObserveLog] before queuing it for delivery. Return the modified log to keep it, return [code]null[/code] to drop it, or pass an invalid [Callable] to clear the hook.
 			</description>
 		</method>
 		<method name="set_before_send_metric">
 			<return type="void" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Registers a pre-admission hook invoked with an [ObserveMetric] before queuing it for delivery. Return the modified metric to keep it, return [code]null[/code] to drop it, or pass an invalid [Callable] to clear the hook.
 			</description>
 		</method>
 		<method name="set_before_send_transaction">
 			<return type="void" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Registers a pre-admission hook invoked with a finished root [ObserveSpan] before queuing its transaction for delivery. Return the span to keep it, return [code]null[/code] to drop it, or pass an invalid [Callable] to clear the hook.
 			</description>
 		</method>
 		<method name="set_context">
@@ -270,6 +331,7 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Dictionary" />
 			<description>
+				Sets a structured context object named [param key] on the current effective scope. Caller-owned [param value] is validated and deep-copied synchronously.
 			</description>
 		</method>
 		<method name="set_tag">
@@ -277,23 +339,27 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="String" />
 			<description>
+				Sets string tag [param key] to [param value] on the current effective scope for the calling thread.
 			</description>
 		</method>
 		<method name="set_user">
 			<return type="void" />
 			<param index="0" name="user" type="Dictionary" />
 			<description>
+				Sets user identity metadata (such as [code]id[/code], [code]username[/code], [code]email[/code], or [code]ip_address[/code]) on the current effective scope. Caller-owned [param user] is validated and deep-copied synchronously.
 			</description>
 		</method>
 		<method name="shutdown">
 			<return type="ObserveOperation" />
 			<param index="0" name="timeout_ms" type="int" default="2000" />
 			<description>
+				Rejects new telemetry, flushes and persists accepted records up to [param timeout_ms] milliseconds, stops background workers, and transitions to [constant STATE_STOPPED]. Safe to call multiple times (idempotent).
 			</description>
 		</method>
 		<method name="start_session">
 			<return type="int" enum="ObserveSDK.ErrorCode" />
 			<description>
+				Starts a new telemetry session, cleanly ending any previously active session first. Returns [constant ERROR_OK] on success or a non-zero [enum ErrorCode] if the SDK is not running.
 			</description>
 		</method>
 		<method name="start_span">
@@ -301,12 +367,14 @@
 			<param index="0" name="name" type="String" />
 			<param index="1" name="operation" type="String" default="&quot;default&quot;" />
 			<description>
+				Creates a new root [ObserveSpan] with cryptographically secure trace and span IDs and fixes the root sampling decision from [member ObserveOptions.trace_sample_rate]. Call [method ObserveSpan.finish] when the work completes.
 			</description>
 		</method>
 		<method name="with_scope">
 			<return type="Variant" />
 			<param index="0" name="callable" type="Callable" />
 			<description>
+				Forks the calling thread's current scope, invokes [param callable] (passing the forked [ObserveScope] if it accepts an argument), and guarantees restoration of the previous scope when [param callable] returns or errors. Returns the callable's return value.
 			</description>
 		</method>
 		<method name="with_span">
@@ -314,6 +382,7 @@
 			<param index="0" name="span" type="ObserveSpan" />
 			<param index="1" name="callable" type="Callable" />
 			<description>
+				Activates [param span]'s trace and span IDs on the calling thread so logs, metrics, events, and feedback correlate with it during [param callable], then restores the previous active span even on error. Returns the callable's return value.
 			</description>
 		</method>
 	</methods>
@@ -323,17 +392,20 @@
 			<param index="1" name="error_code" type="int" />
 			<param index="2" name="message" type="String" />
 			<description>
+				Emitted on the main thread when a previously accepted telemetry item encounters a permanent delivery failure after exhausting retries or receiving a non-retryable server rejection.
 			</description>
 		</signal>
 		<signal name="delivery_succeeded">
 			<param index="0" name="event_id" type="String" />
 			<description>
+				Emitted on the main thread when the Observe server acknowledges delivery of the item identified by [param event_id].
 			</description>
 		</signal>
 		<signal name="sdk_diagnostic">
 			<param index="0" name="level" type="int" />
 			<param index="1" name="message" type="String" />
 			<description>
+				Emitted on the main thread for internal SDK diagnostics such as hook errors, recovery warnings, or configuration notices. Never contains [member ObserveOptions.project_key].
 			</description>
 		</signal>
 		<signal name="telemetry_dropped">
@@ -341,177 +413,262 @@
 			<param index="1" name="category" type="int" />
 			<param index="2" name="count" type="int" />
 			<description>
+				Emitted on the main thread whenever telemetry items are discarded, reporting the [enum DiscardReason], [enum TelemetryCategory], and number of dropped items.
 			</description>
 		</signal>
 	</signals>
 	<constants>
 		<constant name="ERROR_OK" value="0" enum="ErrorCode">
+			Operation succeeded without error.
 		</constant>
 		<constant name="ERROR_INVALID_ARGUMENT" value="1" enum="ErrorCode">
+			A required argument was null, malformed, or out of valid range.
 		</constant>
 		<constant name="ERROR_INVALID_CONFIGURATION" value="2" enum="ErrorCode">
+			One or more SDK configuration options failed fail-closed validation.
 		</constant>
 		<constant name="ERROR_INVALID_ENDPOINT" value="3" enum="ErrorCode">
+			The configured endpoint URL is missing or violates URL safety rules (for example, contains userinfo, query, fragment, or an invalid scheme).
 		</constant>
 		<constant name="ERROR_INVALID_PROJECT_ID" value="4" enum="ErrorCode">
+			The configured project ID is empty, too long, or contains disallowed characters or path segments.
 		</constant>
 		<constant name="ERROR_INVALID_PROJECT_KEY" value="5" enum="ErrorCode">
+			The configured project ingest key is empty, too long, or contains whitespace or control characters.
 		</constant>
 		<constant name="ERROR_INVALID_VALUE_TYPE" value="6" enum="ErrorCode">
+			A caller-supplied [Variant] has an unsupported type (such as [Object], [Callable], [Signal], or [RID]).
 		</constant>
 		<constant name="ERROR_NON_FINITE_NUMBER" value="7" enum="ErrorCode">
+			A floating-point value was [code]NaN[/code] or infinite.
 		</constant>
 		<constant name="ERROR_CYCLE_DETECTED" value="8" enum="ErrorCode">
+			A cyclic reference was detected while deep-copying a [Dictionary] or [Array].
 		</constant>
 		<constant name="ERROR_SIZE_LIMIT_EXCEEDED" value="9" enum="ErrorCode">
+			A payload, string, collection, or attachment exceeded its configured byte or element limit.
 		</constant>
 		<constant name="ERROR_DEPTH_LIMIT_EXCEEDED" value="10" enum="ErrorCode">
+			A nested [Dictionary] or [Array] exceeded the maximum allowed recursion depth.
 		</constant>
 		<constant name="ERROR_DISABLED" value="11" enum="ErrorCode">
+			The SDK is explicitly disabled via configuration.
 		</constant>
 		<constant name="ERROR_NOT_INITIALIZED" value="12" enum="ErrorCode">
+			Telemetry or session work was requested before the SDK was initialized.
 		</constant>
 		<constant name="ERROR_ALREADY_INITIALIZED" value="13" enum="ErrorCode">
+			Initialization was attempted while the SDK is already active.
 		</constant>
 		<constant name="ERROR_SHUTTING_DOWN" value="14" enum="ErrorCode">
+			The SDK is shutting down and no longer accepts new telemetry.
 		</constant>
 		<constant name="ERROR_QUEUE_FULL" value="15" enum="ErrorCode">
+			The bounded in-memory telemetry queue is full; the new item was rejected without evicting earlier items.
 		</constant>
 		<constant name="ERROR_SAMPLED_OUT" value="16" enum="ErrorCode">
+			The record was dropped by the configured error or trace sample rate.
 		</constant>
 		<constant name="ERROR_FILTERED_OUT" value="17" enum="ErrorCode">
+			The record was intentionally dropped by a [code]before_send_*[/code] or [code]before_breadcrumb[/code] hook returning [code]null[/code].
 		</constant>
 		<constant name="ERROR_HOOK_ERROR" value="18" enum="ErrorCode">
+			A processing hook failed, returned an invalid type, or exceeded the reentrancy limit and failed closed.
 		</constant>
 		<constant name="ERROR_UNAVAILABLE" value="19" enum="ErrorCode">
+			A required platform capability or runtime dependency is unavailable.
 		</constant>
 		<constant name="ERROR_PATH_REJECTED" value="20" enum="ErrorCode">
+			An attachment or recovery file path failed canonical containment, symlink, or regular-file validation.
 		</constant>
 		<constant name="ERROR_IO_ERROR" value="21" enum="ErrorCode">
+			A local filesystem read, write, or sync operation failed.
 		</constant>
 		<constant name="ERROR_ENCODING_ERROR" value="22" enum="ErrorCode">
+			Encoding a telemetry record or envelope failed.
 		</constant>
 		<constant name="ERROR_TRANSPORT_ERROR" value="23" enum="ErrorCode">
+			A network or HTTP transport failure prevented delivery.
 		</constant>
 		<constant name="ERROR_RATE_LIMITED" value="24" enum="ErrorCode">
+			The server rate-limited ingestion via HTTP 429 or rate-limit response headers.
 		</constant>
 		<constant name="ERROR_TIMED_OUT" value="25" enum="ErrorCode">
+			A flush, shutdown, or network attempt exceeded its timeout budget.
 		</constant>
 		<constant name="ERROR_CANCELLED" value="26" enum="ErrorCode">
+			An operation handle was cancelled by the caller before completion.
 		</constant>
 		<constant name="ERROR_PERMANENT_FAILURE" value="27" enum="ErrorCode">
+			Delivery failed permanently with a non-retryable response or exhausted retry attempts.
 		</constant>
 		<constant name="ERROR_INTERNAL_ERROR" value="28" enum="ErrorCode">
+			An unexpected internal SDK error occurred.
 		</constant>
 		<constant name="LEVEL_TRACE" value="0" enum="SeverityLevel">
+			Finest-grained diagnostic trace severity.
 		</constant>
 		<constant name="LEVEL_DEBUG" value="1" enum="SeverityLevel">
+			Debugging severity for development diagnostics.
 		</constant>
 		<constant name="LEVEL_INFO" value="2" enum="SeverityLevel">
+			Informational severity for normal lifecycle or gameplay milestones.
 		</constant>
 		<constant name="LEVEL_WARNING" value="3" enum="SeverityLevel">
+			Warning severity for recoverable anomalies.
 		</constant>
 		<constant name="LEVEL_ERROR" value="4" enum="SeverityLevel">
+			Error severity for failures affecting an operation.
 		</constant>
 		<constant name="LEVEL_FATAL" value="5" enum="SeverityLevel">
+			Fatal severity for critical or crash-level failures.
 		</constant>
 		<constant name="METRIC_COUNTER" value="0" enum="MetricKind">
+			Additive counter metric representing a count or sum increment.
 		</constant>
 		<constant name="METRIC_GAUGE" value="1" enum="MetricKind">
+			Point-in-time gauge metric representing a current measurement.
 		</constant>
 		<constant name="METRIC_DISTRIBUTION" value="2" enum="MetricKind">
+			Distribution metric aggregated into statistical summaries (such as percentiles).
 		</constant>
 		<constant name="SPAN_STATUS_UNSET" value="0" enum="SpanStatus">
+			Default span status when no explicit outcome was recorded.
 		</constant>
 		<constant name="SPAN_STATUS_OK" value="1" enum="SpanStatus">
+			Span completed successfully.
 		</constant>
 		<constant name="SPAN_STATUS_ERROR" value="2" enum="SpanStatus">
+			Span ended with a general error.
 		</constant>
 		<constant name="SPAN_STATUS_CANCELLED" value="3" enum="SpanStatus">
+			Span operation was cancelled.
 		</constant>
 		<constant name="SPAN_STATUS_DEADLINE_EXCEEDED" value="4" enum="SpanStatus">
+			Span operation timed out before completing.
 		</constant>
 		<constant name="SPAN_STATUS_INVALID_ARGUMENT" value="5" enum="SpanStatus">
+			Span operation failed due to invalid caller input.
 		</constant>
 		<constant name="SPAN_STATUS_NOT_FOUND" value="6" enum="SpanStatus">
+			Span target resource was not found.
 		</constant>
 		<constant name="SPAN_STATUS_PERMISSION_DENIED" value="7" enum="SpanStatus">
+			Span caller lacked permission to execute the operation.
 		</constant>
 		<constant name="SPAN_STATUS_RESOURCE_EXHAUSTED" value="8" enum="SpanStatus">
+			Span operation failed because a quota or resource was exhausted.
 		</constant>
 		<constant name="SPAN_STATUS_UNAUTHENTICATED" value="9" enum="SpanStatus">
+			Span request lacked valid authentication credentials.
 		</constant>
 		<constant name="SPAN_STATUS_UNAVAILABLE" value="10" enum="SpanStatus">
+			Span dependency or service was temporarily unavailable.
 		</constant>
 		<constant name="SPAN_STATUS_INTERNAL_ERROR" value="11" enum="SpanStatus">
+			Span operation encountered an internal error.
 		</constant>
 		<constant name="SESSION_OK" value="0" enum="SessionStatus">
+			Session is currently active and healthy.
 		</constant>
 		<constant name="SESSION_EXITED" value="1" enum="SessionStatus">
+			Session ended cleanly without recorded errors.
 		</constant>
 		<constant name="SESSION_ERRORED" value="2" enum="SessionStatus">
+			Session ended cleanly after recording one or more errors.
 		</constant>
 		<constant name="SESSION_CRASHED" value="3" enum="SessionStatus">
+			Session terminated due to a recovered native crash, fatal hang, or ANR.
 		</constant>
 		<constant name="SESSION_ABNORMAL" value="4" enum="SessionStatus">
+			Session terminated abnormally without a normal exit or crash artifact.
 		</constant>
 		<constant name="LOGGER_MASK_NONE" value="0" enum="LoggerMask" is_bitfield="true">
+			Matches no Godot logger diagnostics.
 		</constant>
 		<constant name="LOGGER_MASK_ERROR" value="1" enum="LoggerMask" is_bitfield="true">
+			Matches standard engine errors pushed via [code]push_error[/code] or C++ error macros.
 		</constant>
 		<constant name="LOGGER_MASK_WARNING" value="2" enum="LoggerMask" is_bitfield="true">
+			Matches engine warnings pushed via [code]push_warning[/code] or C++ warning macros.
 		</constant>
 		<constant name="LOGGER_MASK_SCRIPT" value="4" enum="LoggerMask" is_bitfield="true">
+			Matches script runtime errors (such as GDScript errors).
 		</constant>
 		<constant name="LOGGER_MASK_SHADER" value="8" enum="LoggerMask" is_bitfield="true">
+			Matches shader compilation or runtime errors.
 		</constant>
 		<constant name="LOGGER_MASK_MESSAGE" value="128" enum="LoggerMask" is_bitfield="true">
+			Matches ordinary engine log messages (eligible for logs/breadcrumbs; never promoted to error events).
 		</constant>
 		<constant name="STATE_UNINITIALIZED" value="0" enum="LifecycleState">
+			SDK has not been initialized yet.
 		</constant>
 		<constant name="STATE_DISABLED" value="1" enum="LifecycleState">
+			SDK was initialized with [member ObserveOptions.enabled] set to [code]false[/code].
 		</constant>
 		<constant name="STATE_INITIALIZING" value="2" enum="LifecycleState">
+			SDK startup is in progress.
 		</constant>
 		<constant name="STATE_RUNNING" value="3" enum="LifecycleState">
+			SDK is active and accepting telemetry.
 		</constant>
 		<constant name="STATE_SHUTTING_DOWN" value="4" enum="LifecycleState">
+			SDK is draining pending work and rejecting new telemetry.
 		</constant>
 		<constant name="STATE_STOPPED" value="5" enum="LifecycleState">
+			SDK has shut down and may be cleanly re-initialized.
 		</constant>
 		<constant name="DISCARD_QUEUE_OVERFLOW" value="0" enum="DiscardReason">
+			Item was rejected because the bounded in-memory queue reached capacity.
 		</constant>
 		<constant name="DISCARD_SPOOL_OVERFLOW" value="1" enum="DiscardReason">
+			An older spooled item was evicted because the persistent spool reached its byte cap.
 		</constant>
 		<constant name="DISCARD_RATE_LIMIT_BACKOFF" value="2" enum="DiscardReason">
+			Item was dropped while honoring server rate-limit backoff.
 		</constant>
 		<constant name="DISCARD_SAMPLE_RATE" value="3" enum="DiscardReason">
+			Item was excluded by configured sampling rules.
 		</constant>
 		<constant name="DISCARD_BEFORE_SEND" value="4" enum="DiscardReason">
+			Item was filtered out by a pre-admission processing hook.
 		</constant>
 		<constant name="DISCARD_NETWORK_ERROR" value="5" enum="DiscardReason">
+			Item was dropped after exhausting retries on network errors.
 		</constant>
 		<constant name="DISCARD_PERMANENT_HTTP_ERROR" value="6" enum="DiscardReason">
+			Item was rejected with a non-retryable HTTP status code.
 		</constant>
 		<constant name="DISCARD_SIZE_LIMIT" value="7" enum="DiscardReason">
+			Item exceeded configured envelope or attachment size limits.
 		</constant>
 		<constant name="DISCARD_THROTTLED" value="8" enum="DiscardReason">
+			Diagnostic was suppressed by the Godot logger rate-limiter or repeated-error deduplicator.
 		</constant>
 		<constant name="DISCARD_INVALID_RECORD" value="9" enum="DiscardReason">
+			Item failed synchronous validation or encoding.
 		</constant>
 		<constant name="CATEGORY_ERROR" value="0" enum="TelemetryCategory">
+			Error or message event telemetry category.
 		</constant>
 		<constant name="CATEGORY_LOG_ITEM" value="1" enum="TelemetryCategory">
+			Structured log item telemetry category.
 		</constant>
 		<constant name="CATEGORY_METRIC_BUCKET" value="2" enum="TelemetryCategory">
+			Structured metric sample telemetry category.
 		</constant>
 		<constant name="CATEGORY_TRANSACTION" value="3" enum="TelemetryCategory">
+			Distributed trace transaction telemetry category.
 		</constant>
 		<constant name="CATEGORY_ATTACHMENT" value="4" enum="TelemetryCategory">
+			Binary or file attachment telemetry category.
 		</constant>
 		<constant name="CATEGORY_FEEDBACK" value="5" enum="TelemetryCategory">
+			User feedback telemetry category.
 		</constant>
 		<constant name="CATEGORY_SESSION" value="6" enum="TelemetryCategory">
+			Application session telemetry category.
 		</constant>
 	</constants>
 </class>

@@ -20,6 +20,7 @@ namespace observe::core {
 inline constexpr std::size_t kAutoMetricCollectorCount = 4U;
 inline constexpr std::size_t kMaxAutoMetricStringAttributeLength = 128U;
 
+/// Independent opt-in automatic performance metric collectors.
 enum class AutoMetricCollector : uint8_t {
 	Frame = 0,
 	Rendering = 1,
@@ -27,6 +28,7 @@ enum class AutoMetricCollector : uint8_t {
 	Network = 3,
 };
 
+/// Enable flags and emission intervals for all automatic metric collectors.
 struct AutoMetricsScheduleConfig {
 	bool frame_enabled = false;
 	double frame_interval_seconds = 1.0;
@@ -45,6 +47,7 @@ struct AutoMetricsScheduleConfig {
 	}
 };
 
+/// Bit-like struct indicating which automatic metric collectors are due on a poll tick.
 struct DueAutoMetricCollectors {
 	bool frame = false;
 	bool rendering = false;
@@ -56,20 +59,24 @@ struct DueAutoMetricCollectors {
 	}
 };
 
-// Clamps a collector interval into [kMinMetricIntervalSeconds, kMaxMetricIntervalSeconds].
-// NaN or negative infinities map to kMinMetricIntervalSeconds; positive infinity maps to
-// kMaxMetricIntervalSeconds.
+/// Clamps a collector interval into [kMinMetricIntervalSeconds, kMaxMetricIntervalSeconds].
+/// NaN or negative infinities map to kMinMetricIntervalSeconds; positive infinity maps to
+/// kMaxMetricIntervalSeconds.
 [[nodiscard]] double clamp_auto_metric_interval_seconds(double seconds) noexcept;
 
-// Deterministic monotonic-clock scheduler for independent opt-in automatic metric collectors.
-// Not thread-safe; intended for single-owner main-loop invocation or external synchronization.
+/// Deterministic monotonic-clock scheduler for independent opt-in automatic metric collectors.
+/// Not thread-safe; intended for single-owner main-loop invocation or external synchronization.
 class AutoMetricsScheduler {
 public:
 	AutoMetricsScheduler() noexcept = default;
 
+	/// Applies collector enable flags and clamped intervals.
 	void configure(const AutoMetricsScheduleConfig &config) noexcept;
+	/// Starts or stops metric scheduling; stopping clears pending baselines.
 	void set_running(bool running) noexcept;
+	/// Suspends or resumes scheduling across application background/pause transitions.
 	void set_paused(bool paused) noexcept;
+	/// Clears established baseline timestamps so the next active poll re-anchors deadlines.
 	void reset_clock() noexcept;
 
 	[[nodiscard]] bool is_running() const noexcept {
@@ -85,9 +92,9 @@ public:
 	[[nodiscard]] std::optional<double>
 	next_due_seconds(AutoMetricCollector collector) const noexcept;
 
-	// Advances the scheduler to `monotonic_seconds` and returns collectors due for emission.
-	// On the first active call after start/reset, establishes baseline deadlines and returns none.
-	// Non-finite timestamps or calls while stopped/paused return none.
+	/// Advances the scheduler to `monotonic_seconds` and returns collectors due for emission.
+	/// On the first active call after start/reset, establishes baseline deadlines and returns none.
+	/// Non-finite timestamps or calls while stopped/paused return none.
 	[[nodiscard]] DueAutoMetricCollectors poll_due(double monotonic_seconds) noexcept;
 
 private:
@@ -109,8 +116,8 @@ private:
 	double last_active_monotonic_seconds_ = 0.0;
 };
 
-// Constant-memory Algorithm R (k = 1) reservoir sampler for per-frame durations in milliseconds.
-// Rejects non-finite and negative samples and supports deterministic RNG injection for testing.
+/// Constant-memory Algorithm R (k = 1) reservoir sampler for per-frame durations in milliseconds.
+/// Rejects non-finite and negative samples and supports deterministic RNG injection for testing.
 class FrameTimeReservoir {
 public:
 	using IndexGenerator = std::function<uint64_t(uint64_t upper_exclusive)>;
@@ -119,12 +126,12 @@ public:
 	explicit FrameTimeReservoir(uint64_t seed) noexcept;
 	explicit FrameTimeReservoir(IndexGenerator generator) noexcept;
 
-	// Records a frame duration in milliseconds. Returns false if non-finite or negative.
+	/// Records a frame duration in milliseconds. Returns false if non-finite or negative.
 	bool record_frame_time_ms(double frame_time_ms) noexcept;
 
-	// Consumes and returns the selected representative sample for the completed interval,
-	// resetting the reservoir for the next interval. Returns std::nullopt if no valid samples
-	// were recorded.
+	/// Consumes and returns the selected representative sample for the completed interval,
+	/// resetting the reservoir for the next interval. Returns std::nullopt if no valid samples
+	/// were recorded.
 	[[nodiscard]] std::optional<double> consume_sample() noexcept;
 
 	void reset() noexcept;
@@ -142,7 +149,7 @@ private:
 	double selected_ms_ = 0.0;
 };
 
-// Shared device/runtime context attributes attached to automatic game performance metrics.
+/// Shared device/runtime context attributes attached to automatic game performance metrics.
 struct CommonMetricContext {
 	std::string gpu_name;
 	int64_t cpu_cores = 0;
@@ -152,20 +159,21 @@ struct CommonMetricContext {
 	std::string scene;
 };
 
-// Converts physical memory bytes to GiB snapped to 0.01 precision. Returns std::nullopt for
-// non-positive or non-finite values.
+/// Converts physical memory bytes to GiB snapped to 0.01 precision. Returns std::nullopt for
+/// non-positive or non-finite values.
 [[nodiscard]] std::optional<double> physical_memory_bytes_to_gib(double bytes) noexcept;
 
-// Truncates a UTF-8 string to at most `max_bytes` bytes without splitting a multi-byte sequence
-// and strips ASCII control characters to keep metric attribute cardinality bounded and clean.
+/// Truncates a UTF-8 string to at most `max_bytes` bytes without splitting a multi-byte sequence
+/// and strips ASCII control characters to keep metric attribute cardinality bounded and clean.
 [[nodiscard]] std::string
 sanitize_bounded_metric_string(std::string_view input,
 							   std::size_t max_bytes = kMaxAutoMetricStringAttributeLength);
 
-// Builds bounded automatic metric attributes (`gpu.name`, `cpu.cores`, `ram.gb`, `res.x`, `res.y`,
-// `scene`), omitting missing, non-positive, or non-finite values and bounding string lengths.
+/// Builds bounded automatic metric attributes (`gpu.name`, `cpu.cores`, `ram.gb`, `res.x`, `res.y`,
+/// `scene`), omitting missing, non-positive, or non-finite values and bounding string lengths.
 [[nodiscard]] AttributeMap build_common_metric_attributes(const CommonMetricContext &context);
 
+/// Raw cumulative or popped byte and packet counters observed for a network host.
 struct NetworkTrafficSample {
 	double received_bytes = 0.0;
 	double sent_bytes = 0.0;
@@ -173,6 +181,7 @@ struct NetworkTrafficSample {
 	double sent_packets = 0.0;
 };
 
+/// Derived non-negative per-second network throughput and packet rates.
 struct NetworkTrafficRates {
 	double in_rate_bytes_per_sec = 0.0;
 	double out_rate_bytes_per_sec = 0.0;
@@ -180,16 +189,16 @@ struct NetworkTrafficRates {
 	double out_packets_per_sec = 0.0;
 };
 
-// Tracks an ENet host-ID baseline across popped host statistics and computes bounded,
-// non-negative per-second byte and packet rates.
+/// Tracks an ENet host-ID baseline across popped host statistics and computes bounded,
+/// non-negative per-second byte and packet rates.
 class NetworkRateEstimator {
 public:
 	NetworkRateEstimator() noexcept = default;
 
-	// Records a popped traffic sample for `host_id` at `monotonic_seconds`.
-	// The first observation for a given `host_id` establishes the baseline and returns
-	// std::nullopt. Subsequent observations for the same `host_id` with positive elapsed time
-	// and finite non-negative counters return computed rates.
+	/// Records a popped traffic sample for `host_id` at `monotonic_seconds`.
+	/// The first observation for a given `host_id` establishes the baseline and returns
+	/// std::nullopt. Subsequent observations for the same `host_id` with positive elapsed time
+	/// and finite non-negative counters return computed rates.
 	[[nodiscard]] std::optional<NetworkTrafficRates>
 	update(uint64_t host_id, double monotonic_seconds, const NetworkTrafficSample &sample) noexcept;
 
@@ -209,13 +218,13 @@ private:
 	double last_sample_monotonic_seconds_ = 0.0;
 };
 
-// Parses Linux/Android `/proc/self/statm` contents using `page_size_bytes` and returns the
-// resident set size in bytes, or std::nullopt if malformed or overflowing.
+/// Parses Linux/Android `/proc/self/statm` contents using `page_size_bytes` and returns the
+/// resident set size in bytes, or std::nullopt if malformed or overflowing.
 [[nodiscard]] std::optional<uint64_t>
 parse_proc_statm_resident_bytes(std::string_view statm_contents, uint64_t page_size_bytes) noexcept;
 
-// Queries the current process resident memory (RSS) in bytes using `mach_task_basic_info` on
-// Apple platforms and `/proc/self/statm` on Linux and Android.
+/// Queries the current process resident memory (RSS) in bytes using `mach_task_basic_info` on
+/// Apple platforms and `/proc/self/statm` on Linux and Android.
 [[nodiscard]] std::optional<uint64_t> query_process_resident_memory_bytes() noexcept;
 
 } // namespace observe::core

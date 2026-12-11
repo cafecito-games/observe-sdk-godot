@@ -17,6 +17,7 @@
 
 namespace observe::core {
 
+/// Bitmask constants filtering Godot engine diagnostic types across logger outputs.
 namespace logger_mask {
 inline constexpr uint32_t kNone = 0U;
 inline constexpr uint32_t kError = 1U << 0U;
@@ -46,6 +47,7 @@ inline constexpr std::size_t kMaxCommonFieldLength = 256U;
 inline constexpr double kMinMetricIntervalSeconds = 1.0;
 inline constexpr double kMaxMetricIntervalSeconds = 86400.0;
 
+/// Complete resolved configuration for an Observe SDK runtime instance.
 struct ObserveConfig {
 	// Core identity
 	bool enabled = true;
@@ -125,6 +127,7 @@ struct ObserveConfig {
 	[[nodiscard]] bool operator==(const ObserveConfig &) const = default;
 };
 
+/// Sparse configuration override set used during layered precedence resolution.
 struct ObserveConfigOverrides {
 	// Core identity
 	std::optional<bool> enabled;
@@ -205,54 +208,55 @@ struct ObserveConfigOverrides {
 	std::optional<bool> android_attach_anr_thread_dump;
 };
 
+/// Key-value map of allowlisted process environment variables.
 using EnvironmentMap = std::map<std::string, std::string>;
 
-// Allowlisted environment variables accepted during configuration resolution:
-// OBSERVE_ENDPOINT, OBSERVE_PROJECT_ID, OBSERVE_PROJECT_KEY, OBSERVE_SERVICE,
-// OBSERVE_SERVER_ID, OBSERVE_ENVIRONMENT, OBSERVE_RELEASE, OBSERVE_DISTRIBUTION,
-// OBSERVE_ENABLED, OBSERVE_DEBUG.
+/// Returns the allowlisted environment variables accepted during configuration resolution:
+/// OBSERVE_ENDPOINT, OBSERVE_PROJECT_ID, OBSERVE_PROJECT_KEY, OBSERVE_SERVICE,
+/// OBSERVE_SERVER_ID, OBSERVE_ENVIRONMENT, OBSERVE_RELEASE, OBSERVE_DISTRIBUTION,
+/// OBSERVE_ENABLED, OBSERVE_DEBUG.
 [[nodiscard]] std::span<const std::string_view> supported_environment_variables() noexcept;
 
-// Reads only allowlisted Observe environment variables from the current process environment.
-// Caller must ensure the process environment is not concurrently modified on another thread.
+/// Reads only allowlisted Observe environment variables from the current process environment.
+/// Caller must ensure the process environment is not concurrently modified on another thread.
 [[nodiscard]] EnvironmentMap read_process_environment();
 
-// Parses allowlisted environment variables from `env_map` into configuration overrides.
-// Unknown keys are ignored; empty string values are ignored; boolean keys accept
-// case-insensitive true/1/yes/on or false/0/no/off.
+/// Parses allowlisted environment variables from `env_map` into configuration overrides.
+/// Unknown keys are ignored; empty string values are ignored; boolean keys accept
+/// case-insensitive true/1/yes/on or false/0/no/off.
 [[nodiscard]] ObserveConfigOverrides parse_environment_overrides(const EnvironmentMap &env_map);
 
-// Applies every populated field in `overrides` onto `target`.
+/// Applies every populated field in `overrides` onto `target`.
 void apply_config_overrides(ObserveConfig &target, const ObserveConfigOverrides &overrides);
 
-// Resolves configuration deterministically with precedence:
-// explicit_overrides > env_map > project_settings_overrides > defaults.
-// Pure function with no global state or environment mutation; safe from any thread.
+/// Resolves configuration deterministically with precedence:
+/// explicit_overrides > env_map > project_settings_overrides > defaults.
+/// Pure function with no global state or environment mutation; safe from any thread.
 [[nodiscard]] ObserveConfig resolve_config(const ObserveConfig &defaults,
 										   const ObserveConfigOverrides &project_settings_overrides,
 										   const EnvironmentMap &env_map,
 										   const ObserveConfigOverrides &explicit_overrides);
 
-// Validates an endpoint URL fail-closed: requires http:// or https:// scheme, valid host,
-// optional port in [1, 65535], and rejects userinfo, query, fragment, whitespace, control
-// characters, backslashes, and parent traversal path segments.
+/// Validates an endpoint URL fail-closed: requires http:// or https:// scheme, valid host,
+/// optional port in [1, 65535], and rejects userinfo, query, fragment, whitespace, control
+/// characters, backslashes, and parent traversal path segments.
 [[nodiscard]] Status validate_endpoint(std::string_view endpoint);
 
-// Validates a project identifier fail-closed: non-empty, <= 128 bytes, not '.' or '..',
-// and restricted to ASCII [A-Za-z0-9._-].
+/// Validates a project identifier fail-closed: non-empty, <= 128 bytes, not '.' or '..',
+/// and restricted to ASCII [A-Za-z0-9._-].
 [[nodiscard]] Status validate_project_id(std::string_view project_id);
 
-// Validates a project ingest key fail-closed: non-empty, <= 256 bytes, printable ASCII without
-// whitespace, commas, or control characters. Error messages never include the key value.
+/// Validates a project ingest key fail-closed: non-empty, <= 256 bytes, printable ASCII without
+/// whitespace, commas, or control characters. Error messages never include the key value.
 [[nodiscard]] Status validate_project_key(std::string_view project_key);
 
-// Validates all fields of `config` fail-closed. When `config.enabled` is true, endpoint,
-// project_id, and project_key are strictly required; when disabled, empty credentials are
-// permitted while all numeric bounds, masks, intervals, and non-empty strings remain validated.
+/// Validates all fields of `config` fail-closed. When `config.enabled` is true, endpoint,
+/// project_id, and project_key are strictly required; when disabled, empty credentials are
+/// permitted while all numeric bounds, masks, intervals, and non-empty strings remain validated.
 [[nodiscard]] Status validate_config(const ObserveConfig &config);
 
-// Formats a deterministic diagnostic summary of `config` for logging or inspection.
-// Never includes `config.project_key` under any circumstance.
+/// Formats a deterministic diagnostic summary of `config` for logging or inspection.
+/// Never includes `config.project_key` under any circumstance.
 [[nodiscard]] std::string format_redacted_summary(const ObserveConfig &config);
 
 } // namespace observe::core

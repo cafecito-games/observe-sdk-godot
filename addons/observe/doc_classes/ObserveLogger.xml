@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveLogger" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Structured logger facade for emitting severity-tagged logs with scalar attributes to Observe.
 	</brief_description>
 	<description>
+		[ObserveLogger] provides convenience methods for sending structured [ObserveLog] records at each severity level. Obtain an instance via [method ObserveSDK.get_logger] or construct one directly with [code]ObserveLogger.new()[/code].
+		Each method validates inputs synchronously, deep-copies [param attributes], attaches active scope attributes and trace context, runs any [code]before_send_log[/code] hook, and admits the record non-blockingly.
+		[codeblock]
+		var logger := ObserveSDK.get_logger()
+		logger.info("Matchmaking queue joined", {"region": "us-east", "party_size": 3})
+		logger.warn("High ping detected", {"rtt_ms": 215})
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -12,6 +20,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log at [constant ObserveSDK.LEVEL_DEBUG] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="error">
@@ -19,6 +28,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log at [constant ObserveSDK.LEVEL_ERROR] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="fatal">
@@ -26,6 +36,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log at [constant ObserveSDK.LEVEL_FATAL] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="info">
@@ -33,6 +44,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log at [constant ObserveSDK.LEVEL_INFO] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="trace">
@@ -40,6 +52,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log at [constant ObserveSDK.LEVEL_TRACE] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="warn">
@@ -47,6 +60,7 @@
 			<param index="0" name="body" type="String" />
 			<param index="1" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Emits a structured log at [constant ObserveSDK.LEVEL_WARNING] with message [param body] and synchronously copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 	</methods>

@@ -10,73 +10,103 @@ extends PanelContainer
 ## applying un-overridable local overrides. When screenshot capture is enabled on
 ## a graphical viewport, the form hides itself for one frame before capturing so
 ## the feedback UI does not obscure the game scene.
+## [codeblock]
+## var form := preload("res://addons/observe/resources/observe_feedback_form.tscn").instantiate()
+## form.associated_event_id = last_event_id
+## form.feedback_submitted.connect(func(res: ObserveCaptureResult) -> void:
+##     print("Submitted: ", res.is_accepted())
+## )
+## add_child(form)
+## [/codeblock]
 
+## Emitted on the main thread after [method submit_feedback] invokes
+## [method ObserveSDK.capture_feedback], carrying the synchronous capture result.
 signal feedback_submitted(result: ObserveCaptureResult)
+## Emitted when the player cancels the form via the Cancel button or [method cancel].
 signal feedback_cancelled()
 signal _frame_post_draw_received()
 
+## Default maximum character count allowed in the feedback message field.
 const DEFAULT_MAX_MESSAGE_LENGTH := 4096
+## Default JPEG compression quality used when capturing an optional screenshot.
 const DEFAULT_SCREENSHOT_QUALITY := 0.75
+## Width threshold in pixels below which the form switches to a stacked mobile button layout.
 const MOBILE_VIEWPORT_WIDTH_THRESHOLD := 600.0
+## Minimum button height in pixels when using the desktop layout.
 const DESKTOP_BUTTON_MIN_HEIGHT := 36.0
+## Minimum touch-friendly button height in pixels when using the mobile layout.
 const MOBILE_BUTTON_MIN_HEIGHT := 44.0
 
+## Heading displayed at the top of the feedback form. Hidden when empty.
 @export var title_text: String = "Send Feedback":
 	set(value):
 		title_text = value
 		_sync_ui_from_exports()
 
+## Short prompt displayed below [member title_text]. Hidden when empty.
 @export var description_text: String = "Describe what happened so we can investigate.":
 	set(value):
 		description_text = value
 		_sync_ui_from_exports()
 
+## Label text displayed on the primary submission button.
 @export var submit_button_text: String = "Submit":
 	set(value):
 		submit_button_text = value
 		_sync_ui_from_exports()
 
+## Label text displayed on the cancel button.
 @export var cancel_button_text: String = "Cancel":
 	set(value):
 		cancel_button_text = value
 		_sync_ui_from_exports()
 
+## Optional 32-character lowercase hex event ID to link submitted feedback to a prior event.
 @export var associated_event_id: String = ""
 
+## Minimum number of whitespace-separated words required in the feedback message.
 @export_range(1, 100, 1) var minimum_words: int = 2:
 	set(value):
 		minimum_words = maxi(1, value)
 
+## Maximum character length accepted in the feedback message field.
 @export_range(1, 16384, 1) var max_message_length: int = DEFAULT_MAX_MESSAGE_LENGTH:
 	set(value):
 		max_message_length = maxi(1, value)
 		_clamp_message_text()
 		_update_character_count()
 
+## Whether to display the "Include screenshot" option and permit viewport screenshot attachment.
 @export var allow_screenshot: bool = true:
 	set(value):
 		allow_screenshot = value
 		_sync_ui_from_exports()
 
+## Initial checked state of the "Include screenshot" checkbox when the form opens or resets.
 @export var include_screenshot_by_default: bool = true:
 	set(value):
 		include_screenshot_by_default = value
 		if _screenshot_checkbox != null:
 			_screenshot_checkbox.button_pressed = value
 
+## Whether to display the optional reporter name input field.
 @export var show_name_field: bool = true:
 	set(value):
 		show_name_field = value
 		_sync_ui_from_exports()
 
+## Whether to display the optional contact email input field.
 @export var show_email_field: bool = true:
 	set(value):
 		show_email_field = value
 		_sync_ui_from_exports()
 
+## Automatically hides the form after a feedback submission is accepted.
 @export var hide_after_submit: bool = true
+## Automatically clears all form fields after a feedback submission is accepted.
 @export var clear_after_submit: bool = true
 
+## JPEG quality in [code][0.1, 1.0][/code] used when encoding an attached screenshot.
 @export_range(0.1, 1.0, 0.05) var screenshot_quality: float = DEFAULT_SCREENSHOT_QUALITY:
 	set(value):
 		screenshot_quality = clampf(value, 0.1, 1.0)
@@ -328,6 +358,7 @@ func _update_responsive_layout() -> void:
 	update_layout_for_width(width)
 
 
+## Switches button layout and minimum heights between desktop and mobile modes for [param width].
 func update_layout_for_width(width: float) -> void:
 	_ensure_ui_bound()
 	if _button_row == null:
@@ -341,11 +372,13 @@ func update_layout_for_width(width: float) -> void:
 		_submit_button.custom_minimum_size.y = min_btn_height
 
 
+## Returns [code]true[/code] when the form is currently using the narrow mobile layout.
 func is_mobile_layout() -> bool:
 	_update_responsive_layout()
 	return _mobile_layout
 
 
+## Counts whitespace-separated words in [param text] for message validation.
 static func count_words(text: String) -> int:
 	var trimmed: String = text.strip_edges()
 	if trimmed.is_empty():
@@ -363,28 +396,33 @@ static func count_words(text: String) -> int:
 	return count
 
 
+## Sets the reporter name input field to [param value].
 func set_name_text(value: String) -> void:
 	_ensure_ui_bound()
 	if _name_input != null:
 		_name_input.text = value
 
 
+## Returns the trimmed reporter name text entered by the user.
 func get_name_text() -> String:
 	_ensure_ui_bound()
 	return _name_input.text.strip_edges() if _name_input != null else ""
 
 
+## Sets the contact email input field to [param value].
 func set_email_text(value: String) -> void:
 	_ensure_ui_bound()
 	if _email_input != null:
 		_email_input.text = value
 
 
+## Returns the trimmed contact email text entered by the user.
 func get_email_text() -> String:
 	_ensure_ui_bound()
 	return _email_input.text.strip_edges() if _email_input != null else ""
 
 
+## Sets the feedback message text, clamping it to [member max_message_length].
 func set_message_text(value: String) -> void:
 	_ensure_ui_bound()
 	if _message_input == null:
@@ -398,27 +436,32 @@ func set_message_text(value: String) -> void:
 	_update_character_count()
 
 
+## Returns the current feedback message text.
 func get_message_text() -> String:
 	_ensure_ui_bound()
 	return _message_input.text if _message_input != null else ""
 
 
+## Sets whether the "Include screenshot" checkbox is checked.
 func set_include_screenshot(enabled: bool) -> void:
 	_ensure_ui_bound()
 	if _screenshot_checkbox != null:
 		_screenshot_checkbox.button_pressed = enabled
 
 
+## Returns [code]true[/code] when screenshots are enabled and the checkbox is checked.
 func is_screenshot_included() -> bool:
 	_ensure_ui_bound()
 	return allow_screenshot and _screenshot_checkbox != null and _screenshot_checkbox.button_pressed
 
 
+## Returns the current inline validation or submission error message, or empty if none.
 func get_status_message() -> String:
 	_ensure_ui_bound()
 	return _status_label.text if _status_label != null else ""
 
 
+## Clears all input fields, resets the screenshot checkbox to its default, and clears status text.
 func clear_form() -> void:
 	_ensure_ui_bound()
 	if _name_input != null:
@@ -435,6 +478,7 @@ func clear_form() -> void:
 	_set_status_message("")
 
 
+## Validates the current form inputs and returns an error message, or an empty string if valid.
 func validate_form() -> String:
 	_ensure_ui_bound()
 	var message: String = get_message_text().strip_edges()
@@ -451,6 +495,7 @@ func validate_form() -> String:
 	return ""
 
 
+## Cancels feedback entry if no submission is in flight and emits [signal feedback_cancelled].
 func cancel() -> void:
 	_ensure_ui_bound()
 	if _submitting:
@@ -459,6 +504,10 @@ func cancel() -> void:
 	feedback_cancelled.emit()
 
 
+## Validates inputs, optionally hides the form for one frame to capture a viewport screenshot,
+## submits an [ObserveFeedback] via [method ObserveSDK.capture_feedback], and emits
+## [signal feedback_submitted]. Returns [code]null[/code] if validation fails or submission is
+## already in progress.
 func submit_feedback() -> ObserveCaptureResult:
 	_ensure_ui_bound()
 	if _submitting:

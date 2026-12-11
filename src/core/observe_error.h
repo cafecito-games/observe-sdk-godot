@@ -9,6 +9,7 @@
 
 namespace observe::core {
 
+/// Canonical SDK status and error codes shared across core, transport, and Godot API layers.
 enum class ErrorCode : int32_t {
 	Ok = 0,
 	InvalidArgument = 1,
@@ -41,6 +42,7 @@ enum class ErrorCode : int32_t {
 	InternalError = 28,
 };
 
+/// Returns the stable snake_case identifier for `code` (or `"unknown"` if out of range).
 [[nodiscard]] constexpr std::string_view error_code_name(ErrorCode code) noexcept {
 	switch (code) {
 	case ErrorCode::Ok:
@@ -105,6 +107,7 @@ enum class ErrorCode : int32_t {
 	return "unknown";
 }
 
+/// Lightweight value-type operation result carrying an ErrorCode and diagnostic message.
 struct Status {
 	ErrorCode code = ErrorCode::Ok;
 	std::string message;
@@ -122,6 +125,7 @@ struct Status {
 	}
 };
 
+/// Synchronous admission result for producer calls; `event_id` is set only when accepted.
 struct CaptureResult {
 	ErrorCode code = ErrorCode::Ok;
 	std::string event_id;
@@ -140,6 +144,7 @@ struct CaptureResult {
 	}
 };
 
+/// Ordered telemetry severity levels from Trace (0) to Fatal (5).
 enum class SeverityLevel : int32_t {
 	Trace = 0,
 	Debug = 1,
@@ -149,12 +154,14 @@ enum class SeverityLevel : int32_t {
 	Fatal = 5,
 };
 
+/// Aggregation kind for metric samples (counter, gauge, or distribution).
 enum class MetricKind : int32_t {
 	Counter = 0,
 	Gauge = 1,
 	Distribution = 2,
 };
 
+/// Standardized distributed tracing span completion status codes.
 enum class SpanStatus : int32_t {
 	Unset = 0,
 	Ok = 1,
@@ -170,6 +177,7 @@ enum class SpanStatus : int32_t {
 	InternalError = 11,
 };
 
+/// Lifecycle status values emitted on session updates.
 enum class SessionStatus : int32_t {
 	Ok = 0,
 	Exited = 1,
@@ -178,6 +186,7 @@ enum class SessionStatus : int32_t {
 	Abnormal = 4,
 };
 
+/// Explicit discard reasons reported via signals and client reports (no silent drops).
 enum class DiscardReason : int32_t {
 	QueueOverflow = 0,
 	SpoolOverflow = 1,
@@ -191,6 +200,7 @@ enum class DiscardReason : int32_t {
 	InvalidRecord = 9,
 };
 
+/// Telemetry item categories used in drop accounting and rate-limit buckets.
 enum class TelemetryCategory : int32_t {
 	Error = 0,
 	LogItem = 1,
@@ -201,6 +211,7 @@ enum class TelemetryCategory : int32_t {
 	Session = 6,
 };
 
+/// Spool priority class ensuring crash and error evidence survive standard telemetry pressure.
 enum class PriorityClass : int32_t {
 	Crash = 0,
 	Error = 1,

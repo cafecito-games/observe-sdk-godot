@@ -1,8 +1,17 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveMetric" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Structured metric sample record representing a counter, gauge, or distribution measurement.
 	</brief_description>
 	<description>
+		[ObserveMetric] represents an individual metric sample passed to [method ObserveSDK.set_before_send_metric] hooks or instantiated directly via [code]ObserveMetric.new()[/code] or [method create].
+		Numeric [member value] must be finite, and caller-owned [member attributes] are validated and deep-copied synchronously.
+		[codeblock]
+		ObserveSDK.set_before_send_metric(func(metric: ObserveMetric) -&gt; ObserveMetric:
+			metric.set_attribute("platform", OS.get_name())
+			return metric
+		)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -15,12 +24,14 @@
 			<param index="3" name="unit" type="String" default="&quot;&quot;" />
 			<param index="4" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Creates a new [ObserveMetric] with [enum ObserveSDK.MetricKind] [param kind], metric [param name], finite numeric [param value], optional [param unit], and a validated copy of [param attributes].
 			</description>
 		</method>
 		<method name="remove_attribute">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the structured attribute named [param key] from this metric sample if present.
 			</description>
 		</method>
 		<method name="set_attribute">
@@ -28,25 +39,34 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets scalar or homogeneous scalar-array attribute [param key] to a validated deep copy of [param value].
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="attributes" type="Dictionary" setter="set_attributes" getter="get_attributes" default="{}">
+			Scalar and homogeneous scalar-array attributes attached to this metric sample. Validated and deep-copied synchronously on assignment.
 		</member>
 		<member name="kind" type="int" setter="set_kind" getter="get_kind" default="0">
+			Metric aggregation type from [enum ObserveSDK.MetricKind] ([constant ObserveSDK.METRIC_COUNTER], [constant ObserveSDK.METRIC_GAUGE], or [constant ObserveSDK.METRIC_DISTRIBUTION]).
 		</member>
 		<member name="name" type="String" setter="set_name" getter="get_name" default="&quot;&quot;">
+			Canonical metric name (for example, [code]"game.fps"[/code] or [code]"network.rtt"[/code]).
 		</member>
 		<member name="span_id" type="String" setter="set_span_id" getter="get_span_id" default="&quot;&quot;">
+			Optional 16-character lowercase hexadecimal span ID correlating this metric with an active [ObserveSpan].
 		</member>
 		<member name="timestamp" type="float" setter="set_timestamp" getter="get_timestamp" default="0.0">
+			Unix epoch timestamp in seconds when the metric sample was recorded. Populated automatically if left at [code]0.0[/code].
 		</member>
 		<member name="trace_id" type="String" setter="set_trace_id" getter="get_trace_id" default="&quot;&quot;">
+			Optional 32-character lowercase hexadecimal trace ID correlating this metric with an active distributed trace.
 		</member>
 		<member name="unit" type="String" setter="set_unit" getter="get_unit" default="&quot;&quot;">
+			Optional measurement unit string (for example, [code]"millisecond"[/code], [code]"byte"[/code], or [code]"percent"[/code]).
 		</member>
 		<member name="value" type="float" setter="set_value" getter="get_value" default="0.0">
+			Finite floating-point measurement value for this metric sample.
 		</member>
 	</members>
 </class>
