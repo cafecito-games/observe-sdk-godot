@@ -256,6 +256,28 @@ void ObserveRuntimeHub::set_main_thread_wakeup(std::function<void()> wakeup) {
 	main_thread_wakeup_ = std::move(wakeup);
 }
 
+void ObserveRuntimeHub::add_lifecycle_observer(LifecycleObserver observer) {
+	if (!observer) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(integration_hooks_mutex_);
+	lifecycle_observers_.push_back(std::move(observer));
+}
+
+void ObserveRuntimeHub::add_event_enricher(EventEnricher enricher) {
+	if (!enricher) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(integration_hooks_mutex_);
+	event_enrichers_.push_back(std::move(enricher));
+}
+
+void ObserveRuntimeHub::clear_integration_hooks() {
+	std::lock_guard<std::mutex> lock(integration_hooks_mutex_);
+	lifecycle_observers_.clear();
+	event_enrichers_.clear();
+}
+
 core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	const core::Status begin_status = lifecycle_.begin_initialize(config);
 	if (!begin_status.ok()) {
@@ -288,6 +310,20 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		(void)start_session();
 	}
 
+	{
+		std::vector<LifecycleObserver> observers_copy;
+		{
+			std::lock_guard<std::mutex> lock(integration_hooks_mutex_);
+			observers_copy = lifecycle_observers_;
+		}
+		for (const LifecycleObserver &observer : observers_copy) {
+			try {
+				observer(true, config);
+			} catch (...) {
+			}
+		}
+	}
+
 	if (config.debug) {
 		record_diagnostic(core::SeverityLevel::Debug,
 						  "Initialized " + core::format_redacted_summary(config));
@@ -313,6 +349,23 @@ core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 	if (state == core::LifecycleState::Uninitialized || state == core::LifecycleState::Stopped ||
 		state == core::LifecycleState::Disabled) {
 		return core::Status::success();
+	}
+
+	const core::ObserveConfig previous_config =
+		lifecycle_.active_config().value_or(core::ObserveConfig{});
+
+	{
+		std::vector<LifecycleObserver> observers_copy;
+		{
+			std::lock_guard<std::mutex> lock(integration_hooks_mutex_);
+			observers_copy = lifecycle_observers_;
+		}
+		for (const LifecycleObserver &observer : observers_copy) {
+			try {
+				observer(false, previous_config);
+			} catch (...) {
+			}
+		}
 	}
 
 	if (state == core::LifecycleState::Running) {
@@ -478,6 +531,20 @@ core::CaptureResult ObserveRuntimeHub::capture_event(core::EventRecord record) {
 		record_drop(core::DiscardReason::SampleRate, core::TelemetryCategory::Error);
 		return core::CaptureResult::reject(core::ErrorCode::SampledOut,
 										   "Event discarded by error_sample_rate.");
+	}
+
+	{
+		std::vector<EventEnricher> enrichers_copy;
+		{
+			std::lock_guard<std::mutex> lock(integration_hooks_mutex_);
+			enrichers_copy = event_enrichers_;
+		}
+		for (const EventEnricher &enricher : enrichers_copy) {
+			try {
+				enricher(record, *config);
+			} catch (...) {
+			}
+		}
 	}
 
 	core::HookResult<core::EventRecord> hook_result =

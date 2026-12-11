@@ -96,6 +96,15 @@ public:
 	ObserveRuntimeHub(ObserveRuntimeHub &&) = delete;
 	ObserveRuntimeHub &operator=(ObserveRuntimeHub &&) = delete;
 
+	using LifecycleObserver =
+		std::function<void(bool initialized, const core::ObserveConfig &config)>;
+	using EventEnricher =
+		std::function<void(core::EventRecord &event, const core::ObserveConfig &config)>;
+
+	void add_lifecycle_observer(LifecycleObserver observer);
+	void add_event_enricher(EventEnricher enricher);
+	void clear_integration_hooks();
+
 	/// Returns the process-wide runtime hub singleton.
 	[[nodiscard]] static ObserveRuntimeHub &instance();
 
@@ -169,6 +178,10 @@ private:
 	mutable std::mutex events_mutex_;
 	std::deque<MainThreadEvent> pending_events_;
 	std::function<void()> main_thread_wakeup_;
+
+	mutable std::mutex integration_hooks_mutex_;
+	std::vector<LifecycleObserver> lifecycle_observers_;
+	std::vector<EventEnricher> event_enrichers_;
 
 	std::atomic<uint64_t> accepted_count_{0U};
 	std::atomic<uint64_t> rejected_invalid_count_{0U};
