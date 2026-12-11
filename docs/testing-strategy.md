@@ -1,0 +1,148 @@
+# Testing and Verification Strategy
+
+## 1. Test layers
+
+### Pure core tests
+
+Run without Godot where possible:
+
+- configuration and scalar/container validation;
+- endpoint/project identity parsing;
+- secure-ID formatting using deterministic test randomness;
+- record immutability and scope merge rules;
+- sampling decisions;
+- envelope framing and golden payloads;
+- queue sequencing, batching, watermarks, and shutdown state machine;
+- retry classification and delay parsing;
+- spool atomicity, recovery, quarantine, priority, and cap behavior;
+- recovery-ledger state transitions.
+
+### Godot headless tests
+
+Run the pinned Cafecito Linux editor/runtime:
+
+- class registration and documentation;
+- Project Settings and initialization precedence;
+- GDScript public API shape;
+- `Dictionary`/`Array`/byte copy behavior;
+- main-thread signal delivery;
+- scope/span restoration;
+- logger recursion and diagnostic masks;
+- screenshot/scene-tree/feedback resources where headless behavior permits;
+- automatic metrics lifecycle.
+
+### Live Observe black-box tests
+
+Start a pinned Observe server, configure a project, run a standalone fixture game, flush, then query
+the public API. Assert stored values for:
+
+- metric type, value, unit, attributes, trace ID, and span ID;
+- log level, body, source fields, attributes, and correlation;
+- event type/value/frames, breadcrumbs, user/tags/contexts, fingerprint, and event ID;
+- exact attachment bytes, content type, filename, and SHA-256;
+- feedback association;
+- transaction name/op/status/children and trace identifiers;
+- release session transitions;
+- client-report reason/count.
+
+Do not consider HTTP 200 alone a passing integration test.
+
+## 2. Delivery failure matrix
+
+The test transport/server must simulate:
+
+- connection refusal before any bytes;
+- connection loss after a request may have arrived;
+- TLS validation failure;
+- attempt timeout;
+- HTTP 200, 202, 408, 425, 429, each 5xx class, redirect, and representative permanent 4xx;
+- valid integer/date `Retry-After` and malformed forms;
+- multiple applicable rate-limit headers where the longest delay wins;
+- oversized and streaming response bodies;
+- queue full while another request is in flight;
+- spool cap pressure across priority classes;
+- process death after durable write, during attempt, and after server acceptance before local delete;
+- corrupt, truncated, duplicated, traversal-named, and oversized spool/recovery entries;
+- flush timeout and shutdown reentry.
+
+Assertions include attempt count, byte-identical retries, retained/deleted files, counters, signals,
+client reports, and watermark completion.
+
+## 3. Platform matrix
+
+| Target | Build | Runtime | Export/package inspection |
+| --- | --- | --- | --- |
+| Linux x86_64 | native CI | headless and native process | ELF, handler, staged slice |
+| macOS arm64 | macOS CI | native process | Mach-O, framework embedding, arm64 only |
+| Android x86_64 | Android CI | emulator | AAR, JNI, exported APK/AAB |
+| Android arm64-v8a | cross/native build | binary inspection; device smoke before GA | AAR and APK/AAB ABI |
+| iOS arm64 simulator | macOS CI | arm64 simulator | XCFramework simulator library/export |
+| iOS arm64 device | macOS CI | documented signed-device RC smoke | XCFramework device library/export |
+
+Unsupported architectures are negative-tested: no accidental universal macOS claim, Intel slice,
+32-bit Android library, or unsupported manifest entry may appear.
+
+## 4. Crash, hang, and ANR verification
+
+Each applicable runtime test uses a subprocess or automation harness so the test runner survives.
+The sequence is:
+
+1. launch a known release/session and write ordinary correlated telemetry;
+2. induce the platform failure using a test-only trigger excluded from release API/docs;
+3. prove the process terminated or watchdog condition occurred;
+4. relaunch with the network unavailable and verify the artifact/ledger remains;
+5. restore the network and wait for acknowledgement;
+6. query Observe for one crash/hang/ANR event and exactly one crashed session;
+7. verify raw attachment bytes and frozen release/environment/device metadata;
+8. verify an application frame is actionable after matching DIF publication;
+9. relaunch again and prove the acknowledged artifact is not emitted again;
+10. repeat with a lost acknowledgement and permit a duplicate event while still preventing a
+    second session transition.
+
+Crash-path instrumentation should be tested under sanitizers where compatible and audited for
+allocation, unsafe locks, Godot calls, and network access.
+
+## 5. Concurrency and race testing
+
+Stress concurrent producers, scope mutations, span activation, queue pressure, backgrounding,
+flush, and shutdown. Use ThreadSanitizer or equivalent host tooling on the core where possible.
+Test that caller mutation after return cannot change serialized data.
+
+Use deterministic schedulers/fakes for state-machine tests; reserve timing-dependent tests for a
+small integration layer. No correctness test should depend on arbitrary sleep when an observable
+condition can be awaited.
+
+## 6. Security and privacy testing
+
+- Fuzz or property-test envelope framing, rate-limit parsers, trace headers, spool filenames, and
+  recovery metadata.
+- Scan logs and errors for configured project keys and auth headers.
+- Verify redirects never receive authorization.
+- Verify unsupported Godot objects/callables/resources are rejected rather than stringified.
+- Verify PII controls for IP, hostname, paths, local variables, screenshots, scene tree, and logs.
+- Verify symlinks/path traversal cannot attach or delete arbitrary files.
+- Scan release binaries and dependency manifests for forbidden Sentry SDK dependencies.
+
+## 7. CI shape
+
+Suggested jobs:
+
+```text
+host-format-lint
+core-unit-sanitizers
+linux-build-headless
+observe-black-box
+android-build-inspect
+android-emulator
+apple-build-inspect
+macos-runtime
+ios-simulator
+package-reproducibility
+external-consumer
+dependency-license-security
+```
+
+Fast checks run on every change. Platform jobs use path filtering only when the repository's
+required-check configuration still reports a conclusive status. Release candidates run the full
+matrix regardless of changed paths.
+
