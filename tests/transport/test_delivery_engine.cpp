@@ -1122,6 +1122,63 @@ TEST_CASE("multi-threaded producer, flush, background, drain_outcomes, and shutd
 	REQUIRE(engine.shutdown(5000U).ok());
 }
 
+TEST_CASE("events with attachments are isolated into their own envelopes") {
+	ScopedTempDir temp_dir("observe_attach_batch");
+	ObserveConfig config = make_test_config(temp_dir.path);
+	config.batch_size = 10U;
+	config.flush_interval_ms = 60000U;
+
+	auto adapter = std::make_shared<FakeHttpTransportAdapter>();
+	DeliveryEngine engine(config, adapter, make_fast_hooks());
+	REQUIRE(engine.start().ok());
+
+	const std::string first_event_id = "11111111111111111111111111111111";
+	const std::string attached_event_id = "22222222222222222222222222222222";
+	const std::string trailing_event_id = "33333333333333333333333333333333";
+
+	REQUIRE(engine.enqueue_event(make_event(first_event_id, "plain first event")).accepted());
+
+	EventRecord attached_event = make_event(attached_event_id, "event carrying attachment");
+	AttachmentRecord attachment;
+	attachment.filename = "note.bin";
+	attachment.content_type = "application/octet-stream";
+	attachment.bytes = {0x01U, 0x02U, 0x03U, 0x04U};
+	attached_event.attachments.push_back(std::move(attachment));
+	REQUIRE(engine.enqueue_event(std::move(attached_event)).accepted());
+
+	REQUIRE(engine.enqueue_event(make_event(trailing_event_id, "plain trailing event")).accepted());
+
+	const FlushResult flush = engine.flush(5000U);
+	CHECK(flush.completed);
+	CHECK(flush.status.ok());
+
+	const std::vector<HttpRequest> requests = adapter->requests();
+	REQUIRE(requests.size() == 3U);
+
+	const std::string first_body = body_as_string(requests[0].body);
+	const std::string attached_body = body_as_string(requests[1].body);
+	const std::string trailing_body = body_as_string(requests[2].body);
+
+	CHECK(first_body.find(first_event_id) != std::string::npos);
+	CHECK(first_body.find(attached_event_id) == std::string::npos);
+	CHECK(first_body.find("\"type\":\"attachment\"") == std::string::npos);
+
+	const std::size_t header_end = attached_body.find('\n');
+	REQUIRE(header_end != std::string::npos);
+	const std::string attached_envelope_header = attached_body.substr(0U, header_end);
+	CHECK(attached_envelope_header.find("\"event_id\":\"" + attached_event_id + "\"") !=
+		  std::string::npos);
+	CHECK(attached_body.find("\"type\":\"attachment\"") != std::string::npos);
+	CHECK(attached_body.find("note.bin") != std::string::npos);
+	CHECK(attached_body.find(first_event_id) == std::string::npos);
+	CHECK(attached_body.find(trailing_event_id) == std::string::npos);
+
+	CHECK(trailing_body.find(trailing_event_id) != std::string::npos);
+	CHECK(trailing_body.find("\"type\":\"attachment\"") == std::string::npos);
+
+	REQUIRE(engine.shutdown(5000U).ok());
+}
+
 #if defined(__APPLE__)
 namespace {
 

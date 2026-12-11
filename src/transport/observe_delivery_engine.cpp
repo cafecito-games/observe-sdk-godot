@@ -1049,12 +1049,29 @@ void DeliveryEngine::worker_main() {
 		}
 
 		if (dispatch_batch) {
+			const auto record_has_attachments = [](const TelemetryRecordVariant &payload) -> bool {
+				if (const auto *event = std::get_if<core::EventRecord>(&payload)) {
+					return !event->attachments.empty();
+				}
+				if (const auto *feedback = std::get_if<core::FeedbackRecord>(&payload)) {
+					return !feedback->attachments.empty();
+				}
+				return false;
+			};
+
 			const std::size_t take_count = std::min(pending_queue_.size(), config_.batch_size);
 			std::vector<PendingRecord> batch_items;
 			batch_items.reserve(take_count);
 			uint64_t batch_max_seq = 0U;
+			bool batch_has_attachments = false;
 			for (std::size_t idx = 0U; idx < take_count; ++idx) {
+				const bool next_has_attachments =
+					record_has_attachments(pending_queue_.front().payload);
+				if (!batch_items.empty() && (batch_has_attachments || next_has_attachments)) {
+					break;
+				}
 				batch_max_seq = std::max(batch_max_seq, pending_queue_.front().sequence);
+				batch_has_attachments = batch_has_attachments || next_has_attachments;
 				batch_items.push_back(std::move(pending_queue_.front()));
 				pending_queue_.pop_front();
 			}
