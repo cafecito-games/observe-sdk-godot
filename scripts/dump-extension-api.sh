@@ -73,7 +73,12 @@ if [[ "${FORCE}" -eq 0 && -f "${OUTPUT_PATH}" ]]; then
     echo "[warn] existing ${OUTPUT_PATH} checksum mismatch (${existing_sha}); regenerating" >&2
 fi
 
-if ! command -v "${GODOT_BIN}" >/dev/null 2>&1; then
+if [[ "${GODOT_BIN}" == */* ]]; then
+    godot_dir="$(cd "$(dirname "${GODOT_BIN}")" && pwd)"
+    GODOT_BIN="${godot_dir}/$(basename "${GODOT_BIN}")"
+fi
+
+if [[ ! -x "${GODOT_BIN}" ]] && ! command -v "${GODOT_BIN}" >/dev/null 2>&1; then
     echo "error: Godot binary not found: ${GODOT_BIN}" >&2
     exit 1
 fi

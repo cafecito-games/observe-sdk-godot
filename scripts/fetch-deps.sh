@@ -62,8 +62,8 @@ normalize_dependency_layout() {
     if [[ "${dep_name}" == "godot-linux-editor" ]]; then
         local extracted_editor="${target_dir}/godot.linuxbsd.editor.x86_64"
         local stable_editor="${target_dir}/godot_linux_editor.x86_64"
-        if [[ -x "${extracted_editor}" && ! -e "${stable_editor}" ]]; then
-            ln -s "godot.linuxbsd.editor.x86_64" "${stable_editor}"
+        if [[ -x "${extracted_editor}" && ( -L "${stable_editor}" || ! -e "${stable_editor}" ) ]]; then
+            ln -sfn "godot.linuxbsd.editor.x86_64" "${stable_editor}"
         fi
     fi
 }
