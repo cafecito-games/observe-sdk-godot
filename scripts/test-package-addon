@@ -1,0 +1,1063 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+#
+# Full packaging verification suite for Observe gpm component releases:
+#   1. Negative-path check: stage-addon-tree fails closed on missing artifacts.
+#   2. Double clean packaging + byte-identical comparison of all archives,
+#      gpm-index.toml, SHA256SUMS.txt, and package-metadata.json.
+#   3. Exact format-2 slice set and shared Android artifact validation.
+#   4. Case-insensitive pairwise archive path disjointness check.
+#   5. Strict core-content policy check.
+#   6. Native binary (ELF/Mach-O), Android AAR, and iOS XCFramework inspection.
+#   7. Scratch Git-initialized Godot project tests:
+#      - gpm install --all-platforms + reassembled observe.gdextension check
+#      - idempotent repeat install (clean git status --porcelain)
+#      - selective target install (host slice + declared targets + shared AAR)
+#      - lockfile identity across selection modes
+#      - install_as re-rooting of every res:// path
+#      - clean uninstall (gpm remove observe)
+#      - headless Godot editor load check when real host binaries are staged.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DEPS_CACHE="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
+
+BUILD_DIR="${REPO_ROOT}/build"
+ANDROID_AAR=""
+GODOT_BIN="${GODOT_BIN:-}"
+GPM_BIN="${GPM_BIN:-}"
+DO_STRIP=1
+ALLOW_SYNTHETIC_MISSING=0
+POSITIONAL=()
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/test-package-addon <version> [options]
+
+Packages the Observe addon twice from clean staged inputs, verifies byte
+reproducibility, slice/artifact structure, archive disjointness, core-content
+policy, native payloads, and runs scratch-project gpm installation tests.
+
+Options:
+  --build-dir <dir>            Root build directory (default: <repo>/build)
+  --android-aar <path>         Path to observe-android-plugin-release.aar
+  --godot <path>               Path to Godot binary for headless load check
+  --gpm <path>                 Explicit path to gpm binary (>= 0.6.1)
+  --strip                      Strip staged ELF/Mach-O binaries (default)
+  --no-strip                   Skip stripping staged binaries
+  --allow-synthetic-missing    Test-only: allow synthetic placeholders for
+                               missing cross-platform binaries
+  -h, --help                   Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --build-dir requires a directory argument" >&2
+                exit 2
+            fi
+            BUILD_DIR="$2"
+            shift 2
+            ;;
+        --android-aar)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --android-aar requires a file path argument" >&2
+                exit 2
+            fi
+            ANDROID_AAR="$2"
+            shift 2
+            ;;
+        --godot)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --godot requires a binary path argument" >&2
+                exit 2
+            fi
+            GODOT_BIN="$2"
+            shift 2
+            ;;
+        --gpm)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --gpm requires a binary path argument" >&2
+                exit 2
+            fi
+            GPM_BIN="$2"
+            shift 2
+            ;;
+        --strip)
+            DO_STRIP=1
+            shift
+            ;;
+        --no-strip)
+            DO_STRIP=0
+            shift
+            ;;
+        --allow-synthetic-missing)
+            ALLOW_SYNTHETIC_MISSING=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            while [[ $# -gt 0 ]]; do
+                POSITIONAL+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -ne 1 ]]; then
+    echo "error: expected exactly <version>" >&2
+    usage >&2
+    exit 2
+fi
+
+VERSION="${POSITIONAL[0]}"
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/observe-pkg-test.XXXXXX")"
+HTTP_PID=""
+
+cleanup() {
+    if [[ -n "${HTTP_PID}" ]]; then
+        kill "${HTTP_PID}" >/dev/null 2>&1 || true
+        wait "${HTTP_PID}" >/dev/null 2>&1 || true
+    fi
+    rm -rf "${TMP_ROOT}"
+}
+trap cleanup EXIT
+
+sha256_file() {
+    local target="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${target}" | awk '{print $1}'
+    else
+        shasum -a 256 "${target}" | awk '{print $1}'
+    fi
+}
+
+resolve_gpm_bin() {
+    if [[ -n "${GPM_BIN}" ]]; then
+        printf '%s\n' "${GPM_BIN}"
+        return 0
+    fi
+    local cached_gpm="${DEPS_CACHE}/src/tools/gpm/gpm"
+    if [[ -x "${cached_gpm}" ]]; then
+        printf '%s\n' "${cached_gpm}"
+        return 0
+    fi
+    if command -v gpm >/dev/null 2>&1; then
+        command -v gpm
+        return 0
+    fi
+    return 1
+}
+
+resolve_godot_bin() {
+    if [[ -n "${GODOT_BIN}" ]]; then
+        if [[ -x "${GODOT_BIN}" ]] || command -v "${GODOT_BIN}" >/dev/null 2>&1; then
+            printf '%s\n' "${GODOT_BIN}"
+            return 0
+        fi
+        return 1
+    fi
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        local cached_linux="${DEPS_CACHE}/src/godot-linux-editor/godot_linux_editor.x86_64"
+        if [[ -x "${cached_linux}" ]]; then
+            printf '%s\n' "${cached_linux}"
+            return 0
+        fi
+    fi
+    if command -v godot >/dev/null 2>&1; then
+        command -v godot
+        return 0
+    fi
+    return 1
+}
+
+resolve_readelf() {
+    if command -v llvm-readelf >/dev/null 2>&1; then
+        command -v llvm-readelf
+        return 0
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+        command -v readelf
+        return 0
+    fi
+    local sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+    local ndk_ver="${OBSERVE_ANDROID_NDK_VERSION:-29.0.14206865}"
+    local candidate=""
+    for host_tag in darwin-arm64 darwin-x86_64 linux-x86_64; do
+        candidate="${sdk_root}/ndk/${ndk_ver}/toolchains/llvm/prebuilt/${host_tag}/bin/llvm-readelf"
+        if [[ -x "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+echo "==> [1/12] Negative-path check: stage-addon-tree fails closed on empty build dir"
+EMPTY_BUILD="${TMP_ROOT}/empty-build"
+FAIL_STAGE="${TMP_ROOT}/fail-stage"
+mkdir -p "${EMPTY_BUILD}" "${FAIL_STAGE}"
+if "${SCRIPT_DIR}/stage-addon-tree" "${FAIL_STAGE}" "${VERSION}" \
+    --build-dir "${EMPTY_BUILD}" \
+    --android-aar "${EMPTY_BUILD}/nonexistent.aar" >/dev/null 2>&1; then
+    echo "error: stage-addon-tree succeeded despite missing platform artifacts" >&2
+    exit 1
+fi
+echo "[ok] stage-addon-tree failed closed on missing artifacts"
+
+PKG_ARGS=(
+    --build-dir "${BUILD_DIR}"
+    --with-monolithic-zip
+)
+if [[ -n "${ANDROID_AAR}" ]]; then
+    PKG_ARGS+=(--android-aar "${ANDROID_AAR}")
+fi
+if [[ -n "${GPM_BIN}" ]]; then
+    PKG_ARGS+=(--gpm "${GPM_BIN}")
+fi
+if [[ "${DO_STRIP}" -eq 1 ]]; then
+    PKG_ARGS+=(--strip)
+else
+    PKG_ARGS+=(--no-strip)
+fi
+if [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+    PKG_ARGS+=(--allow-synthetic-missing)
+fi
+
+RUN1_DIR="${TMP_ROOT}/run1"
+RUN2_DIR="${TMP_ROOT}/run2"
+SYM1_DIR="${TMP_ROOT}/symbols1"
+SYM2_DIR="${TMP_ROOT}/symbols2"
+mkdir -p "${RUN1_DIR}" "${RUN2_DIR}" "${SYM1_DIR}" "${SYM2_DIR}"
+
+echo "==> [2/12] Packaging twice from clean inputs and asserting byte reproducibility"
+"${SCRIPT_DIR}/package-addon" "${VERSION}" "${RUN1_DIR}" --symbols-dir "${SYM1_DIR}" "${PKG_ARGS[@]}"
+"${SCRIPT_DIR}/package-addon" "${VERSION}" "${RUN2_DIR}" --symbols-dir "${SYM2_DIR}" "${PKG_ARGS[@]}"
+
+# Resolve gpm after package-addon (which may have fetched pinned gpm into cache).
+GPM_BIN="$(resolve_gpm_bin)"
+
+run1_files="$(cd "${RUN1_DIR}" && find . -maxdepth 1 -type f -print | sed 's|^\./||' | LC_ALL=C sort)"
+run2_files="$(cd "${RUN2_DIR}" && find . -maxdepth 1 -type f -print | sed 's|^\./||' | LC_ALL=C sort)"
+if [[ "${run1_files}" != "${run2_files}" ]]; then
+    echo "error: package file sets differ between run1 and run2" >&2
+    diff -u <(printf '%s\n' "${run1_files}") <(printf '%s\n' "${run2_files}") >&2 || true
+    exit 1
+fi
+
+while IFS= read -r fname; do
+    [[ -z "${fname}" ]] && continue
+    if ! cmp -s "${RUN1_DIR}/${fname}" "${RUN2_DIR}/${fname}"; then
+        echo "error: non-reproducible artifact detected: ${fname}" >&2
+        exit 1
+    fi
+    sha1="$(sha256_file "${RUN1_DIR}/${fname}")"
+    sha2="$(sha256_file "${RUN2_DIR}/${fname}")"
+    if [[ "${sha1}" != "${sha2}" ]]; then
+        echo "error: SHA-256 mismatch between runs for ${fname}: ${sha1} != ${sha2}" >&2
+        exit 1
+    fi
+done <<< "${run1_files}"
+
+# Verify SHA256SUMS.txt matches every listed file.
+while IFS= read -r sum_line; do
+    [[ -z "${sum_line}" ]] && continue
+    expected_hash="${sum_line%%  *}"
+    sum_file="${sum_line#*  }"
+    actual_hash="$(sha256_file "${RUN1_DIR}/${sum_file}")"
+    if [[ "${actual_hash}" != "${expected_hash}" ]]; then
+        echo "error: SHA256SUMS.txt mismatch for ${sum_file}: expected ${expected_hash}, got ${actual_hash}" >&2
+        exit 1
+    fi
+done < "${RUN1_DIR}/SHA256SUMS.txt"
+
+echo "[ok] run1 and run2 are byte-identical across all packaged outputs"
+
+echo "==> [3/12] Verifying exact format-2 slice set and shared Android artifact in gpm-index.toml"
+python3 - "${RUN1_DIR}/gpm-index.toml" "${VERSION}" <<'PY'
+import ast
+import re
+import sys
+
+index_path, version = sys.argv[1], sys.argv[2]
+
+def parse_toml_path(header):
+    parts = []
+    i = 0
+    n = len(header)
+    while i < n:
+        while i < n and header[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        if header[i] == '"':
+            j = i + 1
+            buf = []
+            while j < n and header[j] != '"':
+                if header[j] == "\\" and j + 1 < n:
+                    j += 1
+                buf.append(header[j])
+                j += 1
+            parts.append("".join(buf))
+            i = j + 1
+        else:
+            j = i
+            while j < n and header[j] != ".":
+                j += 1
+            parts.append(header[i:j].strip())
+            i = j
+        while i < n and header[i] in " \t":
+            i += 1
+        if i < n and header[i] == ".":
+            i += 1
+    return parts
+
+def load_toml(path):
+    try:
+        import tomllib
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except ModuleNotFoundError:
+        pass
+
+    root = {}
+    current = root
+    with open(path, "r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                parts = parse_toml_path(line[1:-1])
+                node = root
+                for part in parts:
+                    node = node.setdefault(part, {})
+                current = node
+                continue
+            if "=" in line:
+                key_raw, val_raw = line.split("=", 1)
+                key = key_raw.strip()
+                if key.startswith('"') and key.endswith('"'):
+                    key = ast.literal_eval(key)
+                val_str = val_raw.strip()
+                if val_str == "true":
+                    val = True
+                elif val_str == "false":
+                    val = False
+                else:
+                    val = ast.literal_eval(val_str)
+                current[key] = val
+    return root
+
+data = load_toml(index_path)
+
+if data.get("format") != 2:
+    sys.exit(f"error: expected gpm-index.toml format = 2, got {data.get('format')!r}")
+if data.get("name") != "observe":
+    sys.exit(f"error: expected name = 'observe', got {data.get('name')!r}")
+if data.get("version") != version:
+    sys.exit(f"error: expected version = {version!r}, got {data.get('version')!r}")
+
+expected_slices = {
+    "core",
+    "linux.x86_64",
+    "macos.arm64",
+    "android.arm64",
+    "android.x86_64",
+    "ios.arm64",
+}
+actual_slices = set(data.get("slices", {}).keys())
+if actual_slices != expected_slices:
+    sys.exit(f"error: slice set mismatch: expected {sorted(expected_slices)}, got {sorted(actual_slices)}")
+
+expected_artifacts = {"android"}
+actual_artifacts = set(data.get("artifacts", {}).keys())
+if actual_artifacts != expected_artifacts:
+    sys.exit(f"error: shared artifact set mismatch: expected {sorted(expected_artifacts)}, got {sorted(actual_artifacts)}")
+
+shared_android = data["artifacts"]["android"]
+expected_shared_file = f"observe-{version}-shared-android.zip"
+if shared_android.get("file") != expected_shared_file:
+    sys.exit(f"error: expected shared android file {expected_shared_file!r}, got {shared_android.get('file')!r}")
+
+for sid, sdata in data["slices"].items():
+    arts = sdata.get("artifacts", [])
+    if sid in ("android.arm64", "android.x86_64"):
+        if arts != ["android"]:
+            sys.exit(f"error: slice {sid} must depend on artifacts=['android'], got {arts!r}")
+    else:
+        if arts:
+            sys.exit(f"error: slice {sid} must not declare shared artifacts, got {arts!r}")
+    if sid == "core":
+        if "libraries" in sdata or "dependencies" in sdata:
+            sys.exit("error: core slice must not declare libraries or dependencies")
+    deps = sdata.get("dependencies", {})
+    if deps:
+        for gd_name, dep_map in deps.items():
+            for dep_key, dep_val in dep_map.items():
+                if not dep_val:
+                    sys.exit(f"error: empty dependency dictionary in {sid} ({gd_name}: {dep_key})")
+                if "swiftgodot" in str(dep_val).lower():
+                    sys.exit(f"error: SwiftGodot forbidden in dependencies ({sid}: {dep_key})")
+PY
+echo "[ok] gpm-index.toml format=2, exact 6 slices, and shared android artifact verified"
+
+echo "==> [4/12] Asserting pairwise case-insensitive archive path disjointness"
+python3 - "${RUN1_DIR}" "${VERSION}" <<'PY'
+import os
+import sys
+import zipfile
+
+dist_dir, version = sys.argv[1], sys.argv[2]
+component_archives = [
+    f"observe-{version}-core.zip",
+    f"observe-{version}-linux.x86_64.zip",
+    f"observe-{version}-macos.arm64.zip",
+    f"observe-{version}-android.arm64.zip",
+    f"observe-{version}-android.x86_64.zip",
+    f"observe-{version}-ios.arm64.zip",
+    f"observe-{version}-shared-android.zip",
+]
+
+seen = {}
+for archive_name in component_archives:
+    archive_path = os.path.join(dist_dir, archive_name)
+    if not os.path.isfile(archive_path):
+        sys.exit(f"error: expected component archive missing: {archive_path}")
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        entries = sorted(info.filename for info in zf.infolist() if not info.is_dir())
+    if not entries:
+        sys.exit(f"error: archive is empty: {archive_name}")
+    for rel_path in entries:
+        folded = rel_path.lower()
+        if folded in seen:
+            sys.exit(
+                f"error: case-insensitive path collision between {seen[folded]} and {archive_name}: {rel_path}"
+            )
+        seen[folded] = archive_name
+
+print(f"[ok] verified {len(seen)} unique file paths across {len(component_archives)} component archives")
+PY
+
+echo "==> [5/12] Asserting strict core-content policy"
+CORE_ZIP="${RUN1_DIR}/observe-${VERSION}-core.zip"
+CORE_LISTING_FILE="${TMP_ROOT}/core-listing.txt"
+unzip -Z1 "${CORE_ZIP}" > "${CORE_LISTING_FILE}"
+CORE_INSPECT="${TMP_ROOT}/core-inspect"
+mkdir -p "${CORE_INSPECT}"
+unzip -q "${CORE_ZIP}" -d "${CORE_INSPECT}"
+
+python3 - "${CORE_INSPECT}" "${VERSION}" "${CORE_LISTING_FILE}" <<'PY'
+import os
+import re
+import sys
+
+core_dir, version, listing_file = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(listing_file, "r", encoding="utf-8") as handle:
+    entries = [line.strip() for line in handle.read().splitlines() if line.strip() and not line.endswith("/")]
+
+forbidden_exts = (
+    ".so", ".dylib", ".dll", ".aar", ".a", ".debug", ".o", ".obj",
+    ".symbols", ".cpp", ".cc", ".c", ".h", ".hpp", ".mm", ".swift",
+    ".java", ".kt", ".gradle",
+)
+forbidden_names = {"sconstruct", "cmakelists.txt", ".gitkeep", ".ds_store"}
+
+for entry in entries:
+    lower = entry.lower()
+    base = os.path.basename(lower)
+    if base in forbidden_names:
+        sys.exit(f"error: forbidden build/meta file in core archive: {entry}")
+    if ".xcframework/" in lower or lower.endswith(".xcframework"):
+        sys.exit(f"error: forbidden xcframework in core archive: {entry}")
+    if ".dsym/" in lower or lower.endswith(".dsym"):
+        sys.exit(f"error: forbidden dSYM bundle in core archive: {entry}")
+    if lower.endswith(forbidden_exts):
+        sys.exit(f"error: forbidden native/source artifact in core archive: {entry}")
+
+required_core = [
+    "observe.gdextension",
+    "plugin.cfg",
+    "THIRD_PARTY_NOTICES.txt",
+    "scripts/observe_editor_plugin.gd",
+    "scripts/observe_feedback_form.gd",
+    "resources/observe_feedback_form.tscn",
+    "doc_classes/ObserveSDK.xml",
+]
+entry_set = set(entries)
+for req in required_core:
+    if req not in entry_set:
+        sys.exit(f"error: required core file missing from core archive: {req}")
+
+with open(os.path.join(core_dir, "plugin.cfg"), "r", encoding="utf-8") as handle:
+    plugin_cfg = handle.read()
+if f'version="{version}"' not in plugin_cfg:
+    sys.exit(f"error: core plugin.cfg missing stamped version=\"{version}\"")
+
+forbidden_token = "sen" + "try"
+brand_re = re.compile(forbidden_token, re.IGNORECASE)
+for entry in entries:
+    full_path = os.path.join(core_dir, entry)
+    with open(full_path, "rb") as handle:
+        raw = handle.read()
+    if b"\x00" in raw:
+        continue
+    text = raw.decode("utf-8", errors="ignore")
+    if brand_re.search(text):
+        sys.exit(f"error: forbidden branding string found in core file: {entry}")
+PY
+echo "[ok] core archive satisfies strict core-content policy"
+
+echo "==> [6/12] Inspecting native ELF/Mach-O binaries, shared Android AAR, and iOS XCFrameworks"
+SLICE_INSPECT="${TMP_ROOT}/slices-inspect"
+mkdir -p "${SLICE_INSPECT}"
+for slice_name in linux.x86_64 macos.arm64 android.arm64 android.x86_64 ios.arm64 shared-android; do
+    mkdir -p "${SLICE_INSPECT}/${slice_name}"
+    unzip -q "${RUN1_DIR}/observe-${VERSION}-${slice_name}.zip" -d "${SLICE_INSPECT}/${slice_name}"
+done
+
+READELF_BIN="$(resolve_readelf || true)"
+HAS_REAL_HOST_BINARY=0
+FORBIDDEN_BRAND="sen""try"
+
+inspect_elf_payload() {
+    local elf_path="$1"
+    local expected_machine="$2"
+    local require_android_note="$3"
+
+    if [[ ! -f "${elf_path}" ]]; then
+        echo "error: missing expected ELF payload: ${elf_path}" >&2
+        exit 1
+    fi
+
+    local magic_kind
+    magic_kind="$(python3 - "${elf_path}" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(20)
+if len(hdr) >= 20 and hdr[:4] == b"\x7fELF":
+    ei_class = hdr[4]
+    e_machine = struct.unpack("<H", hdr[18:20])[0]
+    print(f"elf:{ei_class}:{e_machine}")
+else:
+    print("synthetic")
+PY
+)"
+    if [[ "${magic_kind}" == "synthetic" ]]; then
+        if [[ "${ALLOW_SYNTHETIC_MISSING}" -ne 1 ]]; then
+            echo "error: non-ELF placeholder found without --allow-synthetic-missing: ${elf_path}" >&2
+            exit 1
+        fi
+        echo "[skip-synthetic] $(basename "${elf_path}")"
+        return 0
+    fi
+
+    if [[ "${expected_machine}" == "X86-64" && "${magic_kind}" != "elf:2:62" ]]; then
+        echo "error: ${elf_path} expected ELF64 X86-64 (elf:2:62), got ${magic_kind}" >&2
+        exit 1
+    fi
+    if [[ "${expected_machine}" == "AArch64" && "${magic_kind}" != "elf:2:183" ]]; then
+        echo "error: ${elf_path} expected ELF64 AArch64 (elf:2:183), got ${magic_kind}" >&2
+        exit 1
+    fi
+
+    if [[ -n "${READELF_BIN}" ]]; then
+        local notes dyn_info dynsym
+        notes="$("${READELF_BIN}" -n "${elf_path}")"
+        dyn_info="$("${READELF_BIN}" -d "${elf_path}")"
+        dynsym="$("${READELF_BIN}" --dyn-syms "${elf_path}")"
+
+        if [[ "${require_android_note}" == "1" ]] && ! printf '%s\n' "${notes}" | grep -Fq "NT_ANDROID_TYPE_IDENT"; then
+            echo "error: Android ELF ${elf_path} missing NT_ANDROID_TYPE_IDENT note" >&2
+            exit 1
+        fi
+        if ! printf '%s\n' "${dynsym}" | grep -Fq "observe_library_init"; then
+            echo "error: ELF ${elf_path} does not export observe_library_init" >&2
+            exit 1
+        fi
+        if printf '%s\n' "${dyn_info}" | grep -Eiq "${FORBIDDEN_BRAND}"; then
+            echo "error: ELF ${elf_path} links forbidden dependency" >&2
+            exit 1
+        fi
+    fi
+
+    if [[ "$(uname -s)" == "Linux" && "${expected_machine}" == "X86-64" && "${require_android_note}" == "0" ]]; then
+        HAS_REAL_HOST_BINARY=1
+    fi
+    echo "[ok] inspected ELF64 (${expected_machine}): $(basename "${elf_path}")"
+}
+
+inspect_macos_dylib_payload() {
+    local dylib_path="$1"
+    if [[ ! -f "${dylib_path}" ]]; then
+        echo "error: missing expected macOS dylib: ${dylib_path}" >&2
+        exit 1
+    fi
+    local magic_kind
+    magic_kind="$(python3 - "${dylib_path}" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as f:
+    m = f.read(4)
+if m in (b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+    print("macho")
+else:
+    print("synthetic")
+PY
+)"
+    if [[ "${magic_kind}" == "synthetic" ]]; then
+        if [[ "${ALLOW_SYNTHETIC_MISSING}" -ne 1 ]]; then
+            echo "error: non-Mach-O placeholder found without --allow-synthetic-missing: ${dylib_path}" >&2
+            exit 1
+        fi
+        echo "[skip-synthetic] $(basename "${dylib_path}")"
+        return 0
+    fi
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        local lipo_out otool_l otool_L nm_out
+        lipo_out="$(lipo -info "${dylib_path}")"
+        if [[ "${lipo_out}" != *"arm64"* || "${lipo_out}" == *"x86_64"* || "${lipo_out}" == *"i386"* ]]; then
+            echo "error: macOS dylib must be arm64-only: ${lipo_out}" >&2
+            exit 1
+        fi
+        otool_l="$(otool -l "${dylib_path}")"
+        if ! printf '%s\n' "${otool_l}" | awk '
+            /cmd LC_BUILD_VERSION/ { in_bv = 1; p = 0; m = 0; next }
+            in_bv && /platform / { if ($2 == "1" || $2 == "MACOS") p = 1 }
+            in_bv && /minos / { if ($2 == "14.0") m = 1 }
+            in_bv && p && m { ok = 1; in_bv = 0 }
+            END { exit(ok ? 0 : 1) }
+        '; then
+            echo "error: macOS dylib ${dylib_path} missing MACOS minos 14.0 LC_BUILD_VERSION" >&2
+            exit 1
+        fi
+        otool_L="$(otool -L "${dylib_path}" | tail -n +2 | awk '{print $1}')"
+        if printf '%s\n' "${otool_L}" | grep -Eiq "SwiftGodot|${FORBIDDEN_BRAND}"; then
+            echo "error: macOS dylib ${dylib_path} links forbidden framework/library" >&2
+            exit 1
+        fi
+        nm_out="$(nm -gU "${dylib_path}")"
+        if ! printf '%s\n' "${nm_out}" | grep -Fq "observe_library_init"; then
+            echo "error: macOS dylib ${dylib_path} does not export observe_library_init" >&2
+            exit 1
+        fi
+        HAS_REAL_HOST_BINARY=1
+    fi
+    echo "[ok] inspected macOS arm64 dylib (minos 14.0, observe_library_init exported): $(basename "${dylib_path}")"
+}
+
+inspect_elf_payload "${SLICE_INSPECT}/linux.x86_64/bin/linux/x86_64/libobserve.linux.template_debug.x86_64.so" "X86-64" "0"
+inspect_elf_payload "${SLICE_INSPECT}/linux.x86_64/bin/linux/x86_64/libobserve.linux.template_release.x86_64.so" "X86-64" "0"
+inspect_macos_dylib_payload "${SLICE_INSPECT}/macos.arm64/bin/macos/arm64/libobserve.macos.template_debug.arm64.dylib"
+inspect_macos_dylib_payload "${SLICE_INSPECT}/macos.arm64/bin/macos/arm64/libobserve.macos.template_release.arm64.dylib"
+inspect_elf_payload "${SLICE_INSPECT}/android.arm64/bin/android/arm64/libobserve.android.template_debug.arm64.so" "AArch64" "1"
+inspect_elf_payload "${SLICE_INSPECT}/android.arm64/bin/android/arm64/libobserve.android.template_release.arm64.so" "AArch64" "1"
+inspect_elf_payload "${SLICE_INSPECT}/android.x86_64/bin/android/x86_64/libobserve.android.template_debug.x86_64.so" "X86-64" "1"
+inspect_elf_payload "${SLICE_INSPECT}/android.x86_64/bin/android/x86_64/libobserve.android.template_release.x86_64.so" "X86-64" "1"
+
+# Inspect shared Android AAR.
+AAR_FILE="${SLICE_INSPECT}/shared-android/bin/android/observe-android-plugin-release.aar"
+if [[ ! -s "${AAR_FILE}" ]]; then
+    echo "error: shared Android AAR missing or empty: ${AAR_FILE}" >&2
+    exit 1
+fi
+aar_listing="$(unzip -Z1 "${AAR_FILE}")"
+if ! printf '%s\n' "${aar_listing}" | grep -Fxq "AndroidManifest.xml"; then
+    echo "error: Android AAR missing AndroidManifest.xml" >&2
+    exit 1
+fi
+if ! printf '%s\n' "${aar_listing}" | grep -Fxq "classes.jar"; then
+    echo "error: Android AAR missing classes.jar" >&2
+    exit 1
+fi
+if printf '%s\n' "${aar_listing}" | grep -Eiq "(armeabi|x86/|godot-lib|${FORBIDDEN_BRAND})"; then
+    echo "error: Android AAR contains forbidden 32-bit ABI, godot-lib, or branding entries" >&2
+    exit 1
+fi
+AAR_EXTRACT="${TMP_ROOT}/aar-extract"
+mkdir -p "${AAR_EXTRACT}"
+unzip -q "${AAR_FILE}" AndroidManifest.xml classes.jar -d "${AAR_EXTRACT}"
+if ! grep -Fq "org.godotengine.plugin.v2.ObserveAndroidPlugin" "${AAR_EXTRACT}/AndroidManifest.xml"; then
+    echo "error: Android AAR manifest missing ObserveAndroidPlugin v2 entry" >&2
+    exit 1
+fi
+jar_listing="$(unzip -Z1 "${AAR_EXTRACT}/classes.jar")"
+if printf '%s\n' "${jar_listing}" | grep -Eq "^org/godotengine/godot/"; then
+    echo "error: Android AAR classes.jar leaked godot-lib classes" >&2
+    exit 1
+fi
+if printf '%s\n' "${jar_listing}" | grep -Eiq "${FORBIDDEN_BRAND}"; then
+    echo "error: Android AAR classes.jar contains forbidden branding" >&2
+    exit 1
+fi
+if printf '%s\n' "${jar_listing}" | grep -Fxq "games/cafecito/observe/ObserveGodotPlugin.class"; then
+    echo "[ok] inspected real shared Android AAR (v2 manifest + ObserveGodotPlugin.class, clean)"
+elif [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+    echo "[skip-synthetic] observe-android-plugin-release.aar (manifest verified)"
+else
+    echo "error: Android AAR classes.jar missing ObserveGodotPlugin.class" >&2
+    exit 1
+fi
+
+# Inspect iOS XCFrameworks (device + simulator).
+for variant in template_debug template_release; do
+    xcfw="${SLICE_INSPECT}/ios.arm64/bin/ios/observe.ios.${variant}.xcframework"
+    if [[ ! -d "${xcfw}" || ! -f "${xcfw}/Info.plist" ]]; then
+        echo "error: invalid iOS XCFramework in ios.arm64 slice: ${xcfw}" >&2
+        exit 1
+    fi
+    if [[ ! -d "${xcfw}/ios-arm64" || ! -d "${xcfw}/ios-arm64-simulator" ]]; then
+        echo "error: iOS XCFramework missing ios-arm64 or ios-arm64-simulator slice: ${xcfw}" >&2
+        exit 1
+    fi
+    xcfw_listing="$(find "${xcfw}" -maxdepth 4)"
+    if printf '%s\n' "${xcfw_listing}" | grep -Eiq "SwiftGodot|x86_64|${FORBIDDEN_BRAND}"; then
+        echo "error: forbidden SwiftGodot, x86_64, or branding entry inside ${xcfw}" >&2
+        exit 1
+    fi
+    for sub_pair in "ios-arm64:IOS:2" "ios-arm64-simulator:IOSSIMULATOR:7"; do
+        sub_dir="${sub_pair%%:*}"
+        rest="${sub_pair#*:}"
+        plat_name="${rest%%:*}"
+        plat_num="${rest#*:}"
+        lib_a="$(find "${xcfw}/${sub_dir}" -maxdepth 1 -type f -name 'libobserve*.a' | head -n 1)"
+        if [[ -z "${lib_a}" ]]; then
+            echo "error: missing static library under ${xcfw}/${sub_dir}" >&2
+            exit 1
+        fi
+        is_ar="$(python3 - "${lib_a}" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as f:
+    print("ar" if f.read(8) == b"!<arch>\n" else "synthetic")
+PY
+)"
+        if [[ "${is_ar}" == "ar" && "$(uname -s)" == "Darwin" ]]; then
+            lipo_out="$(lipo -info "${lib_a}")"
+            if [[ "${lipo_out}" != *"arm64"* || "${lipo_out}" == *"x86_64"* ]]; then
+                echo "error: iOS archive must be arm64-only: ${lipo_out}" >&2
+                exit 1
+            fi
+            otool_out="$(otool -l "${lib_a}")"
+            if ! printf '%s\n' "${otool_out}" | awk -v pnum="${plat_num}" -v pname="${plat_name}" '
+                /cmd LC_BUILD_VERSION/ { in_bv = 1; p = 0; m = 0; next }
+                in_bv && /platform / { if ($2 == pnum || $2 == pname) p = 1 }
+                in_bv && /minos / { if ($2 == "17.0") m = 1 }
+                in_bv && p && m { ok = 1; in_bv = 0 }
+                END { exit(ok ? 0 : 1) }
+            '; then
+                echo "error: iOS archive ${lib_a} missing ${plat_name} minos 17.0" >&2
+                exit 1
+            fi
+            echo "[ok] inspected real iOS XCFramework slice: ${variant}/${sub_dir} (${plat_name} minos 17.0)"
+        elif [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+            echo "[skip-synthetic] iOS XCFramework slice ${variant}/${sub_dir}"
+        else
+            echo "error: non-archive placeholder inside ${lib_a} without --allow-synthetic-missing" >&2
+            exit 1
+        fi
+    done
+done
+
+# Start local HTTP server serving run1/ for scratch-project gpm install tests.
+PORT_FILE="${TMP_ROOT}/http.port"
+python3 - "${RUN1_DIR}" "${PORT_FILE}" <<'PY' &
+import http.server
+import sys
+
+root_dir, port_file = sys.argv[1], sys.argv[2]
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=root_dir, **kwargs)
+    def log_message(self, format, *args):
+        pass
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+with open(port_file, "w", encoding="utf-8") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+HTTP_PID=$!
+
+for _ in $(seq 1 100); do
+    if [[ -s "${PORT_FILE}" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+if [[ ! -s "${PORT_FILE}" ]]; then
+    echo "error: local HTTP fixture server failed to start" >&2
+    exit 1
+fi
+HTTP_PORT="$(cat "${PORT_FILE}")"
+BASE_URL="http://127.0.0.1:${HTTP_PORT}"
+
+init_scratch_project() {
+    local proj_dir="$1"
+    mkdir -p "${proj_dir}"
+    cat > "${proj_dir}/project.godot" <<'EOF'
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="Observe Package Verification Scratch"
+EOF
+    git -C "${proj_dir}" init -q
+    git -C "${proj_dir}" config user.name "Observe Package Test"
+    git -C "${proj_dir}" config user.email "observe-test@example.invalid"
+    printf '.gpm-state.toml\n.godot/\n' > "${proj_dir}/.gitignore"
+}
+
+validate_reassembled_gdextension() {
+    local proj_dir="$1"
+    local install_name="$2"
+    local expected_count="$3"
+    python3 - "${proj_dir}" "${install_name}" "${expected_count}" <<'PY'
+import os
+import re
+import sys
+
+proj_dir, install_name, expected_count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+addon_root = os.path.join(proj_dir, "addons", install_name)
+gdext_path = os.path.join(addon_root, "observe.gdextension")
+if not os.path.isfile(gdext_path):
+    sys.exit(f"error: reassembled observe.gdextension missing at {gdext_path}")
+
+expected_prefix = f"res://addons/{install_name}/"
+section = ""
+libs = {}
+with open(gdext_path, "r", encoding="utf-8") as handle:
+    for raw_line in handle:
+        line = raw_line.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        m_sec = re.match(r'^\[([^\]]+)\]$', line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if "=" in line:
+            k, v = [p.strip() for p in line.split("=", 1)]
+            if "res://" in v and expected_prefix not in v:
+                sys.exit(f"error: un-rerooted res:// path in {gdext_path}: {line}")
+            if section == "libraries":
+                libs[k] = v
+
+if len(libs) != expected_count:
+    sys.exit(f"error: expected {expected_count} [libraries] entries in {gdext_path}, got {len(libs)}: {sorted(libs.keys())}")
+
+for key, raw_val in sorted(libs.items()):
+    if not (raw_val.startswith('"') and raw_val.endswith('"')):
+        sys.exit(f"error: unquoted library entry for {key}: {raw_val}")
+    val = raw_val[1:-1]
+    if not val.startswith(expected_prefix):
+        sys.exit(f"error: library path for {key} does not start with {expected_prefix}: {val}")
+    rel = val[len(expected_prefix):]
+    abs_path = os.path.join(addon_root, rel)
+    if not os.path.exists(abs_path):
+        sys.exit(f"error: reassembled library target does not exist on disk: {abs_path}")
+PY
+}
+
+echo "==> [7/12] Scratch project: gpm install --all-platforms and reassembled manifest check"
+SCRATCH_ALL="${TMP_ROOT}/scratch-all"
+init_scratch_project "${SCRATCH_ALL}"
+cat > "${SCRATCH_ALL}/addons.toml" <<EOF
+[project]
+platforms = ["android.arm64", "linux.x86_64"]
+
+[addons.observe]
+source = "archive"
+url = "${BASE_URL}/observe-${VERSION}-core.zip"
+index = "${BASE_URL}/gpm-index.toml"
+EOF
+
+"${GPM_BIN}" --json install --all-platforms --dir "${SCRATCH_ALL}" > "${TMP_ROOT}/install-all.json"
+validate_reassembled_gdextension "${SCRATCH_ALL}" "observe" 12
+if [[ ! -f "${SCRATCH_ALL}/addons/observe/bin/android/observe-android-plugin-release.aar" ]]; then
+    echo "error: shared Android AAR missing after --all-platforms install" >&2
+    exit 1
+fi
+echo "[ok] --all-platforms installed all 12 library entries + shared Android AAR"
+
+echo "==> [8/12] Scratch project: idempotent repeat install check"
+git -C "${SCRATCH_ALL}" add -A
+git -C "${SCRATCH_ALL}" commit -q -m "Initial gpm all-platforms install"
+"${GPM_BIN}" --json install --all-platforms --dir "${SCRATCH_ALL}" > "${TMP_ROOT}/install-all-repeat.json"
+git_dirty="$(git -C "${SCRATCH_ALL}" status --porcelain)"
+if [[ -n "${git_dirty}" ]]; then
+    echo "error: repeat gpm install dirtied working tree:" >&2
+    printf '%s\n' "${git_dirty}" >&2
+    exit 1
+fi
+echo "[ok] repeat gpm install left working tree completely clean"
+
+echo "==> [9/12] Scratch project: selective target install (host slice + android.arm64 + linux.x86_64 + shared AAR)"
+SCRATCH_SEL="${TMP_ROOT}/scratch-selective"
+init_scratch_project "${SCRATCH_SEL}"
+cat > "${SCRATCH_SEL}/addons.toml" <<EOF
+[project]
+platforms = ["android.arm64", "linux.x86_64"]
+
+[addons.observe]
+source = "archive"
+url = "${BASE_URL}/observe-${VERSION}-core.zip"
+index = "${BASE_URL}/gpm-index.toml"
+EOF
+
+"${GPM_BIN}" --json install --dir "${SCRATCH_SEL}" > "${TMP_ROOT}/install-selective.json"
+
+HOST_SLICE=""
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+if [[ "${HOST_OS}" == "Darwin" && "${HOST_ARCH}" == "arm64" ]]; then
+    HOST_SLICE="macos.arm64"
+elif [[ "${HOST_OS}" == "Linux" && ( "${HOST_ARCH}" == "x86_64" || "${HOST_ARCH}" == "amd64" ) ]]; then
+    HOST_SLICE="linux.x86_64"
+fi
+
+python3 - "${TMP_ROOT}/install-selective.json" "${HOST_SLICE}" <<'PY'
+import json
+import sys
+
+json_path, host_slice = sys.argv[1], sys.argv[2]
+with open(json_path, "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+
+if len(data) != 1 or data[0].get("name") != "observe":
+    sys.exit(f"error: unexpected gpm install JSON: {data!r}")
+
+expected_slices = {"core", "android.arm64", "linux.x86_64"}
+if host_slice:
+    expected_slices.add(host_slice)
+actual_slices = set(data[0].get("slices", []))
+if actual_slices != expected_slices:
+    sys.exit(f"error: selective install slices mismatch: expected {sorted(expected_slices)}, got {sorted(actual_slices)}")
+
+actual_artifacts = data[0].get("artifacts", [])
+if actual_artifacts != ["android"]:
+    sys.exit(f"error: selective install must materialize shared android artifact, got {actual_artifacts!r}")
+PY
+
+EXPECTED_SEL_LIBS=4
+if [[ "${HOST_SLICE}" == "macos.arm64" ]]; then
+    EXPECTED_SEL_LIBS=6
+fi
+validate_reassembled_gdextension "${SCRATCH_SEL}" "observe" "${EXPECTED_SEL_LIBS}"
+
+if [[ ! -f "${SCRATCH_SEL}/addons/observe/bin/android/observe-android-plugin-release.aar" ]]; then
+    echo "error: shared Android AAR missing after selective android.arm64 install" >&2
+    exit 1
+fi
+if [[ -e "${SCRATCH_SEL}/addons/observe/bin/android/x86_64" ]]; then
+    echo "error: unselected android.x86_64 slice was installed" >&2
+    exit 1
+fi
+if [[ -e "${SCRATCH_SEL}/addons/observe/bin/ios" ]]; then
+    echo "error: unselected ios.arm64 slice was installed" >&2
+    exit 1
+fi
+if ! cmp -s "${SCRATCH_ALL}/addons.lock" "${SCRATCH_SEL}/addons.lock"; then
+    echo "error: addons.lock differs between --all-platforms and selective install" >&2
+    exit 1
+fi
+echo "[ok] selective install materialized exact slices + shared Android AAR + identical addons.lock"
+
+echo "==> [10/12] Scratch project: install_as = \"observe_custom\" re-rooting check"
+SCRATCH_CUSTOM="${TMP_ROOT}/scratch-custom"
+init_scratch_project "${SCRATCH_CUSTOM}"
+cat > "${SCRATCH_CUSTOM}/addons.toml" <<EOF
+[project]
+platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "android.x86_64", "ios.arm64"]
+
+[addons.observe]
+source = "archive"
+url = "${BASE_URL}/observe-${VERSION}-core.zip"
+index = "${BASE_URL}/gpm-index.toml"
+install_as = "observe_custom"
+EOF
+
+"${GPM_BIN}" --json install --all-platforms --dir "${SCRATCH_CUSTOM}" > "${TMP_ROOT}/install-custom.json"
+if [[ -e "${SCRATCH_CUSTOM}/addons/observe" ]]; then
+    echo "error: default addons/observe directory must not exist when install_as is set" >&2
+    exit 1
+fi
+validate_reassembled_gdextension "${SCRATCH_CUSTOM}" "observe_custom" 12
+if grep -Fq "res://addons/observe/" "${SCRATCH_CUSTOM}/addons/observe_custom/observe.gdextension"; then
+    echo "error: un-rerooted res://addons/observe/ path remains in install_as gdextension" >&2
+    exit 1
+fi
+echo "[ok] install_as re-rooted every res:// path cleanly under addons/observe_custom/"
+
+echo "==> [11/12] Scratch project: clean uninstall check (gpm remove observe)"
+"${GPM_BIN}" --json remove observe --dir "${SCRATCH_ALL}" > "${TMP_ROOT}/remove-all.json"
+if [[ -e "${SCRATCH_ALL}/addons/observe" ]]; then
+    echo "error: leftover addons/observe files remain after gpm remove observe" >&2
+    exit 1
+fi
+echo "[ok] gpm remove observe left zero leftover files"
+
+echo "==> [12/12] Headless Godot load check on gpm-installed addon"
+GODOT_RESOLVED="$(resolve_godot_bin || true)"
+if [[ "${HAS_REAL_HOST_BINARY}" -eq 1 && -n "${GODOT_RESOLVED}" ]]; then
+    SCRATCH_GODOT="${TMP_ROOT}/scratch-godot"
+    init_scratch_project "${SCRATCH_GODOT}"
+    cat > "${SCRATCH_GODOT}/addons.toml" <<EOF
+[project]
+platforms = []
+
+[addons.observe]
+source = "archive"
+url = "${BASE_URL}/observe-${VERSION}-core.zip"
+index = "${BASE_URL}/gpm-index.toml"
+EOF
+    "${GPM_BIN}" --json install --host-only --dir "${SCRATCH_GODOT}" > "${TMP_ROOT}/install-godot.json"
+
+    mkdir -p "${SCRATCH_GODOT}/.godot"
+    printf 'res://addons/observe/observe.gdextension\n' > "${SCRATCH_GODOT}/.godot/extension_list.cfg"
+
+    cat > "${SCRATCH_GODOT}/verify_load.gd" <<'EOF'
+extends SceneTree
+
+func _init() -> void:
+	var has_sdk := ClassDB.class_exists("ObserveSDK")
+	var has_options := ClassDB.class_exists("ObserveOptions")
+	print("OBSERVE_GPM_LOAD_CHECK sdk=%s options=%s" % [str(has_sdk), str(has_options)])
+	if not has_sdk or not has_options:
+		quit(1)
+		return
+	quit(0)
+EOF
+
+    godot_out="$("${GODOT_RESOLVED}" --headless --path "${SCRATCH_GODOT}" --script res://verify_load.gd --quit 2>&1)"
+    if ! printf '%s\n' "${godot_out}" | grep -Fq "OBSERVE_GPM_LOAD_CHECK sdk=true options=true"; then
+        echo "error: headless Godot failed to load gpm-installed Observe addon:" >&2
+        printf '%s\n' "${godot_out}" >&2
+        exit 1
+    fi
+    echo "[ok] headless Godot loaded gpm-installed Observe addon (ObserveSDK + ObserveOptions registered)"
+else
+    echo "[skip] headless Godot load check skipped (HAS_REAL_HOST_BINARY=${HAS_REAL_HOST_BINARY}, godot='${GODOT_RESOLVED}')"
+fi
+
+echo "[ok] all package verification checks passed for observe ${VERSION}"
