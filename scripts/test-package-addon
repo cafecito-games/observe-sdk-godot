@@ -213,6 +213,14 @@ resolve_readelf() {
     return 1
 }
 
+resolve_llvm_readobj() {
+    if command -v llvm-readobj >/dev/null 2>&1; then
+        command -v llvm-readobj
+        return 0
+    fi
+    return 1
+}
+
 echo "==> [1/12] Negative-path check: stage-addon-tree fails closed on empty build dir"
 EMPTY_BUILD="${TMP_ROOT}/empty-build"
 FAIL_STAGE="${TMP_ROOT}/fail-stage"
@@ -751,22 +759,46 @@ with open(sys.argv[1], "rb") as f:
     print("ar" if f.read(8) == b"!<arch>\n" else "synthetic")
 PY
 )"
-        if [[ "${is_ar}" == "ar" && "$(uname -s)" == "Darwin" ]]; then
-            lipo_out="$(lipo -info "${lib_a}")"
-            if [[ "${lipo_out}" != *"arm64"* || "${lipo_out}" == *"x86_64"* ]]; then
-                echo "error: iOS archive must be arm64-only: ${lipo_out}" >&2
-                exit 1
-            fi
-            otool_out="$(otool -l "${lib_a}")"
-            if ! printf '%s\n' "${otool_out}" | awk -v pnum="${plat_num}" -v pname="${plat_name}" '
-                /cmd LC_BUILD_VERSION/ { in_bv = 1; p = 0; m = 0; next }
-                in_bv && /platform / { if ($2 == pnum || $2 == pname) p = 1 }
-                in_bv && /minos / { if ($2 == "17.0") m = 1 }
-                in_bv && p && m { ok = 1; in_bv = 0 }
-                END { exit(ok ? 0 : 1) }
-            '; then
-                echo "error: iOS archive ${lib_a} missing ${plat_name} minos 17.0" >&2
-                exit 1
+        if [[ "${is_ar}" == "ar" ]]; then
+            if [[ "$(uname -s)" == "Darwin" ]]; then
+                lipo_out="$(lipo -info "${lib_a}")"
+                if [[ "${lipo_out}" != *"arm64"* || "${lipo_out}" == *"x86_64"* ]]; then
+                    echo "error: iOS archive must be arm64-only: ${lipo_out}" >&2
+                    exit 1
+                fi
+                otool_out="$(otool -l "${lib_a}")"
+                if ! printf '%s\n' "${otool_out}" | awk -v pnum="${plat_num}" -v pname="${plat_name}" '
+                    /cmd LC_BUILD_VERSION/ { in_bv = 1; p = 0; m = 0; next }
+                    in_bv && /platform / { if ($2 == pnum || $2 == pname) p = 1 }
+                    in_bv && /minos / { if ($2 == "17.0") m = 1 }
+                    in_bv && p && m { ok = 1; in_bv = 0 }
+                    END { exit(ok ? 0 : 1) }
+                '; then
+                    echo "error: iOS archive ${lib_a} missing ${plat_name} minos 17.0" >&2
+                    exit 1
+                fi
+            else
+                llvm_readobj="$(resolve_llvm_readobj || true)"
+                if [[ -z "${llvm_readobj}" ]]; then
+                    echo "error: llvm-readobj is required to inspect iOS archives off macOS" >&2
+                    exit 1
+                fi
+                readobj_out="$("${llvm_readobj}" --file-headers --macho-version-min "${lib_a}")"
+                expected_platform="ios"
+                if [[ "${sub_dir}" == "ios-arm64-simulator" ]]; then
+                    expected_platform="iossimulator"
+                fi
+                if ! printf '%s\n' "${readobj_out}" | awk -v platform="${expected_platform}" '
+                    /^Format: / { formats += 1; if ($0 != "Format: Mach-O arm64") bad = 1 }
+                    /^  Platform: / { platforms += 1; if ($2 != platform) bad = 1 }
+                    /^  Version: / { versions += 1; if ($2 != "17.0") bad = 1 }
+                    END {
+                        exit(formats > 0 && formats == platforms && formats == versions && !bad ? 0 : 1)
+                    }
+                '; then
+                    echo "error: iOS archive ${lib_a} is not uniformly arm64 ${expected_platform} minos 17.0" >&2
+                    exit 1
+                fi
             fi
             echo "[ok] inspected real iOS XCFramework slice: ${variant}/${sub_dir} (${plat_name} minos 17.0)"
         elif [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then

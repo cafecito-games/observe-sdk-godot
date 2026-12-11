@@ -76,7 +76,7 @@ The initial class inventory is:
 | `ObserveScope` | Tags, attributes, level, user, contexts, fingerprint, breadcrumbs, scoped attachments |
 | `ObserveBreadcrumb` | Typed timestamped diagnostic trail item |
 | `ObserveLogger` / `ObserveLog` | Structured trace/debug/info/warn/error/fatal records and attributes |
-| `ObserveMetrics` / `ObserveMetric` | Count, gauge, distribution records and attributes |
+| `ObserveMetrics` / `ObserveMetric` | Increment/count, gauge, distribution, duration records and attributes |
 | `ObserveSpan` | Root/child span, status, attributes, active scope, propagation headers |
 | `ObserveFeedback` | Associated event ID, message, name, and contact email |
 | `ObserveAttachment` | Bounded file or byte attachment with name/content type |

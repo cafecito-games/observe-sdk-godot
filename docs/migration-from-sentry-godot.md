@@ -41,7 +41,7 @@ SDK defaults < Project Settings (observe/*) < Allowlisted OBSERVE_* env < Explic
 | `SentryAttachment` | `ObserveAttachment` | `ObserveAttachment.from_bytes(...)` and `ObserveAttachment.from_file(...)` |
 | `SentryFeedback` | `ObserveFeedback` | `ObserveFeedback.create(message, associated_event_id, name, contact_email)` |
 | `SentryLogger` | `ObserveLogger` / `ObserveLog` | Also exposed directly via `ObserveSDK.log_trace/debug/info/warn/error/fatal(...)` |
-| `SentryMetrics` | `ObserveMetrics` / `ObserveMetric` | Also exposed directly via `ObserveSDK.count/gauge/distribution(...)` |
+| `SentryMetrics` | `ObserveMetrics` / `ObserveMetric` | Also exposed directly via `ObserveSDK.increment/count/gauge/distribution/duration(...)` |
 | `SentrySpan` / transaction | `ObserveSpan` | Root span (`start_span`) submits a transaction on `finish()`; children use `start_child` |
 | `SentryScope` | `ObserveScope` | `get_global_scope()`, `get_current_scope()`, `with_scope(callable)` |
 | Built-in feedback dialog | `ObserveFeedbackForm` | Reusable scene at `res://addons/observe/resources/observe_feedback_form.tscn` |
@@ -126,9 +126,13 @@ ObserveSDK.initialize(opts)
 - **Tracing:** Create root spans with `ObserveSDK.start_span(name, op)`, child spans with
   `span.start_child(op, description)`, activate them with `ObserveSDK.with_span(span, callable)`,
   and read outbound W3C headers via `span.get_traceparent()`.
-- **Metrics:** Use `ObserveSDK.count(name, value, unit, attrs)`,
-  `ObserveSDK.gauge(name, value, unit, attrs)`, and
-  `ObserveSDK.distribution(name, value, unit, attrs)` (or `ObserveSDK.get_metrics()`).
+- **Metrics:** Use `ObserveSDK.increment(name, attrs, unit)` for a `+1` counter,
+  `ObserveSDK.count(name, integer_value, attrs, unit)`,
+  `ObserveSDK.gauge(name, value, attrs, unit)`,
+  `ObserveSDK.distribution(name, value, attrs, unit)`, and
+  `ObserveSDK.duration(name, milliseconds, attrs)` (or the equivalent
+  `ObserveSDK.get_metrics()` facade methods). Metric attributes define time-series dimensions;
+  avoid high-cardinality values such as player IDs, session IDs, or timestamps.
 
 ## 4. Project Settings mapping
 

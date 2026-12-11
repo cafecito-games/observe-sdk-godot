@@ -882,7 +882,7 @@ build_metrickit_metadata(const ParsedJson::Object &diag_obj) {
 }
 
 [[nodiscard]] bool is_apple_debugger_attached() noexcept {
-	struct kinfo_proc proc_info{};
+	struct kinfo_proc proc_info {};
 	int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(getpid())};
 	std::size_t size = sizeof(proc_info);
 	if (sysctl(mib, 4U, &proc_info, &size, nullptr, 0U) != 0) {

@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CACHE_ROOT="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
-EXPECTED_SHA256="f84a48dcc096b959c222017a0e68d4e33407f3986c43ff2c949a68c63f7bf2c3"
+EXPECTED_SHA256="0d82c205b7ef2abbbf09f8c92cce20e88b0d157836937929493e8acfd1fb51da"
 
 GODOT_BIN="${GODOT_BIN:-godot}"
 OUTPUT_PATH="${CACHE_ROOT}/src/godot-api/extension_api.json"
@@ -73,7 +73,12 @@ if [[ "${FORCE}" -eq 0 && -f "${OUTPUT_PATH}" ]]; then
     echo "[warn] existing ${OUTPUT_PATH} checksum mismatch (${existing_sha}); regenerating" >&2
 fi
 
-if ! command -v "${GODOT_BIN}" >/dev/null 2>&1; then
+if [[ "${GODOT_BIN}" == */* ]]; then
+    godot_dir="$(cd "$(dirname "${GODOT_BIN}")" && pwd)"
+    GODOT_BIN="${godot_dir}/$(basename "${GODOT_BIN}")"
+fi
+
+if [[ ! -x "${GODOT_BIN}" ]] && ! command -v "${GODOT_BIN}" >/dev/null 2>&1; then
     echo "error: Godot binary not found: ${GODOT_BIN}" >&2
     exit 1
 fi

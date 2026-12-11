@@ -24,7 +24,7 @@ draft `v0.1.0` release notes.
    writer-stage symbolication, feedback queries, or metric rollup support.
 3. **Engine ABI compatibility:** `v0.1.0` targets Cafecito Godot `v4.7.2-20261128.1`
    (`extension_api.json` SHA-256
-   `f84a48dcc096b959c222017a0e68d4e33407f3986c43ff2c949a68c63f7bf2c3`). Engine updates that change
+   `0d82c205b7ef2abbbf09f8c92cce20e88b0d157836937929493e8acfd1fb51da`). Engine updates that change
    GDExtension ABI require a new SDK release.
 4. **Immutable releases:** Published `vX.Y.Z` Git tags, `gpm-index.toml`, and component archives
    are never overwritten or re-uploaded. Any release defect is fixed by cutting a new patch/minor
@@ -228,11 +228,12 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
   `ObserveSpan`, `ObserveFeedback`, `ObserveAttachment`, `ObserveOperation`,
   `ObserveDeliveryStats`, `ObserveVersionInfo`), `observe/*` Project Settings, and the reusable,
   theme-customizable `ObserveFeedbackForm` UI.
-- **Full telemetry pipeline:** Events, messages, structured logs, manual and automatic metrics
-  (frame/FPS, rendering, memory, ENet multiplayer network), root/child spans with W3C `traceparent`
-  v00 propagation and lifecycle spans, automatic and manual sessions, Godot logger integration with
-  independent event/log/breadcrumb masks and throttling, screenshots, bounded `view-hierarchy.json`,
-  and scrubbed `godot.log` attachments.
+- **Full telemetry pipeline:** Events, messages, structured logs, ergonomic manual metrics
+  (`increment`, integral `count`, `gauge`, `distribution`, and millisecond `duration`) and automatic
+  metrics (frame/FPS, rendering, memory, ENet multiplayer network), root/child spans with W3C
+  `traceparent` v00 propagation and lifecycle spans, automatic and manual sessions, Godot logger
+  integration with independent event/log/breadcrumb masks and throttling, screenshots, bounded
+  `view-hierarchy.json`, and scrubbed `godot.log` attachments.
 - **Bounded durable delivery:** Godot-free C++20 delivery engine with bounded admission queue,
   FIFO batching, atomic persist-before-attempt disk spool with priority classes and corrupt-entry
   quarantine, byte-identical retries honoring `Retry-After` and rate-limit headers, disabled HTTP

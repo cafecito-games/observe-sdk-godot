@@ -276,25 +276,25 @@ func _execute_traced_demo_turn(attachment_bytes: PackedByteArray) -> Dictionary:
 
 				var count_res: ObserveCaptureResult = ObserveSDK.count(
 					"demo.actions.performed",
-					2.0,
-					"",
-					{"action": "cast_spell"}
+					2,
+					{"action": "cast_spell"},
+					"count"
 				)
 				_smoke_assert(count_res.is_accepted(), "counter metric accepted")
 
 				var gauge_res: ObserveCaptureResult = ObserveSDK.gauge(
 					"demo.player.health",
 					82.5,
-					"percent",
-					{"zone": "oakhaven_plaza"}
+					{"zone": "oakhaven_plaza"},
+					"percent"
 				)
 				_smoke_assert(gauge_res.is_accepted(), "gauge metric accepted")
 
 				var dist_res: ObserveCaptureResult = ObserveSDK.distribution(
 					"demo.turn.duration_ms",
 					14.25,
-					"millisecond",
-					{"map": "oakhaven_plaza"}
+					{"map": "oakhaven_plaza"},
+					"millisecond"
 				)
 				_smoke_assert(dist_res.is_accepted(), "distribution metric accepted")
 

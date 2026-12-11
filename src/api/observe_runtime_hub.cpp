@@ -7,6 +7,7 @@
 #include "core/observe_sampler.h"
 #include "transport/observe_delivery_engine.h"
 
+#include <cctype>
 #include <chrono>
 #include <utility>
 #include <variant>
@@ -14,6 +15,20 @@
 namespace observe::api {
 
 namespace {
+
+void trim_ascii_whitespace(std::string &value) {
+	std::size_t first = 0U;
+	while (first < value.size() && std::isspace(static_cast<unsigned char>(value[first])) != 0) {
+		++first;
+	}
+	std::size_t last = value.size();
+	while (last > first && std::isspace(static_cast<unsigned char>(value[last - 1U])) != 0) {
+		--last;
+	}
+	if (first != 0U || last != value.size()) {
+		value = value.substr(first, last - first);
+	}
+}
 
 class DeliveryEngineBackendSink final : public TelemetryBackendSink {
 public:
@@ -679,6 +694,8 @@ core::CaptureResult ObserveRuntimeHub::capture_metric(core::MetricRecord record)
 		return core::CaptureResult::reject(core::ErrorCode::NotInitialized,
 										   "Observe SDK is not initialized.");
 	}
+	trim_ascii_whitespace(record.name);
+	trim_ascii_whitespace(record.unit);
 
 	const core::ValidationLimits limits = validation_limits_for(*config);
 	if (const core::Status initial_validation = core::validate_metric_record(record, limits);
@@ -705,6 +722,8 @@ core::CaptureResult ObserveRuntimeHub::capture_metric(core::MetricRecord record)
 		return core::CaptureResult::reject(core::ErrorCode::FilteredOut,
 										   "Metric discarded by before_send_metric hook.");
 	}
+	trim_ascii_whitespace(hook_result.record->name);
+	trim_ascii_whitespace(hook_result.record->unit);
 
 	if (const core::Status final_validation =
 			core::validate_metric_record(*hook_result.record, limits);

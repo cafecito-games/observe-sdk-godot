@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Runs headless Godot with automatic frame and memory metrics enabled alongside
-# manual counter, gauge, and distribution metrics inside an active ObserveSpan,
+# manual increment, counter, gauge, distribution, and duration metrics inside an active ObserveSpan,
 # verifies stopped-SDK silence, flushes into a live Observe v0.11.1 server, and
 # validates all stored metrics and trace correlation via the Observe Query API.
 
@@ -408,9 +408,11 @@ def fetch_json(path: str):
 
 
 required_metric_names = {
+    "game.manual.enemy_defeated",
     "game.manual.coins_collected",
     "game.manual.active_players",
     "game.manual.tick_latency",
+    "game.manual.asset_load_time",
     "game.perf.frame_time",
     "game.perf.fps",
     "game.perf.used_memory",
@@ -457,10 +459,18 @@ assert stats["metrics_ingested"] == expected_total_metrics, (
 assert stats["transactions_stored"] >= 1, stats
 assert stats["logs_ingested"] >= 1, stats
 
-# 2. Manual counter: exact kind, unit, attributes, and sum value
+# 2. Manual +1 increment and arbitrary counter: exact kind, unit, attributes, and sum values
+enemy_meta = metrics_by_name["game.manual.enemy_defeated"]
+assert enemy_meta["type"] == "counter", enemy_meta
+assert enemy_meta["attributes"]["enemy_type"] == ["slime"], enemy_meta
+enemy_query = fetch_json(
+    f"/v1/metrics/query?project={project_slug}&name=game.manual.enemy_defeated&agg=sum"
+)
+assert enemy_query["series"][0]["summary"]["sum"] == 1, enemy_query
+
 coins_meta = metrics_by_name["game.manual.coins_collected"]
 assert coins_meta["type"] == "counter", coins_meta
-assert coins_meta["unit"] == "none", coins_meta
+assert coins_meta["unit"] == "count", coins_meta
 assert coins_meta["attributes"]["zone"] == ["oakhaven"], coins_meta
 assert coins_meta["attributes"]["wave"] == ["4"], coins_meta
 assert coins_meta["attributes"]["hard_mode"] == ["true"], coins_meta
@@ -501,7 +511,20 @@ assert latency_series["count"] == 1, latency_series
 assert latency_series["min"] == 14.25, latency_series
 assert latency_series["max"] == 14.25, latency_series
 
-# 5. Automatic Frame/FPS metrics: exact kinds, units, common attributes, and values
+# 5. Duration convenience: distribution kind, fixed millisecond unit, attributes, and value
+duration_meta = metrics_by_name["game.manual.asset_load_time"]
+assert duration_meta["type"] == "distribution", duration_meta
+assert duration_meta["unit"] == "millisecond", duration_meta
+assert duration_meta["attributes"]["asset_type"] == ["texture"], duration_meta
+duration_dist = fetch_json(
+    f"/v1/metrics/distribution?project={project_slug}&name=game.manual.asset_load_time"
+)
+duration_series = duration_dist["series"][0]
+assert duration_series["count"] == 1, duration_series
+assert duration_series["min"] == 21.5, duration_series
+assert duration_series["max"] == 21.5, duration_series
+
+# 6. Automatic Frame/FPS metrics: exact kinds, units, common attributes, and values
 frame_meta = metrics_by_name["game.perf.frame_time"]
 assert frame_meta["type"] == "distribution", frame_meta
 assert frame_meta["unit"] == "millisecond", frame_meta
@@ -529,7 +552,7 @@ fps_query = fetch_json(
 )
 assert fps_query["series"][0]["summary"]["avg"] >= 0.0, fps_query
 
-# 6. Automatic Memory metrics: real OS RSS in bytes + object/node counts
+# 7. Automatic Memory metrics: real OS RSS in bytes + object/node counts
 rss_meta = metrics_by_name["game.perf.used_memory"]
 assert rss_meta["type"] == "gauge", rss_meta
 assert rss_meta["unit"] == "byte", rss_meta
@@ -554,11 +577,13 @@ node_query = fetch_json(
 )
 assert node_query["series"][0]["summary"]["avg"] > 0.0, node_query
 
-# 7. Active ObserveSpan trace_id/span_id correlation verified both on emitted metrics and live Observe trace
+# 8. Active ObserveSpan trace_id/span_id correlation verified both on emitted metrics and live Observe trace
 for manual_name in (
+    "game.manual.enemy_defeated",
     "game.manual.coins_collected",
     "game.manual.active_players",
     "game.manual.tick_latency",
+    "game.manual.asset_load_time",
 ):
     corr = summary["manual_metrics"][manual_name]
     assert corr["trace_id"] == expected_trace_id, corr

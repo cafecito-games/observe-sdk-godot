@@ -262,7 +262,7 @@ void populate_raw_metadata(LinuxCrashFrozenMetadataRaw &destination,
 }
 
 void restore_default_and_reraise(int signal_number) noexcept {
-	struct sigaction default_action{};
+	struct sigaction default_action {};
 	default_action.sa_handler = SIG_DFL;
 	::sigemptyset(&default_action.sa_mask);
 	::sigaction(signal_number, &default_action, nullptr);
@@ -357,7 +357,7 @@ void crash_signal_handler(int signal_number, siginfo_t *signal_info, void *raw_u
 	g_signal_artifact.fault_address =
 		(signal_info != nullptr) ? reinterpret_cast<uintptr_t>(signal_info->si_addr) : 0U;
 
-	struct timespec now_ts{};
+	struct timespec now_ts {};
 	if (::clock_gettime(CLOCK_REALTIME, &now_ts) == 0 && now_ts.tv_sec >= 0) {
 		g_signal_artifact.crash_timestamp_nanoseconds =
 			static_cast<int64_t>(now_ts.tv_sec) * INT64_C(1000000000) +
@@ -661,7 +661,7 @@ core::FrozenSessionMetadata
 collect_linux_host_metadata(const core::FrozenSessionMetadata &base_metadata) {
 	core::FrozenSessionMetadata metadata = base_metadata;
 #if defined(__linux__)
-	struct utsname system_info{};
+	struct utsname system_info {};
 	if (::uname(&system_info) == 0) {
 		if (metadata.os_name.empty()) {
 			metadata.os_name = system_info.sysname;
@@ -796,7 +796,7 @@ core::Status install_linux_crash_handler(const LinuxCrashHandlerConfig &config) 
 
 	g_handler_reentry_guard.store(0, std::memory_order_release);
 
-	struct sigaction action{};
+	struct sigaction action {};
 	action.sa_sigaction = crash_signal_handler;
 	::sigemptyset(&action.sa_mask);
 	action.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -1087,7 +1087,7 @@ discover_and_parse_linux_crash_artifacts(const std::filesystem::path &crash_dire
 		if (entry_path.extension() != kLinuxCrashArtifactExtension) {
 			continue;
 		}
-		struct stat file_stat{};
+		struct stat file_stat {};
 		if (::lstat(entry_path.c_str(), &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
 			continue;
 		}

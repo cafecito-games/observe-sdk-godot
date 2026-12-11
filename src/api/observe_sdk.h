@@ -239,22 +239,30 @@ public:
 	godot::Ref<ObserveCaptureResult>
 	log_fatal(const godot::String &body, const godot::Dictionary &attributes = godot::Dictionary());
 
-	/// Records a counter metric sample; validates finite `value` and copies `attributes`
-	/// synchronously.
+	/// Records a +1 counter increment and synchronously copies `attributes`.
 	godot::Ref<ObserveCaptureResult>
-	count(const godot::String &name, double value = 1.0,
-		  const godot::String &unit = godot::String(),
-		  const godot::Dictionary &attributes = godot::Dictionary());
+	increment(const godot::String &name, const godot::Dictionary &attributes = godot::Dictionary(),
+			  const godot::String &unit = godot::String());
+	/// Records an integral counter delta and synchronously copies `attributes`.
+	godot::Ref<ObserveCaptureResult>
+	count(const godot::String &name, int64_t value,
+		  const godot::Dictionary &attributes = godot::Dictionary(),
+		  const godot::String &unit = godot::String());
 	/// Records a gauge metric sample; validates finite `value` and copies `attributes`
 	/// synchronously.
 	godot::Ref<ObserveCaptureResult>
-	gauge(const godot::String &name, double value, const godot::String &unit = godot::String(),
-		  const godot::Dictionary &attributes = godot::Dictionary());
+	gauge(const godot::String &name, double value,
+		  const godot::Dictionary &attributes = godot::Dictionary(),
+		  const godot::String &unit = godot::String());
 	/// Records a distribution metric sample; validates finite `value` and copies `attributes`.
 	godot::Ref<ObserveCaptureResult>
 	distribution(const godot::String &name, double value,
-				 const godot::String &unit = godot::String(),
-				 const godot::Dictionary &attributes = godot::Dictionary());
+				 const godot::Dictionary &attributes = godot::Dictionary(),
+				 const godot::String &unit = godot::String());
+	/// Records a millisecond duration as a distribution sample and copies `attributes`.
+	godot::Ref<ObserveCaptureResult>
+	duration(const godot::String &name, double milliseconds,
+			 const godot::Dictionary &attributes = godot::Dictionary());
 
 	/// Starts a new root tracing span with CSPRNG trace/span IDs and fixed root sampling decision.
 	godot::Ref<ObserveSpan> start_span(const godot::String &name,

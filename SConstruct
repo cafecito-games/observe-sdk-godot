@@ -215,7 +215,10 @@ def build_doctest_suites(base_env, libs, build_root):
             )
 
     built_tests = []
-    link_libs = [libs["transport"], libs["wire"], libs["platform"], libs["core"]]
+    # Core and platform intentionally call across their boundary (for example, recovery uses
+    # atomic filesystem helpers while platform crash code validates core IDs). Repeat the archive
+    # set so one-pass static linkers can resolve both directions without platform-specific flags.
+    link_libs = [libs["transport"], libs["wire"], libs["platform"], libs["core"]] * 2
     for test_src in test_files:
         name = os.path.splitext(os.path.basename(test_src.abspath))[0]
         target_name = f"observe_{name}"

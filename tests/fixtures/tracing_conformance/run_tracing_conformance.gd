@@ -166,9 +166,9 @@ func _run_tracing_and_session_scenario() -> void:
 
 			var metric_res := ObserveSDK.count(
 				"game.quest.rewards_granted",
-				3.0,
-				"none",
-				{"quest_id": "oakhaven_intro"}
+				3,
+				{"quest_id": "oakhaven_intro"},
+				"count"
 			)
 			_assert_true(metric_res.is_accepted(), "child-correlated counter metric accepted")
 

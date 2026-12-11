@@ -423,7 +423,7 @@ category_from_item_type(std::string_view item_type) noexcept {
 		return core::Status::failure(core::ErrorCode::IoError, "failed to open spool file");
 	}
 
-	struct stat st{};
+	struct stat st {};
 	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
 		::close(fd);
 		return core::Status::failure(core::ErrorCode::PathRejected,
@@ -705,7 +705,7 @@ void SpoolStore::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
 			continue;
 		}
 		const std::filesystem::path full = qdir / std::string(name);
-		struct stat st{};
+		struct stat st {};
 		if (::lstat(full.c_str(), &st) != 0) {
 			continue;
 		}
@@ -827,7 +827,7 @@ SpoolReconcileResult SpoolStore::reconcile() {
 	std::vector<SpoolEntry> candidates;
 	for (const std::string &name : names) {
 		const std::filesystem::path full_path = config_.directory / name;
-		struct stat st{};
+		struct stat st {};
 		if (::lstat(full_path.c_str(), &st) != 0) {
 			continue;
 		}
