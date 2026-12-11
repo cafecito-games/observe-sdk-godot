@@ -1,0 +1,111 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://addons/observe/scripts/observe_feedback_form.gd" id="1_script"]
+
+[node name="ObserveFeedbackForm" type="PanelContainer"]
+custom_minimum_size = Vector2(300, 0)
+offset_right = 480.0
+offset_bottom = 520.0
+size_flags_horizontal = 3
+size_flags_vertical = 3
+script = ExtResource("1_script")
+
+[node name="MarginContainer" type="MarginContainer" parent="."]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+
+[node name="ScrollContainer" type="ScrollContainer" parent="MarginContainer"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+horizontal_scroll_mode = 0
+
+[node name="ContentVBox" type="VBoxContainer" parent="MarginContainer/ScrollContainer"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+
+[node name="TitleLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+text = "Send Feedback"
+autowrap_mode = 3
+
+[node name="DescriptionLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+text = "Describe what happened so we can investigate."
+autowrap_mode = 3
+
+[node name="NameSection" type="VBoxContainer" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+
+[node name="NameLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox/NameSection"]
+layout_mode = 2
+text = "Name (optional)"
+
+[node name="NameInput" type="LineEdit" parent="MarginContainer/ScrollContainer/ContentVBox/NameSection"]
+layout_mode = 2
+placeholder_text = "Your name"
+max_length = 256
+
+[node name="EmailSection" type="VBoxContainer" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+
+[node name="EmailLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox/EmailSection"]
+layout_mode = 2
+text = "Email (optional)"
+
+[node name="EmailInput" type="LineEdit" parent="MarginContainer/ScrollContainer/ContentVBox/EmailSection"]
+layout_mode = 2
+placeholder_text = "you@example.com"
+max_length = 256
+
+[node name="MessageSection" type="VBoxContainer" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="MessageHeader" type="HBoxContainer" parent="MarginContainer/ScrollContainer/ContentVBox/MessageSection"]
+layout_mode = 2
+
+[node name="MessageLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox/MessageSection/MessageHeader"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Message"
+
+[node name="CharacterCountLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox/MessageSection/MessageHeader"]
+layout_mode = 2
+text = "0 / 4096"
+
+[node name="MessageInput" type="TextEdit" parent="MarginContainer/ScrollContainer/ContentVBox/MessageSection"]
+custom_minimum_size = Vector2(0, 120)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+placeholder_text = "Describe what happened..."
+wrap_mode = 1
+
+[node name="ScreenshotCheckBox" type="CheckBox" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+button_pressed = true
+text = "Include screenshot"
+
+[node name="StatusLabel" type="Label" parent="MarginContainer/ScrollContainer/ContentVBox"]
+visible = false
+layout_mode = 2
+autowrap_mode = 3
+
+[node name="ButtonRow" type="BoxContainer" parent="MarginContainer/ScrollContainer/ContentVBox"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="CancelButton" type="Button" parent="MarginContainer/ScrollContainer/ContentVBox/ButtonRow"]
+custom_minimum_size = Vector2(0, 36)
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Cancel"
+
+[node name="SubmitButton" type="Button" parent="MarginContainer/ScrollContainer/ContentVBox/ButtonRow"]
+custom_minimum_size = Vector2(0, 36)
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Submit"
