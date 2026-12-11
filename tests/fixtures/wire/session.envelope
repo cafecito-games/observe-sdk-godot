@@ -1,0 +1,5 @@
+{"sent_at":"2026-02-02T02:40:00.250Z","sdk":{"name":"observe-godot","version":"0.1.0-test"}}
+{"type":"session","content_type":"application/json","length":214}
+{"sid":"44444444-5555-4666-8777-888888888888","started":"2026-02-02T02:39:00.250Z","timestamp":"2026-02-02T02:40:00.250Z","status":"exited","errors":0,"attrs":{"release":"godot-game@1.2.3","environment":"staging"}}
+{"type":"session","content_type":"application/json","length":215}
+{"sid":"55555555-6666-4777-8888-999999999999","started":"2026-02-02T02:39:30.250Z","timestamp":"2026-02-02T02:40:00.250Z","status":"crashed","errors":1,"attrs":{"release":"godot-game@1.2.3","environment":"staging"}}

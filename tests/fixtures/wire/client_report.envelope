@@ -1,0 +1,3 @@
+{"sent_at":"2026-02-02T02:40:00.250Z","sdk":{"name":"observe-godot","version":"0.1.0-test"}}
+{"type":"client_report","content_type":"application/json","length":174}
+{"timestamp":1770000000.25,"discarded_events":[{"reason":"queue_overflow","category":"error","quantity":3},{"reason":"ratelimit_backoff","category":"log_item","quantity":2}]}

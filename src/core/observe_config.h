@@ -1,0 +1,258 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "core/observe_error.h"
+#include "core/observe_records.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace observe::core {
+
+namespace logger_mask {
+inline constexpr uint32_t kNone = 0U;
+inline constexpr uint32_t kError = 1U << 0U;
+inline constexpr uint32_t kWarning = 1U << 1U;
+inline constexpr uint32_t kScript = 1U << 2U;
+inline constexpr uint32_t kShader = 1U << 3U;
+inline constexpr uint32_t kMessage = 1U << 7U;
+inline constexpr uint32_t kAllKnown = kError | kWarning | kScript | kShader | kMessage;
+} // namespace logger_mask
+
+inline constexpr std::size_t kDefaultMaxQueueCapacity = 1024U;
+inline constexpr std::size_t kDefaultBatchSize = 100U;
+inline constexpr uint32_t kDefaultFlushIntervalMs = 1000U;
+inline constexpr uint32_t kDefaultAttemptTimeoutMs = 10000U;
+inline constexpr uint32_t kDefaultMaxAttempts = 3U;
+inline constexpr std::size_t kDefaultMaxSpoolBytes = std::size_t{32} * 1024U * 1024U;
+inline constexpr std::size_t kDefaultMaxEnvelopeBytes = std::size_t{20} * 1024U * 1024U;
+inline constexpr std::size_t kDefaultMaxAttachmentBytes = std::size_t{10} * 1024U * 1024U;
+inline constexpr std::size_t kDefaultMaxErrorResponseBytes = std::size_t{64} * 1024U;
+inline constexpr std::size_t kDefaultMaxBreadcrumbs = 100U;
+
+inline constexpr std::size_t kMaxEndpointLength = 2048U;
+inline constexpr std::size_t kMaxProjectIdLength = 128U;
+inline constexpr std::size_t kMaxProjectKeyLength = 256U;
+inline constexpr std::size_t kMaxCommonFieldLength = 256U;
+
+inline constexpr double kMinMetricIntervalSeconds = 1.0;
+inline constexpr double kMaxMetricIntervalSeconds = 86400.0;
+
+struct ObserveConfig {
+	// Core identity
+	bool enabled = true;
+	std::string endpoint;
+	std::string project_id;
+	std::string project_key;
+	bool debug = false;
+	bool init_in_editor = false;
+	CommonFields common;
+
+	// Limits
+	std::size_t max_queue_capacity = kDefaultMaxQueueCapacity;
+	std::size_t batch_size = kDefaultBatchSize;
+	uint32_t flush_interval_ms = kDefaultFlushIntervalMs;
+	uint32_t attempt_timeout_ms = kDefaultAttemptTimeoutMs;
+	uint32_t max_attempts = kDefaultMaxAttempts;
+	std::size_t max_spool_bytes = kDefaultMaxSpoolBytes;
+	std::size_t max_envelope_bytes = kDefaultMaxEnvelopeBytes;
+	std::size_t max_attachment_bytes = kDefaultMaxAttachmentBytes;
+	std::size_t max_error_response_bytes = kDefaultMaxErrorResponseBytes;
+	std::size_t max_breadcrumbs = kDefaultMaxBreadcrumbs;
+	std::string spool_directory;
+
+	// Sampling and tracing
+	double error_sample_rate = 1.0;
+	double trace_sample_rate = 0.0;
+	std::vector<std::string> trace_propagation_targets;
+	bool trace_lifecycle_spans = false;
+
+	// Sessions
+	bool auto_session_tracking = true;
+	uint32_t session_background_timeout_ms = 30000U;
+
+	// Logger integration
+	bool logger_enabled = true;
+	uint32_t logger_event_mask = logger_mask::kError | logger_mask::kScript | logger_mask::kShader;
+	uint32_t logger_log_mask = logger_mask::kWarning;
+	uint32_t logger_breadcrumb_mask =
+		logger_mask::kError | logger_mask::kWarning | logger_mask::kScript | logger_mask::kShader;
+	bool logger_include_source_context = true;
+	bool logger_include_local_variables = false;
+	uint32_t logger_events_per_frame = 5U;
+	uint32_t logger_repeated_error_window_ms = 1000U;
+	uint32_t logger_throttle_events = 20U;
+	uint32_t logger_throttle_window_ms = 10000U;
+
+	// Attachments and privacy
+	bool send_default_pii = false;
+	bool attach_log = true;
+	bool attach_screenshot = false;
+	SeverityLevel screenshot_level = SeverityLevel::Fatal;
+	bool attach_scene_tree = false;
+	uint32_t max_scene_tree_nodes = 2000U;
+	uint32_t max_scene_tree_depth = 64U;
+	std::vector<std::string> allowed_attachment_roots;
+
+	// Automatic metrics
+	bool auto_metrics_frame_enabled = false;
+	double auto_metrics_frame_interval_seconds = 1.0;
+	bool auto_metrics_rendering_enabled = false;
+	double auto_metrics_rendering_interval_seconds = 1.0;
+	bool auto_metrics_memory_enabled = false;
+	double auto_metrics_memory_interval_seconds = 60.0;
+	bool auto_metrics_network_enabled = false;
+	double auto_metrics_network_interval_seconds = 10.0;
+
+	// Platform crash, hang, and ANR options
+	bool native_crash_capture_enabled = true;
+	bool crash_capture_in_editor = false;
+	bool apple_app_hang_tracking_enabled = true;
+	uint32_t apple_app_hang_timeout_ms = 5000U;
+	bool apple_metrickit_enabled = false;
+	bool android_anr_detection_enabled = true;
+	uint32_t android_anr_timeout_ms = 5000U;
+	bool android_attach_anr_thread_dump = false;
+
+	[[nodiscard]] bool operator==(const ObserveConfig &) const = default;
+};
+
+struct ObserveConfigOverrides {
+	// Core identity
+	std::optional<bool> enabled;
+	std::optional<std::string> endpoint;
+	std::optional<std::string> project_id;
+	std::optional<std::string> project_key;
+	std::optional<bool> debug;
+	std::optional<bool> init_in_editor;
+	std::optional<std::string> service;
+	std::optional<std::string> server_id;
+	std::optional<std::string> environment;
+	std::optional<std::string> release;
+	std::optional<std::string> distribution;
+
+	// Limits
+	std::optional<std::size_t> max_queue_capacity;
+	std::optional<std::size_t> batch_size;
+	std::optional<uint32_t> flush_interval_ms;
+	std::optional<uint32_t> attempt_timeout_ms;
+	std::optional<uint32_t> max_attempts;
+	std::optional<std::size_t> max_spool_bytes;
+	std::optional<std::size_t> max_envelope_bytes;
+	std::optional<std::size_t> max_attachment_bytes;
+	std::optional<std::size_t> max_error_response_bytes;
+	std::optional<std::size_t> max_breadcrumbs;
+	std::optional<std::string> spool_directory;
+
+	// Sampling and tracing
+	std::optional<double> error_sample_rate;
+	std::optional<double> trace_sample_rate;
+	std::optional<std::vector<std::string>> trace_propagation_targets;
+	std::optional<bool> trace_lifecycle_spans;
+
+	// Sessions
+	std::optional<bool> auto_session_tracking;
+	std::optional<uint32_t> session_background_timeout_ms;
+
+	// Logger integration
+	std::optional<bool> logger_enabled;
+	std::optional<uint32_t> logger_event_mask;
+	std::optional<uint32_t> logger_log_mask;
+	std::optional<uint32_t> logger_breadcrumb_mask;
+	std::optional<bool> logger_include_source_context;
+	std::optional<bool> logger_include_local_variables;
+	std::optional<uint32_t> logger_events_per_frame;
+	std::optional<uint32_t> logger_repeated_error_window_ms;
+	std::optional<uint32_t> logger_throttle_events;
+	std::optional<uint32_t> logger_throttle_window_ms;
+
+	// Attachments and privacy
+	std::optional<bool> send_default_pii;
+	std::optional<bool> attach_log;
+	std::optional<bool> attach_screenshot;
+	std::optional<SeverityLevel> screenshot_level;
+	std::optional<bool> attach_scene_tree;
+	std::optional<uint32_t> max_scene_tree_nodes;
+	std::optional<uint32_t> max_scene_tree_depth;
+	std::optional<std::vector<std::string>> allowed_attachment_roots;
+
+	// Automatic metrics
+	std::optional<bool> auto_metrics_frame_enabled;
+	std::optional<double> auto_metrics_frame_interval_seconds;
+	std::optional<bool> auto_metrics_rendering_enabled;
+	std::optional<double> auto_metrics_rendering_interval_seconds;
+	std::optional<bool> auto_metrics_memory_enabled;
+	std::optional<double> auto_metrics_memory_interval_seconds;
+	std::optional<bool> auto_metrics_network_enabled;
+	std::optional<double> auto_metrics_network_interval_seconds;
+
+	// Platform crash, hang, and ANR options
+	std::optional<bool> native_crash_capture_enabled;
+	std::optional<bool> crash_capture_in_editor;
+	std::optional<bool> apple_app_hang_tracking_enabled;
+	std::optional<uint32_t> apple_app_hang_timeout_ms;
+	std::optional<bool> apple_metrickit_enabled;
+	std::optional<bool> android_anr_detection_enabled;
+	std::optional<uint32_t> android_anr_timeout_ms;
+	std::optional<bool> android_attach_anr_thread_dump;
+};
+
+using EnvironmentMap = std::map<std::string, std::string>;
+
+// Allowlisted environment variables accepted during configuration resolution:
+// OBSERVE_ENDPOINT, OBSERVE_PROJECT_ID, OBSERVE_PROJECT_KEY, OBSERVE_SERVICE,
+// OBSERVE_SERVER_ID, OBSERVE_ENVIRONMENT, OBSERVE_RELEASE, OBSERVE_DISTRIBUTION,
+// OBSERVE_ENABLED, OBSERVE_DEBUG.
+[[nodiscard]] std::span<const std::string_view> supported_environment_variables() noexcept;
+
+// Reads only allowlisted Observe environment variables from the current process environment.
+// Caller must ensure the process environment is not concurrently modified on another thread.
+[[nodiscard]] EnvironmentMap read_process_environment();
+
+// Parses allowlisted environment variables from `env_map` into configuration overrides.
+// Unknown keys are ignored; empty string values are ignored; boolean keys accept
+// case-insensitive true/1/yes/on or false/0/no/off.
+[[nodiscard]] ObserveConfigOverrides parse_environment_overrides(const EnvironmentMap &env_map);
+
+// Applies every populated field in `overrides` onto `target`.
+void apply_config_overrides(ObserveConfig &target, const ObserveConfigOverrides &overrides);
+
+// Resolves configuration deterministically with precedence:
+// explicit_overrides > env_map > project_settings_overrides > defaults.
+// Pure function with no global state or environment mutation; safe from any thread.
+[[nodiscard]] ObserveConfig resolve_config(const ObserveConfig &defaults,
+										   const ObserveConfigOverrides &project_settings_overrides,
+										   const EnvironmentMap &env_map,
+										   const ObserveConfigOverrides &explicit_overrides);
+
+// Validates an endpoint URL fail-closed: requires http:// or https:// scheme, valid host,
+// optional port in [1, 65535], and rejects userinfo, query, fragment, whitespace, control
+// characters, backslashes, and parent traversal path segments.
+[[nodiscard]] Status validate_endpoint(std::string_view endpoint);
+
+// Validates a project identifier fail-closed: non-empty, <= 128 bytes, not '.' or '..',
+// and restricted to ASCII [A-Za-z0-9._-].
+[[nodiscard]] Status validate_project_id(std::string_view project_id);
+
+// Validates a project ingest key fail-closed: non-empty, <= 256 bytes, printable ASCII without
+// whitespace, commas, or control characters. Error messages never include the key value.
+[[nodiscard]] Status validate_project_key(std::string_view project_key);
+
+// Validates all fields of `config` fail-closed. When `config.enabled` is true, endpoint,
+// project_id, and project_key are strictly required; when disabled, empty credentials are
+// permitted while all numeric bounds, masks, intervals, and non-empty strings remain validated.
+[[nodiscard]] Status validate_config(const ObserveConfig &config);
+
+// Formats a deterministic diagnostic summary of `config` for logging or inspection.
+// Never includes `config.project_key` under any circumstance.
+[[nodiscard]] std::string format_redacted_summary(const ObserveConfig &config);
+
+} // namespace observe::core

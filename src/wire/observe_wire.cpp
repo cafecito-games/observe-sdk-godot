@@ -13,4 +13,8 @@ bool validate_envelope_size_limit(std::size_t payload_bytes, std::size_t max_byt
 	return max_bytes > 0U && payload_bytes <= max_bytes;
 }
 
+bool validate_attachment_size_limit(std::size_t payload_bytes, std::size_t max_bytes) noexcept {
+	return max_bytes > 0U && payload_bytes <= max_bytes;
+}
+
 } // namespace observe::wire

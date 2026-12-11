@@ -146,6 +146,14 @@ def build_doctest_suites(base_env, libs, build_root):
     test_env = base_env.Clone()
     test_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
     test_env.AppendUnique(CCFLAGS=["-isystem", os.path.join(doctest_dir, "doctest")])
+    test_env.AppendUnique(
+        CPPDEFINES=[
+            (
+                "OBSERVE_WIRE_FIXTURES_DIR",
+                '\\"{}\\"'.format(os.path.join(REPO_ROOT, "tests", "fixtures", "wire")),
+            )
+        ]
+    )
     apply_observe_warnings(test_env)
 
     obj_root = os.path.join(build_root, "obj")

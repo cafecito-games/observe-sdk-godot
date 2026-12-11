@@ -183,7 +183,9 @@ for entry in entries:
         fi
     fi
 
-    clang-tidy "${tidy_args[@]}" "${tidy_files[@]}"
+    local jobs
+    jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    printf '%s\0' "${tidy_files[@]}" | xargs -0 -n 1 -P "${jobs}" clang-tidy "${tidy_args[@]}"
     echo "[ok] clang-tidy passed on ${#tidy_files[@]} translation unit(s) using ${db_dir#"${REPO_ROOT}/"}"
 }
 
