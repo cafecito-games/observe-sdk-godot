@@ -695,19 +695,15 @@ Status validate_config(const ObserveConfig &config) {
 
 std::string format_redacted_summary(const ObserveConfig &config) {
 	std::ostringstream out;
-	out << "ObserveConfig{"
-		<< "enabled=" << (config.enabled ? "true" : "false") << ", endpoint=\"" << config.endpoint
-		<< "\""
-		<< ", project_id=\"" << config.project_id << "\""
+	out << "ObserveConfig{" << "enabled=" << (config.enabled ? "true" : "false") << ", endpoint=\""
+		<< config.endpoint << "\"" << ", project_id=\"" << config.project_id << "\""
 		<< ", project_key=" << (config.project_key.empty() ? "<unset>" : "[REDACTED]")
 		<< ", debug=" << (config.debug ? "true" : "false")
 		<< ", init_in_editor=" << (config.init_in_editor ? "true" : "false") << ", service=\""
-		<< config.common.service << "\""
-		<< ", server_id=\"" << config.common.server_id << "\""
-		<< ", environment=\"" << config.common.environment << "\""
-		<< ", release=\"" << config.common.release << "\""
-		<< ", distribution=\"" << config.common.distribution << "\""
-		<< ", max_queue_capacity=" << config.max_queue_capacity
+		<< config.common.service << "\"" << ", server_id=\"" << config.common.server_id << "\""
+		<< ", environment=\"" << config.common.environment << "\"" << ", release=\""
+		<< config.common.release << "\"" << ", distribution=\"" << config.common.distribution
+		<< "\"" << ", max_queue_capacity=" << config.max_queue_capacity
 		<< ", batch_size=" << config.batch_size
 		<< ", flush_interval_ms=" << config.flush_interval_ms
 		<< ", attempt_timeout_ms=" << config.attempt_timeout_ms
