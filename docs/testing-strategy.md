@@ -147,3 +147,8 @@ Fast checks run on every change. Platform jobs use path filtering only when the 
 required-check configuration still reports a conclusive status. Release candidates run the full
 matrix regardless of changed paths.
 
+Pull-request Apple CI builds and inspects the debug variant for macOS arm64, iOS arm64 device,
+and iOS arm64 simulator. Pushes to `main`, manual qualification, and release workflows add every
+release variant and full package reproducibility. A final Apple gate always reassembles and
+inspects the selected payload before downstream jobs may run.
+
