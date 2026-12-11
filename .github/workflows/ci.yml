@@ -151,6 +151,19 @@ jobs:
             echo "[skip] no checked-in Observe*.xml docs to diff yet"
           fi
 
+      - name: Upload Linux build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-linux-build
+          path: |
+            build/linux-x86_64-template_debug/bin/*.so
+            build/linux-x86_64-template_release/bin/*.so
+            .cache/deps/src/godot-api/extension_api.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   observe-black-box:
     name: Observe Black-Box Integration
     runs-on: ubuntu-24.04
@@ -159,6 +172,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install integration build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            python3 \
+            scons
+
+      - name: Download Linux build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-linux-build
+          path: .
 
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
@@ -199,6 +226,18 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+          cache-dependency-path: |
+            android/*.gradle
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Install Android native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            python3 \
+            scons
 
       - name: Install pinned Android SDK and NDK components
         run: |
@@ -213,12 +252,16 @@ jobs:
           path: .cache/deps
           key: deps-android-${{ hashFiles('scripts/deps-manifest.json') }}
 
-      - name: Extract pinned Cafecito godot-lib AAR
-        run: ./scripts/extract-godot-lib.sh
+      - name: Fetch pinned Android native build dependencies
+        run: |
+          ./scripts/fetch-deps.sh \
+            godot-cpp \
+            godot-linux-editor
+          ./scripts/dump-extension-api.sh \
+            --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
 
-      - name: Build Android release AAR and run unit tests
-        working-directory: android
-        run: ./gradlew :assembleRelease :testReleaseUnitTest
+      - name: Build and inspect all Android artifacts
+        run: ./scripts/build-android-all.sh --jobs "$(nproc)"
 
       - name: Inspect Android release AAR contents
         run: |
@@ -237,9 +280,25 @@ jobs:
             exit 1
           fi
 
+      - name: Upload Android build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-android-build
+          path: |
+            build/android-arm64-template_debug/bin/*.so
+            build/android-arm64-template_release/bin/*.so
+            build/android-x86_64-template_debug/bin/*.so
+            build/android-x86_64-template_release/bin/*.so
+            android/build/outputs/aar/observe-android-plugin-release.aar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   apple-build-inspect:
     name: Apple Build & Inspect
     runs-on: macos-26
+    needs:
+      - linux-build-headless
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -263,6 +322,12 @@ jobs:
 
       - name: Fetch pinned doctest
         run: ./scripts/fetch-deps.sh doctest
+
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-linux-build
+          path: .
 
       - name: Build and test core-debug on macOS arm64
         run: |
@@ -289,6 +354,9 @@ jobs:
             -derivedDataPath "${tmp_dd}/simulator" \
             CODE_SIGNING_ALLOWED=NO
 
+      - name: Build and inspect macOS and iOS GDExtension artifacts
+        run: ./scripts/build-apple-xcframework.sh --jobs "$(sysctl -n hw.ncpu)"
+
       - name: Verify SwiftGodot single-embedding rule in observe.gdextension
         run: |
           if [ -f addons/observe/observe.gdextension ]; then
@@ -297,6 +365,19 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Upload Apple build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-apple-build
+          path: |
+            build/macos-arm64-template_debug/bin/*.dylib
+            build/macos-arm64-template_release/bin/*.dylib
+            build/apple/observe.ios.template_debug.xcframework
+            build/apple/observe.ios.template_release.xcframework
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   package-reproducibility:
     name: Package Reproducibility
@@ -309,14 +390,42 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download Linux build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-linux-build
+          path: .
+
+      - name: Download Android build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-android-build
+          path: .
+
+      - name: Download Apple build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-apple-build
+          path: build
+
+      - name: Install cross-platform package inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm \
+            unzip
+
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
         with:
           path: .cache/deps
           key: deps-gpm-linux-${{ hashFiles('scripts/deps-manifest.json') }}
 
-      - name: Fetch pinned gpm binary
-        run: ./scripts/fetch-deps.sh gpm-linux-amd64
+      - name: Fetch pinned gpm binary and Linux Godot editor
+        run: |
+          ./scripts/fetch-deps.sh \
+            gpm-linux-amd64 \
+            godot-linux-editor
 
       - name: Verify pinned gpm version
         run: |
