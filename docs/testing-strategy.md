@@ -160,5 +160,7 @@ selected native and plugin payload.
 Pull-request Apple CI builds and inspects the debug variant for macOS arm64, iOS arm64 device,
 and iOS arm64 simulator. Pushes to `main`, manual qualification, and release workflows add every
 release variant and full package reproducibility. A final Apple gate always reassembles and
-inspects the selected payload before downstream jobs may run.
+inspects the selected payload before downstream jobs may run. Apple compiler, SwiftPM, and Xcode
+build caches are isolated by toolchain and relevant source inputs; restored SCons outputs are
+content-addressed and revalidated by the build graph.
 

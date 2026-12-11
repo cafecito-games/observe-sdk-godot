@@ -577,10 +577,37 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect Apple toolchain
+      - name: Inspect and fingerprint Apple toolchain
+        id: apple-toolchain
         run: |
           xcodebuild -version
           swift --version
+          clang++ --version
+          toolchain_cache_key="$({
+            xcodebuild -version
+            swift --version
+            clang++ --version
+          } | shasum -a 256 | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache Apple Swift build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/apple-ci-swiftpm
+            build/apple-ci-derived-data
+          key: apple-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ hashFiles('apple/Package.swift', 'apple/Package.resolved', 'apple/Sources/**', 'apple/Tests/**') }}
+          restore-keys: |
+            apple-swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-
+
+      - name: Cache Apple core test compiler outputs
+        uses: actions/cache@v4
+        with:
+          path: .cache/scons/apple/core-debug
+          key: apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-core-debug-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'src/**', 'tests/**') }}
+          restore-keys: |
+            apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-core-debug-
 
       - name: Ensure SCons is installed
         run: command -v scons >/dev/null 2>&1 || brew install scons
@@ -589,29 +616,36 @@ jobs:
         run: ./scripts/fetch-deps.sh doctest
 
       - name: Build and test core-debug on macOS arm64
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/apple/core-debug
         run: |
           scons tests_only=yes -j"$(sysctl -n hw.ncpu)"
           ./scripts/run-cpp-tests.sh build/core-debug/bin
 
       - name: Run Apple Swift tests on macOS arm64
-        run: swift test --package-path apple
+        run: |
+          swift test \
+            --package-path apple \
+            --scratch-path build/apple-ci-swiftpm
 
       - name: Build ObserveApple for iOS arm64 device and simulator
         run: |
           set -euo pipefail
-          tmp_dd="$(mktemp -d "${TMPDIR:-/tmp}/observe-ci-ios.XXXXXX")"
-          trap 'rm -rf "${tmp_dd}"' EXIT
-          cd apple
-          xcodebuild build \
-            -scheme ObserveApple \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "${tmp_dd}/device" \
-            CODE_SIGNING_ALLOWED=NO
-          xcodebuild build \
-            -scheme ObserveApple \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "${tmp_dd}/simulator" \
-            CODE_SIGNING_ALLOWED=NO
+          derived_data_root="${PWD}/build/apple-ci-derived-data"
+          mkdir -p "${derived_data_root}"
+          (
+            cd apple
+            xcodebuild build \
+              -scheme ObserveApple \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "${derived_data_root}/device" \
+              CODE_SIGNING_ALLOWED=NO
+            xcodebuild build \
+              -scheme ObserveApple \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "${derived_data_root}/simulator" \
+              CODE_SIGNING_ALLOWED=NO
+          )
 
   apple-native-build:
     name: Apple Native (${{ matrix.build_target }}, ${{ matrix.build_variant }})
@@ -646,6 +680,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Fingerprint Apple native toolchain
+        id: apple-toolchain
+        run: |
+          toolchain_cache_key="$({
+            xcodebuild -version
+            swift --version
+            clang++ --version
+          } | shasum -a 256 | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
       - name: Ensure SCons is installed
         run: command -v scons >/dev/null 2>&1 || brew install scons
 
@@ -654,6 +699,14 @@ jobs:
         with:
           path: .cache/deps
           key: deps-apple-native-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Cache Apple native compiler outputs
+        uses: actions/cache@v4
+        with:
+          path: .cache/scons/apple/${{ matrix.build_target }}-${{ matrix.build_variant }}
+          key: apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'src/**') }}
+          restore-keys: |
+            apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-
 
       - name: Fetch pinned godot-cpp
         run: ./scripts/fetch-deps.sh godot-cpp
@@ -665,6 +718,8 @@ jobs:
           path: .cache/deps/src/godot-api
 
       - name: Build ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/apple/${{ matrix.build_target }}-${{ matrix.build_variant }}
         run: |
           ./scripts/build-apple-xcframework.sh \
             --build-target "${{ matrix.build_target }}" \

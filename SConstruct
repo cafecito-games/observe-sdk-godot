@@ -16,6 +16,10 @@ DEPS_CACHE = os.environ.get("OBSERVE_DEPS_CACHE", os.path.join(REPO_ROOT, ".cach
 DEFAULT_GODOT_CPP_DIR = os.path.join(DEPS_CACHE, "src", "godot-cpp")
 DEFAULT_API_FILE = os.path.join(DEPS_CACHE, "src", "godot-api", "extension_api.json")
 DEFAULT_DOCTEST_DIR = os.path.join(DEPS_CACHE, "src", "doctest")
+SCONS_CACHE_DIR = os.environ.get("OBSERVE_SCONS_CACHE", "").strip()
+
+if SCONS_CACHE_DIR:
+    CacheDir(os.path.abspath(os.path.expanduser(SCONS_CACHE_DIR)))
 
 # Parse Observe-specific options before passing remaining arguments to godot-cpp.
 def parse_bool_arg(name, default):

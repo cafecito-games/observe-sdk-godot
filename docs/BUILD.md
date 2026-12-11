@@ -115,7 +115,12 @@ Pull-request CI runs `template_debug` in three parallel native lanes (`macos`, `
 XCFramework with `--skip-build`, and performs the complete Mach-O inspection. The Apple core,
 Swift tests, and direct iOS Swift builds run independently so they do not extend the native build
 critical path. Pushes to `main` and manual qualification runs add `template_release` for every
-Apple lane, assemble both XCFramework variants, and enable full package reproducibility.
+Apple lane, assemble both XCFramework variants, and enable full package reproducibility. CI caches
+SCons native and core-test compiler outputs, SwiftPM scratch data, and Xcode DerivedData under
+toolchain- and source-specific keys; restored SCons entries remain content-validated before use.
+Developers may opt into the same content-addressed compiler cache by setting
+`OBSERVE_SCONS_CACHE` to a writable directory before invoking SCons or
+`scripts/build-apple-xcframework.sh`.
 
 ### Linux `x86_64` (native and Docker)
 
