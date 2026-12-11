@@ -1,116 +1,57 @@
+<div align="center">
+
 # Observe SDK for Godot
 
-First-party telemetry, diagnostics, and crash reporting SDK for Cafecito Games Godot (`v4.7.2-20261128.1`), built as a C++20 GDExtension with narrow Swift 6 (Apple) and Java 17 (Android) platform bridges.
+**Crash reporting, tracing, logs, and metrics for Godot games — native, bounded, and durable.**
 
-The addon installs at `addons/observe`, registers sixteen `Observe*` Godot classes plus the reusable `ObserveFeedbackForm` UI, and talks directly to Observe server `v0.11.1+` over bounded, durable, at-least-once asynchronous delivery.
+[![CI](https://github.com/cafecito-games/observe-sdk-godot/actions/workflows/ci.yml/badge.svg)](https://github.com/cafecito-games/observe-sdk-godot/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Godot 4.7](https://img.shields.io/badge/Godot-4.7-478cbf.svg)](https://godotengine.org)
+[![Observe server 0.11.1+](https://img.shields.io/badge/Observe%20server-v0.11.1%2B-6f42c1.svg)](https://github.com/cafecito-games/observe)
 
-> **GDScript & GDExtension v1 Scope ([ADR 0004](docs/decisions/0004-gdscript-gdextension-v1-scope.md)):**
-> Cafecito Godot `v4.7.2-20261128.1` is built with `module_mono_enabled=no` and ships zero `.NET` / Mono editor or export artifacts. Observe SDK v1 targets **GDScript and GDExtension parity** and does not include typed C# bindings or managed `.NET` exception capture.
+[Quickstart](#quickstart) · [Installation](#installation) · [What you get](#what-you-get) · [Platforms](#supported-platforms) · [Docs](#documentation)
 
-## Capabilities
+</div>
 
-- **Events, errors, and enrichment:** messages, structured events, user identity, tags, structured contexts, scalar/array attributes, extras, fingerprints, FIFO breadcrumbs, global and thread-local forked scopes (`with_scope`), and pre-admission filtering hooks.
-- **Structured logs and metrics:** six-level structured logs (`trace`–`fatal`), manual counters, gauges, and distributions, plus opt-in automatic frame/FPS, rendering, memory, and ENet multiplayer network collectors.
-- **Distributed tracing and sessions:** root/child spans (`start_span`, `start_child`, `with_span`), inherited root sampling, strict W3C `traceparent` v00 propagation with target allowlists, optional application/scene lifecycle spans, and automatic + manual session tracking.
-- **Godot diagnostics and attachments:** independent event/log/breadcrumb masks for Godot errors, warnings, script errors, shader errors, and messages; source context and privacy-controlled local variables; bounded per-frame and repeating-error throttling; binary/file attachments, scene-tree snapshots (`view-hierarchy.json`), scrubbed `godot.log` tails, viewport screenshots, and the theme-customizable `ObserveFeedbackForm`.
-- **Reliable asynchronous delivery:** bounded admission queue (pending + in-flight), FIFO batching, atomic persist-before-attempt disk spool with priority classes and corrupt-entry quarantine, byte-identical retries honoring `Retry-After` and rate-limit headers, disabled redirects, awaitable `flush()`/`shutdown()`, main-thread signals, and live `ObserveDeliveryStats`.
-- **Native crashes, hangs, ANRs, and symbolication:** async-signal-safe local stack unwinding on Linux x86_64 (`libunwind v1.8.3`), Apple macOS/iOS (`KSCrash 2.6.1` + Watchdog + MetricKit), and Android (`arm64-v8a`/`x86_64` POSIX + NDK LLVM `libunwind`, JVM uncaught exceptions, dual-mode ANR, and `ApplicationExitInfo`), paired with a once-only next-launch recovery ledger and `observe difs upload` symbolication.
+---
 
-## Supported release targets
+Your game crashed on a player's phone three time zones away. You have no reproduction, no
+stack trace, and a one-star review. **Observe SDK for Godot** is the other half of that story:
+a C++20 GDExtension that captures native crashes, hangs, and ANRs, correlates them with spans,
+structured logs, metrics, and breadcrumbs, and delivers everything to an
+[Observe](https://github.com/cafecito-games/observe) server without ever blocking a frame.
 
-| Platform | Target architecture | Runtime floor | Native bridge & crash backend |
-| --- | --- | --- | --- |
-| Linux | `x86_64` | Ubuntu 24.04 / glibc x86_64 | C++ core, system `libcurl.so.4`, POSIX handler + static `libunwind v1.8.3` |
-| macOS | `arm64` | macOS `14.0` (`minos 14.0`) | Swift 6 bridge (`SwiftGodot v0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + MetricKit |
-| Android | `arm64-v8a`, `x86_64` | Android API `24` (`minSdk 24`, `compileSdk 36`) | Java 17 Godot v2 plugin (shared AAR), `HttpsURLConnection`, POSIX/NDK `libunwind` + JVM + ANR + `ApplicationExitInfo` |
-| iOS | `arm64` device & `arm64` simulator | iOS `17.0` (`minos 17.0`) | Swift 6 XCFramework (`SwiftGodot v0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + Watchdog + MetricKit |
+It installs at `addons/observe`, registers sixteen `Observe*` classes plus a drop-in
+`ObserveFeedbackForm` UI, and talks to Observe `v0.11.1+` over bounded, disk-spooled,
+at-least-once asynchronous delivery. **Silent telemetry loss is treated as a bug**, not a
+tradeoff.
 
-Windows, Web, Intel macOS (`x86_64`), 32-bit architectures (`armeabi-v7a`, `x86`), Linux `arm64`, and consoles are **not** release targets. Unsupported targets fail explicitly rather than silently disabling native features.
+> [!NOTE]
+> **Scope ([ADR 0004](docs/decisions/0004-gdscript-gdextension-v1-scope.md)):** v1 targets
+> **GDScript and GDExtension parity**. Cafecito Godot `v4.7.2-20261128.1` is built with
+> `module_mono_enabled=no`, so there are no typed C# bindings and no managed `.NET` exception
+> capture.
 
-## Installation via `gpm`
-
-Sliced `gpm` component releases (`gpm >= 0.6.1`) are the mandatory consumer installation method ([ADR 0002](docs/decisions/0002-gpm-is-the-release-contract.md), [docs/packaging-and-release.md](docs/packaging-and-release.md)). Consumers declare only their export targets; `gpm` automatically installs `core`, the local editor host slice, and the shared Android AAR when either Android ABI slice is selected.
-
-Add `observe` to your game's `addons.toml`:
-
-```toml
-[addons.observe]
-source = "github"
-repo = "cafecito-games/observe-sdk-godot"
-version = "0.1.0"
-platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
-```
-
-Then install with `gpm`:
-
-```bash
-gpm install
-```
-
-Available release slices:
-
-- `core` (always installed: partitioned `observe.gdextension`, `plugin.cfg`, GDScript editor plugin, `ObserveFeedbackForm`, generated XML docs, `THIRD_PARTY_NOTICES.txt`)
-- `linux.x86_64`
-- `macos.arm64`
-- `android.arm64` (depends on non-selectable shared Android AAR)
-- `android.x86_64` (depends on non-selectable shared Android AAR)
-- `ios.arm64` (combined arm64 device + simulator XCFramework)
-
-> Note: Raw Git checkouts are for SDK development only and are not a supported sliced installation path. On Apple targets, `SwiftGodot.framework` is embedded exclusively by the consumer's `SwiftGodot` addon; Observe never bundles or declares a second copy ([ADR 0008](docs/decisions/0008-cmake-build-and-platform-floors.md)).
-
-## GDScript quickstart
-
-See [demo/main.gd](demo/main.gd) for a complete standalone consumer project.
+## Quickstart
 
 ```gdscript
 extends Node
 
 func _ready() -> void:
-	# Seed from Project Settings -> Observe, then overlay programmatic options.
 	var options := ObserveOptions.from_project_settings()
 	options.endpoint = "https://observe.example.com"
 	options.project_id = "my-game"
 	options.project_key = OS.get_environment("OBSERVE_PROJECT_KEY")
-	options.service = "my-game-client"
-	options.environment = "production"
 	options.release = "my-game@1.0.0"
-	options.trace_sample_rate = 1.0
-	options.auto_session_tracking = true
+	options.environment = "production"
 
-	var err: int = ObserveSDK.initialize(options)
-	if err != ObserveSDK.ERROR_OK:
-		push_warning("Observe initialization failed: code=%d" % err)
+	if ObserveSDK.initialize(options) != ObserveSDK.ERROR_OK:
+		push_warning("Observe initialization failed")
 		return
 
-	# Enrich the current scope (caller dictionaries/arrays are deep-copied synchronously).
 	ObserveSDK.set_user({"id": "player-42", "username": "scout"})
 	ObserveSDK.set_tag("region", "us-west")
-	ObserveSDK.add_breadcrumb(
-		ObserveBreadcrumb.create("Entered lobby", "navigation", ObserveSDK.LEVEL_INFO)
-	)
-
-	# Capture correlated spans, structured logs, metrics, and events.
-	var turn_span: ObserveSpan = ObserveSDK.start_span("match.turn", "game.turn")
-	ObserveSDK.with_span(turn_span, func() -> void:
-		ObserveSDK.log_info("Turn started", {"turn": 1})
-		ObserveSDK.count("match.actions", 1.0, "", {"action": "attack"})
-		ObserveSDK.gauge("player.health", 85.0, "percent")
-		ObserveSDK.distribution("turn.duration_ms", 12.4, "millisecond")
-
-		ObserveSDK.with_scope(func() -> void:
-			ObserveSDK.get_current_scope().set_tag("encounter", "boss_1")
-			var event := ObserveEvent.create_message("Boss phase transition", ObserveSDK.LEVEL_ERROR)
-			event.set_extra("phase", 2)
-			event.add_attachment(
-				ObserveAttachment.from_bytes(PackedByteArray([1, 2, 3, 4]), "state.bin")
-			)
-			var res: ObserveCaptureResult = ObserveSDK.capture_event(event)
-			if res.is_accepted():
-				print("Queued event ID: ", res.get_event_id())
-		)
-	)
-	turn_span.set_status(ObserveSDK.SPAN_STATUS_OK)
-	turn_span.finish()
+	ObserveSDK.log_info("Session started", {"build": "release"})
 
 func _exit_tree() -> void:
 	if ObserveSDK.is_initialized():
@@ -118,21 +59,151 @@ func _exit_tree() -> void:
 		ObserveSDK.shutdown(2000)
 ```
 
-### Reusable feedback UI
+That is enough for native crash capture, session tracking, and structured logs. Everything
+below is opt-in depth.
+
+<details>
+<summary><strong>A fuller tour: spans, metrics, scopes, events, and attachments</strong></summary>
+
+```gdscript
+# Correlate a unit of gameplay. Child spans and logs inside inherit the trace.
+var turn_span: ObserveSpan = ObserveSDK.start_span("match.turn", "game.turn")
+ObserveSDK.with_span(turn_span, func() -> void:
+	ObserveSDK.log_info("Turn started", {"turn": 1})
+	ObserveSDK.count("match.actions", 1.0, "", {"action": "attack"})
+	ObserveSDK.gauge("player.health", 85.0, "percent")
+	ObserveSDK.distribution("turn.duration_ms", 12.4, "millisecond")
+
+	# A forked scope: enrichment inside is discarded on exit.
+	ObserveSDK.with_scope(func() -> void:
+		ObserveSDK.get_current_scope().set_tag("encounter", "boss_1")
+
+		var event := ObserveEvent.create_message("Boss phase transition", ObserveSDK.LEVEL_ERROR)
+		event.set_extra("phase", 2)
+		event.add_attachment(
+			ObserveAttachment.from_bytes(PackedByteArray([1, 2, 3, 4]), "state.bin")
+		)
+
+		var result: ObserveCaptureResult = ObserveSDK.capture_event(event)
+		if result.is_accepted():
+			print("Queued event ID: ", result.get_event_id())
+	)
+)
+turn_span.set_status(ObserveSDK.SPAN_STATUS_OK)
+turn_span.finish()
+```
+
+Caller-owned `Dictionary`, `Array`, and `PackedByteArray` values are deep-copied synchronously
+before the call returns, so you can keep mutating your own data.
+
+</details>
+
+<details>
+<summary><strong>Drop-in player feedback form</strong></summary>
 
 ```gdscript
 var form_scene: PackedScene = load("res://addons/observe/resources/observe_feedback_form.tscn")
 var form := form_scene.instantiate() as ObserveFeedbackForm
 form.associated_event_id = last_event_id
-form.feedback_submitted.connect(func(res: ObserveCaptureResult) -> void:
-	print("Feedback accepted: ", res.is_accepted())
+form.feedback_submitted.connect(func(result: ObserveCaptureResult) -> void:
+	print("Feedback accepted: ", result.is_accepted())
 )
 add_child(form)
 ```
 
-## Configuration precedence and privacy controls
+`ObserveFeedbackForm` is theme-customizable and ships in the `core` slice, so it works on every
+platform without native code.
 
-Configuration merges deterministically from lowest to highest precedence:
+</details>
+
+See [`demo/`](demo/) for a complete standalone consumer project with an interactive UI and a
+headless `-- --smoke` mode.
+
+## Installation
+
+Sliced `gpm` component releases (`gpm >= 0.6.1`) are the
+supported installation path
+([ADR 0002](docs/decisions/0002-gpm-is-the-release-contract.md)). Declare only your export
+targets; `gpm` resolves the `core` slice, your local editor host slice, and the shared Android
+AAR automatically.
+
+```toml
+# addons.toml
+[addons.observe]
+source = "github"
+repo = "cafecito-games/observe-sdk-godot"
+version = "0.1.0"
+platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
+```
+
+```bash
+gpm install
+```
+
+| Slice | Contents |
+| --- | --- |
+| `core` *(always installed)* | Partitioned `observe.gdextension`, `plugin.cfg`, editor plugin, `ObserveFeedbackForm`, generated XML docs, third-party notices |
+| `linux.x86_64` | Linux native library |
+| `macos.arm64` | macOS native library and Swift bridge |
+| `android.arm64` / `android.x86_64` | Android native libraries *(both pull the shared, non-selectable AAR)* |
+| `ios.arm64` | Combined arm64 device + simulator XCFramework |
+
+> [!IMPORTANT]
+> Raw Git checkouts are for SDK development only — they are not a supported installation path.
+> On Apple targets, `SwiftGodot.framework` is embedded exclusively by your own `SwiftGodot`
+> addon; Observe never bundles or declares a second copy
+> ([ADR 0008](docs/decisions/0008-cmake-build-and-platform-floors.md)).
+
+## What you get
+
+### 🧭 Events, errors, and enrichment
+Messages, structured events, user identity, tags, structured contexts, scalar and array
+attributes, extras, fingerprints, FIFO breadcrumbs, global plus thread-local forked scopes
+(`with_scope`), and pre-admission filtering hooks.
+
+### 📊 Structured logs and metrics
+Six-level structured logs (`trace` → `fatal`), manual counters, gauges, and distributions, plus
+opt-in automatic collectors for frame/FPS, rendering, memory, and ENet multiplayer networking.
+
+### 🕸️ Distributed tracing and sessions
+Root and child spans (`start_span`, `start_child`, `with_span`), inherited root sampling, strict
+W3C `traceparent` v00 propagation with target allowlists, optional application and scene
+lifecycle spans, and automatic plus manual session tracking.
+
+### 🔍 Godot diagnostics and attachments
+Independent event/log/breadcrumb masks for Godot errors, warnings, script errors, shader errors,
+and messages. Source context and privacy-gated local variables. Bounded per-frame and
+repeating-error throttling. Binary and file attachments, scene-tree snapshots
+(`view-hierarchy.json`), scrubbed `godot.log` tails, and viewport screenshots.
+
+### 🚚 Reliable asynchronous delivery
+Bounded admission queue (pending plus in-flight), FIFO batching, atomic persist-before-attempt
+disk spool with priority classes and corrupt-entry quarantine, byte-identical retries honoring
+`Retry-After` and rate-limit headers, disabled redirects, awaitable `flush()` / `shutdown()`,
+main-thread signals, and live `ObserveDeliveryStats`.
+
+### 💥 Native crashes, hangs, ANRs, and symbolication
+Async-signal-safe local stack unwinding on Linux x86_64 (`libunwind 1.8.3`), Apple macOS/iOS
+(`KSCrash 2.6.1` + Watchdog + MetricKit), and Android (POSIX + NDK LLVM `libunwind`, JVM
+uncaught exceptions, dual-mode ANR, `ApplicationExitInfo`) — paired with a once-only next-launch
+recovery ledger and `observe difs upload` symbolication.
+
+## Supported platforms
+
+| Platform | Architecture | Runtime floor | Native bridge & crash backend |
+| --- | --- | --- | --- |
+| **Linux** | `x86_64` | Ubuntu 24.04 / glibc | C++ core, system `libcurl.so.4`, POSIX handler + static `libunwind 1.8.3` |
+| **macOS** | `arm64` | macOS 14.0 | Swift 6 bridge (`SwiftGodot 0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + MetricKit |
+| **Android** | `arm64-v8a`, `x86_64` | API 24 (`compileSdk 36`) | Java 17 Godot v2 plugin, `HttpsURLConnection`, POSIX/NDK `libunwind` + JVM + ANR + `ApplicationExitInfo` |
+| **iOS** | `arm64` device & simulator | iOS 17.0 | Swift 6 XCFramework (`SwiftGodot 0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + Watchdog + MetricKit |
+
+Windows, Web, Intel macOS, 32-bit architectures (`armeabi-v7a`, `x86`), Linux `arm64`, and
+consoles are **not** release targets. Unsupported targets fail explicitly rather than silently
+disabling native features.
+
+## Configuration
+
+Configuration merges deterministically, lowest precedence first:
 
 ```text
 SDK defaults
@@ -141,38 +212,44 @@ SDK defaults
       < Explicit programmatic ObserveOptions overrides
 ```
 
-Allowlisted environment variables:
-
-- `OBSERVE_ENDPOINT`
-- `OBSERVE_PROJECT_ID`
-- `OBSERVE_PROJECT_KEY`
-- `OBSERVE_SERVICE`
-- `OBSERVE_SERVER_ID`
-- `OBSERVE_ENVIRONMENT`
-- `OBSERVE_RELEASE`
-- `OBSERVE_DISTRIBUTION`
-- `OBSERVE_ENABLED` (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`)
-- `OBSERVE_DEBUG` (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`)
+Allowlisted environment variables: `OBSERVE_ENDPOINT`, `OBSERVE_PROJECT_ID`,
+`OBSERVE_PROJECT_KEY`, `OBSERVE_SERVICE`, `OBSERVE_SERVER_ID`, `OBSERVE_ENVIRONMENT`,
+`OBSERVE_RELEASE`, `OBSERVE_DISTRIBUTION`, `OBSERVE_ENABLED`, and `OBSERVE_DEBUG`. The two
+boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`.
 
 ### Privacy and security defaults
 
-- **PII off by default:** `send_default_pii` defaults to `false`. Enabling it explicitly opts into user/IP/host-sensitive enrichment; sensitive integrations remain individually gated (`attach_log`, `attach_screenshot`, `attach_scene_tree`, `logger_include_source_context`, `logger_include_local_variables`).
-- **Log scrubbing:** Attached `godot.log` tails automatically redact authorization/secret headers and host paths when `send_default_pii = false`.
-- **Attachment path containment:** File attachments are canonicalized beneath configured `allowed_attachment_roots` (rejecting `..` traversal, symlink escapes, and oversized files with `ERROR_PATH_REJECTED` / `ERROR_SIZE_LIMIT_EXCEEDED`).
-- **Credential protection:** `project_key` and outbound auth headers are redacted from diagnostics (`get_redacted_config_summary()`), HTTP redirects are disabled across all native adapters so credentials are never forwarded, and TLS verification is enforced.
-- **Editor safety:** Native crash capture in the Godot editor (`observe/platform/crash_capture_in_editor`) defaults to `false`.
+- **PII is off by default.** `send_default_pii` is `false`; enabling it is an explicit opt-in,
+  and sensitive integrations stay individually gated (`attach_log`, `attach_screenshot`,
+  `attach_scene_tree`, `logger_include_source_context`, `logger_include_local_variables`).
+- **Logs are scrubbed.** Attached `godot.log` tails redact authorization and secret headers plus
+  host paths whenever `send_default_pii` is `false`.
+- **Attachments are contained.** File attachments are canonicalized beneath configured
+  `allowed_attachment_roots`, rejecting `..` traversal, symlink escapes, and oversized files
+  with `ERROR_PATH_REJECTED` / `ERROR_SIZE_LIMIT_EXCEEDED`.
+- **Credentials are protected.** `project_key` and outbound auth headers are redacted from
+  diagnostics (`get_redacted_config_summary()`), HTTP redirects are disabled in every native
+  adapter so credentials are never forwarded, and TLS verification is enforced.
+- **The editor is quiet.** Native crash capture inside the Godot editor
+  (`observe/platform/crash_capture_in_editor`) defaults to `false`.
 
-## Native crashes and DIF symbolication
+## Crash symbolication
 
-Fatal crash handlers never perform HTTP I/O, never allocate heap memory, and never call into Godot objects. They write a bounded recovery artifact containing locally unwound `instruction_addr` frames and runtime `debug_meta.images` (36-character lowercase UUID `debug_id`s). On the next healthy launch, the durable recovery ledger emits the crash event, raw evidence attachment, and exactly one crashed session transition—preserving artifacts across offline launches and lost-ack retries until acknowledged ([ADR 0006](docs/decisions/0006-local-unwinding-crash-backends.md)).
+Fatal handlers never perform HTTP I/O, never allocate heap memory, and never call into Godot
+objects. They write a bounded recovery artifact holding locally unwound `instruction_addr`
+frames and runtime `debug_meta.images` (36-character lowercase UUID `debug_id`s). On the next
+healthy launch, a durable recovery ledger emits the crash event, the raw evidence attachment,
+and exactly one crashed-session transition — preserving artifacts across offline launches and
+lost acknowledgements until the server confirms receipt
+([ADR 0006](docs/decisions/0006-local-unwinding-crash-backends.md)).
 
-To symbolicate release crashes in Observe `v0.11.1+`:
+To turn those addresses back into function names:
 
 ```bash
-# 1. Extract split debug symbols (.dSYM on macOS/iOS, .debug on Linux/Android) and strip binaries:
+# 1. Split debug symbols out of the shipped binary (.dSYM on Apple, .debug elsewhere).
 ./scripts/extract-debug-symbols.sh path/to/libobserve.so build/symbols
 
-# 2. Upload symbols to Observe using a project-scoped upload token (never echoed in argv):
+# 2. Upload them with a project-scoped token (never passed through argv).
 OBSERVE_DIF_UPLOAD_TOKEN="your-upload-token" \
     ./scripts/upload-difs.sh \
         --url https://observe.example.com \
@@ -181,34 +258,57 @@ OBSERVE_DIF_UPLOAD_TOKEN="your-upload-token" \
         build/symbols
 ```
 
-## Development commands
+## Contributing
 
-This repository uses [Task](https://taskfile.dev/) (`Taskfile.yml`) and SCons ([ADR 0009](docs/decisions/0009-scons-primary-build-system.md)):
+The repository builds with [Task](https://taskfile.dev/) and SCons
+([ADR 0009](docs/decisions/0009-scons-primary-build-system.md)). Start with
+[docs/BUILD.md](docs/BUILD.md) for toolchain setup, then:
 
 ```bash
 task deps:fetch       # Fetch and SHA-256 verify pinned host dependencies
 task format:check     # Check C++, Swift, and shell formatting
-task lint             # Run headers, Sentry boundary, shellcheck, SwiftLint, and clang-tidy
-task test             # Build and run Godot-free C++ doctest suites (and Swift tests on macOS)
-task test:sanitizers  # Run C++ doctest suites under ASan/UBSan and TSan
-task build:macos      # Dump verified extension_api.json and build macOS arm64 GDExtension
-task build:linux      # Build Linux x86_64 GDExtension natively or via Docker on macOS
-task build:android    # Extract pinned godot-lib AAR and build/test Android Java plugin
-task build:ios        # Build ObserveApple Swift package for iOS arm64 device and simulator
-task docs:check       # Verify addons/observe/doc_classes/*.xml matches regenerated GDExtension docs
-task integration      # Run all 8 live Observe v0.11.1 black-box conformance and demo suites
-task package:test     # Run gpm package reproducibility and scratch-install verification
-task ci               # Run fast host CI checks (format:check, lint, test)
+task lint             # Headers, boundary checks, shellcheck, SwiftLint, clang-tidy
+task test             # Godot-free C++ doctest suites (plus Swift tests on macOS)
+task test:sanitizers  # C++ suites under ASan/UBSan and TSan
+task ci               # Fast host CI: format:check, lint, test
 ```
+
+Platform and release work:
+
+```bash
+task build:linux      # Linux x86_64 GDExtension, natively or via Docker on macOS
+task build:macos      # Verified extension_api.json dump + macOS arm64 GDExtension
+task build:android    # Pinned godot-lib AAR extraction + Android Java plugin
+task build:ios        # ObserveApple Swift package for iOS device and simulator
+task docs:check       # Verify doc_classes/*.xml matches regenerated GDExtension docs
+task integration      # Live Observe v0.11.1 black-box conformance and demo suites
+task package:test     # gpm packaging reproducibility and scratch-install verification
+```
+
+Before changing code, read [PLAN.md](PLAN.md), the relevant document under
+[docs/](docs/), and [AGENTS.md](AGENTS.md) — the plans are the current product contract.
+Compilation is not completion: run each work package's contract and negative-path tests.
 
 ## Documentation
 
-- [Consumer Demo](demo/) — standalone Godot 4.7 project with interactive UI and headless `-- --smoke` mode
-- [Build & Developer Guide](docs/BUILD.md) — toolchains, SCons/Swift/Gradle/Docker builds, DIF upload, and troubleshooting
-- [Migration from sentry-godot](docs/migration-from-sentry-godot.md) — class/setting mappings, coexistence preview, and removal checklist
-- [Pinned Parity Matrix](docs/parity-matrix.md) — capability baseline, implementation/test evidence links, and intentional differences
-- [Release & Compatibility Guide](docs/RELEASE.md) — RC audit checklist, server compatibility policy, physical device smoke procedures, and `v0.1.0` release notes draft
-- [Architecture](docs/architecture.md) — component, thread, data, wire, and platform contracts
-- [Dependency Register](docs/dependencies.md) — pinned versions, SHA-256 digests, and license inventory
-- [Packaging & Release Contract](docs/packaging-and-release.md) — mandatory `gpm` component slice rules
-- [Testing Strategy](docs/testing-strategy.md) — verification layers and failure matrices
+| Document | What it covers |
+| --- | --- |
+| [Build & Developer Guide](docs/BUILD.md) | Toolchains, SCons/Swift/Gradle/Docker builds, DIF upload, troubleshooting |
+| [Architecture](docs/architecture.md) | Component, thread, data, wire, and platform contracts |
+| [Testing Strategy](docs/testing-strategy.md) | Verification layers and failure matrices |
+| [Packaging & Release Contract](docs/packaging-and-release.md) | Mandatory `gpm` component slice rules |
+| [Release & Compatibility Guide](docs/RELEASE.md) | RC audit checklist, server compatibility policy, device smoke procedures |
+| [Migration from sentry-godot](docs/migration-from-sentry-godot.md) | Class and setting mappings, coexistence preview, removal checklist |
+| [Parity Matrix](docs/parity-matrix.md) | Capability baseline, test evidence links, intentional differences |
+| [Dependency Register](docs/dependencies.md) | Pinned versions, SHA-256 digests, license inventory |
+| [Decision Records](docs/decisions/) | Why the SDK is shaped the way it is |
+
+Per-class API reference ships with the addon as Godot XML documentation in
+[`addons/observe/doc_classes/`](addons/observe/doc_classes/) and is browsable from the Godot
+editor's help panel after installation.
+
+## License
+
+MIT © 2026 Cafecito Games LLC. See [LICENSE](LICENSE), and
+[`addons/observe/THIRD_PARTY_NOTICES.txt`](addons/observe/THIRD_PARTY_NOTICES.txt) for bundled
+dependency notices.
