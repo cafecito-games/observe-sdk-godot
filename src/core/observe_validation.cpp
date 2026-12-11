@@ -647,6 +647,19 @@ Status validate_metric_record(const MetricRecord &record, const ValidationLimits
 	if (!std::isfinite(record.value)) {
 		return Status::failure(ErrorCode::NonFiniteNumber, "Metric value must be a finite number.");
 	}
+	switch (record.kind) {
+	case MetricKind::Counter:
+		if (record.value != std::trunc(record.value)) {
+			return Status::failure(ErrorCode::InvalidArgument,
+								   "Counter metric value must be an integer.");
+		}
+		break;
+	case MetricKind::Gauge:
+	case MetricKind::Distribution:
+		break;
+	default:
+		return Status::failure(ErrorCode::InvalidArgument, "Metric kind is invalid.");
+	}
 	if (Status status = validate_string_limit(record.unit, limits.max_key_length, "metric.unit");
 		!status.ok()) {
 		return status;

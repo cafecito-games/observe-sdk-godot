@@ -330,11 +330,23 @@ func _test_caller_mutation_isolation() -> void:
 		metric_state["region"] = str(hook_metric.attributes.get("region", ""))
 		return hook_metric
 	)
-	var metric_res := ObserveSDK.count("requests.total", 1.0, "count", metric_attrs)
+	var metric_res := ObserveSDK.count("requests.total", 1, metric_attrs, "count")
 	metric_attrs["region"] = "mutated"
 	ObserveSDK.set_before_send_metric(Callable())
 	_assert_true(metric_res.is_accepted(), "count metric accepted")
 	_assert_eq(metric_state["region"], "us-east", "count metric copied attributes synchronously")
+
+	ObserveSDK.set_before_send_metric(func(hook_metric: ObserveMetric) -> ObserveMetric:
+		hook_metric.value = 1.5
+		return hook_metric
+	)
+	var fractional_counter := ObserveSDK.increment("requests.fractional")
+	ObserveSDK.set_before_send_metric(Callable())
+	_assert_eq(
+		fractional_counter.get_error_code(),
+		ObserveSDK.ERROR_INVALID_ARGUMENT,
+		"Fractional counter produced by hook is rejected before queue admission"
+	)
 
 
 func _test_variant_validation_failures() -> void:

@@ -88,14 +88,16 @@ func _initialize() -> void:
 	_assert_true(ObserveSDK.is_initialized(), "ObserveSDK is initialized")
 
 	# Reject invalid manual metrics before queue admission.
-	var empty_name_res := ObserveSDK.count("", 1.0)
+	var empty_name_res := ObserveSDK.count("", 1)
 	_assert_true(not empty_name_res.is_accepted(), "Empty metric name is rejected")
+	var whitespace_name_res := ObserveSDK.increment(" \t ")
+	_assert_true(not whitespace_name_res.is_accepted(), "Whitespace-only metric name is rejected")
 	var nan_res := ObserveSDK.gauge("game.manual.invalid_nan", NAN)
 	_assert_true(not nan_res.is_accepted(), "NaN metric value is rejected")
-	var inf_res := ObserveSDK.distribution("game.manual.invalid_inf", INF, "millisecond")
+	var inf_res := ObserveSDK.distribution("game.manual.invalid_inf", INF, {}, "millisecond")
 	_assert_true(not inf_res.is_accepted(), "INF metric value is rejected")
 
-	# Emit manual counter, gauge, and distribution inside an active ObserveSpan.
+	# Emit every manual metric convenience inside an active ObserveSpan.
 	var span := ObserveSDK.start_span("metrics.conformance.op", "game.metrics")
 	_assert_true(span != null, "start_span returns a valid ObserveSpan")
 	_assert_true(span.is_sampled(), "root span is sampled at trace_sample_rate=1.0")
@@ -105,29 +107,42 @@ func _initialize() -> void:
 	_assert_eq(_span_id.length(), 16, "span span_id is 16 lowercase hex chars")
 
 	ObserveSDK.with_span(span, func() -> void:
+		var increment_res := ObserveSDK.get_metrics().increment(
+			"  game.manual.enemy_defeated  ",
+			{"enemy_type": "slime"}
+		)
+		_assert_true(increment_res.is_accepted(), "Manual +1 increment accepted")
+
 		var count_res := ObserveSDK.count(
 			"game.manual.coins_collected",
-			12.0,
-			"none",
-			{"zone": "oakhaven", "wave": 4, "hard_mode": true}
+			12,
+			{"zone": "oakhaven", "wave": 4, "hard_mode": true},
+			"  count  "
 		)
 		_assert_true(count_res.is_accepted(), "Manual counter accepted")
 
 		var gauge_res := ObserveSDK.get_metrics().gauge(
 			"game.manual.active_players",
 			42.5,
-			"",
-			{"region": "us-east", "tier": 2}
+			{"region": "us-east", "tier": 2},
+			"count"
 		)
 		_assert_true(gauge_res.is_accepted(), "Manual gauge accepted")
 
 		var dist_res := ObserveSDK.distribution(
 			"game.manual.tick_latency",
 			14.25,
-			"millisecond",
-			{"phase": "physics", "lod": 1}
+			{"phase": "physics", "lod": 1},
+			"millisecond"
 		)
 		_assert_true(dist_res.is_accepted(), "Manual distribution accepted")
+
+		var duration_res := ObserveSDK.duration(
+			"game.manual.asset_load_time",
+			21.5,
+			{"asset_type": "texture"}
+		)
+		_assert_true(duration_res.is_accepted(), "Manual duration accepted")
 
 		var log_res := ObserveSDK.log_info(
 			"manual metrics emitted in span",
@@ -138,9 +153,11 @@ func _initialize() -> void:
 	span.finish()
 
 	for manual_name in [
+		"game.manual.enemy_defeated",
 		"game.manual.coins_collected",
 		"game.manual.active_players",
 		"game.manual.tick_latency",
+		"game.manual.asset_load_time",
 	]:
 		_assert_true(
 			_manual_metric_correlations.has(manual_name),
@@ -251,7 +268,7 @@ func _process(_delta: float) -> bool:
 			_count_at_shutdown = _captured_metrics.size()
 			_accepted_at_shutdown = ObserveSDK.get_delivery_stats().get_accepted()
 
-			var post_stop_res := ObserveSDK.count("game.manual.after_stop", 1.0)
+			var post_stop_res := ObserveSDK.increment("game.manual.after_stop")
 			_assert_true(not post_stop_res.is_accepted(), "Manual metric after shutdown is rejected")
 
 			_phase = Phase.POST_SHUTDOWN_WAIT

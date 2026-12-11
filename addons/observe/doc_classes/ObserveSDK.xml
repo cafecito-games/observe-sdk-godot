@@ -16,7 +16,7 @@
 
 		if ObserveSDK.initialize(opts) == ObserveSDK.ERROR_OK:
 			ObserveSDK.log_info("Game started", {"scene": "title"})
-			ObserveSDK.count("game.launches")
+			ObserveSDK.increment("game.launches", {"mode": "campaign"})
 			var result := ObserveSDK.capture_message("Startup check complete", ObserveSDK.LEVEL_INFO)
 			if result.is_accepted():
 				print("Accepted event: ", result.get_event_id())
@@ -63,21 +63,30 @@
 		<method name="count">
 			<return type="ObserveCaptureResult" />
 			<param index="0" name="name" type="String" />
-			<param index="1" name="value" type="float" default="1.0" />
-			<param index="2" name="unit" type="String" default="&quot;&quot;" />
-			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<param index="1" name="value" type="int" />
+			<param index="2" name="attributes" type="Dictionary" default="{}" />
+			<param index="3" name="unit" type="String" default="&quot;&quot;" />
 			<description>
-				Records a counter metric increment named [param name] with finite numeric [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
+				Records the signed integer counter delta [param value] for the trimmed metric [param name], with copied scalar [param attributes] and optional trimmed [param unit]. Use [method increment] for the common [code]+1[/code] operation. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="distribution">
 			<return type="ObserveCaptureResult" />
 			<param index="0" name="name" type="String" />
 			<param index="1" name="value" type="float" />
-			<param index="2" name="unit" type="String" default="&quot;&quot;" />
-			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<param index="2" name="attributes" type="Dictionary" default="{}" />
+			<param index="3" name="unit" type="String" default="&quot;&quot;" />
 			<description>
-				Records a distribution metric sample named [param name] with finite numeric [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
+				Records a distribution sample for the trimmed metric [param name] with finite [param value], copied scalar [param attributes], and optional trimmed [param unit]. Thread-safe and non-blocking.
+			</description>
+		</method>
+		<method name="duration">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="milliseconds" type="float" />
+			<param index="2" name="attributes" type="Dictionary" default="{}" />
+			<description>
+				Records finite [param milliseconds] as a distribution sample whose unit is [code]"millisecond"[/code], with copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="end_session">
@@ -97,10 +106,10 @@
 			<return type="ObserveCaptureResult" />
 			<param index="0" name="name" type="String" />
 			<param index="1" name="value" type="float" />
-			<param index="2" name="unit" type="String" default="&quot;&quot;" />
-			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<param index="2" name="attributes" type="Dictionary" default="{}" />
+			<param index="3" name="unit" type="String" default="&quot;&quot;" />
 			<description>
-				Records a point-in-time gauge metric named [param name] with finite numeric [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
+				Records a point-in-time gauge for the trimmed metric [param name] with finite [param value], copied scalar [param attributes], and optional trimmed [param unit]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="get_current_scope" qualifiers="const">
@@ -136,7 +145,7 @@
 		<method name="get_metrics" qualifiers="const">
 			<return type="ObserveMetrics" />
 			<description>
-				Returns an [ObserveMetrics] facade for recording counter, gauge, and distribution metrics.
+				Returns an [ObserveMetrics] facade exposing the same increment, count, gauge, distribution, and duration operations as this singleton.
 			</description>
 		</method>
 		<method name="get_platform_capabilities" qualifiers="const">
@@ -167,6 +176,15 @@
 			<return type="ObserveVersionInfo" />
 			<description>
 				Returns an [ObserveVersionInfo] containing the SDK version, Git commit, build variant, platform bridge, and active crash backend.
+			</description>
+		</method>
+		<method name="increment">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<description>
+				Records a [code]+1[/code] counter increment for the trimmed metric [param name], with copied scalar [param attributes] and optional trimmed [param unit]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="initialize">

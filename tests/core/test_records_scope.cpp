@@ -320,6 +320,7 @@ void test_validation_negative_and_positive_paths() {
 	// Metric validation.
 	MetricRecord metric;
 	metric.timestamp_seconds = 1700000002.0;
+	metric.kind = MetricKind::Distribution;
 	metric.name = "frame.time";
 	metric.value = 16.6;
 	metric.unit = "millisecond";
@@ -332,6 +333,19 @@ void test_validation_negative_and_positive_paths() {
 	MetricRecord empty_metric = metric;
 	empty_metric.name.clear();
 	EXPECT_TRUE(validate_metric_record(empty_metric).code == ErrorCode::InvalidArgument);
+
+	MetricRecord fractional_counter = metric;
+	fractional_counter.kind = MetricKind::Counter;
+	fractional_counter.value = 1.5;
+	EXPECT_TRUE(validate_metric_record(fractional_counter).code == ErrorCode::InvalidArgument);
+
+	MetricRecord integral_counter = fractional_counter;
+	integral_counter.value = -2.0;
+	EXPECT_TRUE(validate_metric_record(integral_counter).ok());
+
+	MetricRecord invalid_kind = metric;
+	invalid_kind.kind = static_cast<MetricKind>(99);
+	EXPECT_TRUE(validate_metric_record(invalid_kind).code == ErrorCode::InvalidArgument);
 
 	// Transaction validation.
 	TransactionRecord tx;

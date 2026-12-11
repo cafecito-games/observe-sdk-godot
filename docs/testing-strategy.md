@@ -10,6 +10,7 @@ Run without Godot where possible:
 - endpoint/project identity parsing;
 - secure-ID formatting using deterministic test randomness;
 - record immutability and scope merge rules;
+- metric kind/name/value validation, including integral counters;
 - sampling decisions;
 - envelope framing and golden payloads;
 - queue sequencing, batching, watermarks, and shutdown state machine;
@@ -36,7 +37,7 @@ Run the pinned Cafecito Linux editor/runtime:
 Start a pinned Observe server, configure a project, run a standalone fixture game, flush, then query
 the public API. Assert stored values for:
 
-- metric type, value, unit, attributes, trace ID, and span ID;
+- metric type, normalized name, value, unit, attributes, trace ID, and span ID;
 - log level, body, source fields, attributes, and correlation;
 - event type/value/frames, breadcrumbs, user/tags/contexts, fingerprint, and event ID;
 - exact attachment bytes, content type, filename, and SHA-256;

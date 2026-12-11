@@ -5,7 +5,7 @@
 	</brief_description>
 	<description>
 		[ObserveMetric] represents an individual metric sample passed to [method ObserveSDK.set_before_send_metric] hooks or instantiated directly via [code]ObserveMetric.new()[/code] or [method create].
-		Numeric [member value] must be finite, and caller-owned [member attributes] are validated and deep-copied synchronously.
+		Numeric [member value] must be finite and must also be integral when [member kind] is [constant ObserveSDK.METRIC_COUNTER]. Caller-owned [member attributes] are validated and deep-copied synchronously.
 		[codeblock]
 		ObserveSDK.set_before_send_metric(func(metric: ObserveMetric) -&gt; ObserveMetric:
 			metric.set_attribute("platform", OS.get_name())
@@ -24,7 +24,7 @@
 			<param index="3" name="unit" type="String" default="&quot;&quot;" />
 			<param index="4" name="attributes" type="Dictionary" default="{}" />
 			<description>
-				Creates a new [ObserveMetric] with [enum ObserveSDK.MetricKind] [param kind], metric [param name], finite numeric [param value], optional [param unit], and a validated copy of [param attributes].
+				Creates a new [ObserveMetric] with [enum ObserveSDK.MetricKind] [param kind], metric [param name], finite numeric [param value] (integral for counters), optional [param unit], and a validated copy of [param attributes].
 			</description>
 		</method>
 		<method name="remove_attribute">
@@ -66,7 +66,7 @@
 			Optional measurement unit string (for example, [code]"millisecond"[/code], [code]"byte"[/code], or [code]"percent"[/code]).
 		</member>
 		<member name="value" type="float" setter="set_value" getter="get_value" default="0.0">
-			Finite floating-point measurement value for this metric sample.
+			Finite measurement value for this metric sample. Counter values must be integral.
 		</member>
 	</members>
 </class>

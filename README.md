@@ -70,9 +70,10 @@ below is opt-in depth.
 var turn_span: ObserveSpan = ObserveSDK.start_span("match.turn", "game.turn")
 ObserveSDK.with_span(turn_span, func() -> void:
 	ObserveSDK.log_info("Turn started", {"turn": 1})
-	ObserveSDK.count("match.actions", 1.0, "", {"action": "attack"})
-	ObserveSDK.gauge("player.health", 85.0, "percent")
-	ObserveSDK.distribution("turn.duration_ms", 12.4, "millisecond")
+	ObserveSDK.increment("match.actions", {"action": "attack"})
+	ObserveSDK.count("match.damage", 12, {"damage_type": "ice"}, "point")
+	ObserveSDK.gauge("player.health", 85.0, {}, "percent")
+	ObserveSDK.duration("turn.duration", 12.4, {"phase": "combat"})
 
 	# A forked scope: enrichment inside is discarded on exit.
 	ObserveSDK.with_scope(func() -> void:
@@ -162,8 +163,9 @@ attributes, extras, fingerprints, FIFO breadcrumbs, global plus thread-local for
 (`with_scope`), and pre-admission filtering hooks.
 
 ### 📊 Structured logs and metrics
-Six-level structured logs (`trace` → `fatal`), manual counters, gauges, and distributions, plus
-opt-in automatic collectors for frame/FPS, rendering, memory, and ENet multiplayer networking.
+Six-level structured logs (`trace` → `fatal`), ergonomic `increment`/`count` counters, gauges,
+distributions, and millisecond durations, plus opt-in automatic collectors for frame/FPS,
+rendering, memory, and ENet multiplayer networking.
 
 ### 🕸️ Distributed tracing and sessions
 Root and child spans (`start_span`, `start_child`, `with_span`), inherited root sampling, strict

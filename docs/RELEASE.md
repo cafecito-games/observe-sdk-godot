@@ -228,11 +228,12 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
   `ObserveSpan`, `ObserveFeedback`, `ObserveAttachment`, `ObserveOperation`,
   `ObserveDeliveryStats`, `ObserveVersionInfo`), `observe/*` Project Settings, and the reusable,
   theme-customizable `ObserveFeedbackForm` UI.
-- **Full telemetry pipeline:** Events, messages, structured logs, manual and automatic metrics
-  (frame/FPS, rendering, memory, ENet multiplayer network), root/child spans with W3C `traceparent`
-  v00 propagation and lifecycle spans, automatic and manual sessions, Godot logger integration with
-  independent event/log/breadcrumb masks and throttling, screenshots, bounded `view-hierarchy.json`,
-  and scrubbed `godot.log` attachments.
+- **Full telemetry pipeline:** Events, messages, structured logs, ergonomic manual metrics
+  (`increment`, integral `count`, `gauge`, `distribution`, and millisecond `duration`) and automatic
+  metrics (frame/FPS, rendering, memory, ENet multiplayer network), root/child spans with W3C
+  `traceparent` v00 propagation and lifecycle spans, automatic and manual sessions, Godot logger
+  integration with independent event/log/breadcrumb masks and throttling, screenshots, bounded
+  `view-hierarchy.json`, and scrubbed `godot.log` attachments.
 - **Bounded durable delivery:** Godot-free C++20 delivery engine with bounded admission queue,
   FIFO batching, atomic persist-before-attempt disk spool with priority classes and corrupt-entry
   quarantine, byte-identical retries honoring `Retry-After` and rate-limit headers, disabled HTTP

@@ -474,15 +474,20 @@ core::Status ObserveMetric::to_core(core::MetricRecord &out_record) const {
 // --- ObserveMetrics ---
 
 void ObserveMetrics::_bind_methods() {
-	godot::ClassDB::bind_method(godot::D_METHOD("count", "name", "value", "unit", "attributes"),
-								&ObserveMetrics::count, DEFVAL(1.0), DEFVAL(godot::String()),
-								DEFVAL(godot::Dictionary()));
-	godot::ClassDB::bind_method(godot::D_METHOD("gauge", "name", "value", "unit", "attributes"),
-								&ObserveMetrics::gauge, DEFVAL(godot::String()),
-								DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("increment", "name", "attributes", "unit"),
+								&ObserveMetrics::increment, DEFVAL(godot::Dictionary()),
+								DEFVAL(godot::String()));
+	godot::ClassDB::bind_method(godot::D_METHOD("count", "name", "value", "attributes", "unit"),
+								&ObserveMetrics::count, DEFVAL(godot::Dictionary()),
+								DEFVAL(godot::String()));
+	godot::ClassDB::bind_method(godot::D_METHOD("gauge", "name", "value", "attributes", "unit"),
+								&ObserveMetrics::gauge, DEFVAL(godot::Dictionary()),
+								DEFVAL(godot::String()));
 	godot::ClassDB::bind_method(
-		godot::D_METHOD("distribution", "name", "value", "unit", "attributes"),
-		&ObserveMetrics::distribution, DEFVAL(godot::String()), DEFVAL(godot::Dictionary()));
+		godot::D_METHOD("distribution", "name", "value", "attributes", "unit"),
+		&ObserveMetrics::distribution, DEFVAL(godot::Dictionary()), DEFVAL(godot::String()));
+	godot::ClassDB::bind_method(godot::D_METHOD("duration", "name", "milliseconds", "attributes"),
+								&ObserveMetrics::duration, DEFVAL(godot::Dictionary()));
 }
 
 godot::Ref<ObserveCaptureResult>
@@ -512,23 +517,37 @@ ObserveMetrics::emit_metric(core::MetricKind kind, const godot::String &name, do
 	}
 }
 
-godot::Ref<ObserveCaptureResult> ObserveMetrics::count(const godot::String &name, double value,
-													   const godot::String &unit,
-													   const godot::Dictionary &attributes) {
-	return emit_metric(core::MetricKind::Counter, name, value, unit, attributes);
+godot::Ref<ObserveCaptureResult> ObserveMetrics::increment(const godot::String &name,
+														   const godot::Dictionary &attributes,
+														   const godot::String &unit) {
+	return emit_metric(core::MetricKind::Counter, name, 1.0, unit, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveMetrics::count(const godot::String &name, int64_t value,
+													   const godot::Dictionary &attributes,
+													   const godot::String &unit) {
+	return emit_metric(core::MetricKind::Counter, name, static_cast<double>(value), unit,
+					   attributes);
 }
 
 godot::Ref<ObserveCaptureResult> ObserveMetrics::gauge(const godot::String &name, double value,
-													   const godot::String &unit,
-													   const godot::Dictionary &attributes) {
+													   const godot::Dictionary &attributes,
+													   const godot::String &unit) {
 	return emit_metric(core::MetricKind::Gauge, name, value, unit, attributes);
 }
 
 godot::Ref<ObserveCaptureResult> ObserveMetrics::distribution(const godot::String &name,
 															  double value,
-															  const godot::String &unit,
-															  const godot::Dictionary &attributes) {
+															  const godot::Dictionary &attributes,
+															  const godot::String &unit) {
 	return emit_metric(core::MetricKind::Distribution, name, value, unit, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveMetrics::duration(const godot::String &name,
+														  double milliseconds,
+														  const godot::Dictionary &attributes) {
+	return emit_metric(core::MetricKind::Distribution, name, milliseconds,
+					   godot::String("millisecond"), attributes);
 }
 
 } // namespace observe::api
