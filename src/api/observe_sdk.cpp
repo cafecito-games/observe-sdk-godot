@@ -3,27 +3,942 @@
 
 #include "api/observe_sdk.h"
 
+#include "api/observe_project_settings.h"
+#include "api/observe_runtime_hub.h"
+#include "api/observe_variant_convert.h"
+#include "core/observe_ids.h"
+#include "core/observe_sampler.h"
 #include "core/observe_version.h"
 
+#include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/core/class_db.hpp>
+
+#include <stdexcept>
+#include <utility>
 
 namespace observe::api {
 
+static_assert(static_cast<int32_t>(ObserveSDK::ERROR_OK) ==
+			  static_cast<int32_t>(core::ErrorCode::Ok));
+static_assert(static_cast<int32_t>(ObserveSDK::ERROR_INTERNAL_ERROR) ==
+			  static_cast<int32_t>(core::ErrorCode::InternalError));
+static_assert(static_cast<int32_t>(ObserveSDK::LEVEL_FATAL) ==
+			  static_cast<int32_t>(core::SeverityLevel::Fatal));
+static_assert(static_cast<int32_t>(ObserveSDK::LOGGER_MASK_MESSAGE) ==
+			  static_cast<int32_t>(core::logger_mask::kMessage));
+
+ObserveSDK *ObserveSDK::singleton_ = nullptr;
+
+ObserveSDK::ObserveSDK() {
+	ObserveRuntimeHub::instance().set_main_thread_wakeup([this]() { schedule_main_thread_poll(); });
+}
+
+ObserveSDK::~ObserveSDK() {
+	tearing_down_.store(true, std::memory_order_release);
+	ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+}
+
+ObserveSDK *ObserveSDK::get_singleton() noexcept {
+	return singleton_;
+}
+
+void ObserveSDK::set_singleton(ObserveSDK *instance) noexcept {
+	singleton_ = instance;
+}
+
+void ObserveSDK::mark_tearing_down() noexcept {
+	tearing_down_.store(true, std::memory_order_release);
+	ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+}
+
 void ObserveSDK::_bind_methods() {
-	godot::ClassDB::bind_static_method("ObserveSDK", godot::D_METHOD("get_sdk_version"),
-									   &ObserveSDK::get_sdk_version);
-	godot::ClassDB::bind_static_method("ObserveSDK", godot::D_METHOD("get_sdk_name"),
-									   &ObserveSDK::get_sdk_name);
+	// Lifecycle and inspection
+	godot::ClassDB::bind_method(godot::D_METHOD("initialize", "options"), &ObserveSDK::initialize,
+								DEFVAL(godot::Ref<ObserveOptions>()));
+	godot::ClassDB::bind_method(godot::D_METHOD("initialize_with_callable", "configure_callable"),
+								&ObserveSDK::initialize_with_callable);
+	godot::ClassDB::bind_method(godot::D_METHOD("initialize_from_project_settings"),
+								&ObserveSDK::initialize_from_project_settings);
+	godot::ClassDB::bind_method(godot::D_METHOD("shutdown", "timeout_ms"), &ObserveSDK::shutdown,
+								DEFVAL(2000));
+	godot::ClassDB::bind_method(godot::D_METHOD("flush", "timeout_ms"), &ObserveSDK::flush,
+								DEFVAL(2000));
+
+	godot::ClassDB::bind_method(godot::D_METHOD("is_initialized"), &ObserveSDK::is_initialized);
+	godot::ClassDB::bind_method(godot::D_METHOD("is_enabled"), &ObserveSDK::is_enabled);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_lifecycle_state"),
+								&ObserveSDK::get_lifecycle_state);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_sdk_name"), &ObserveSDK::get_sdk_name);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_sdk_version"), &ObserveSDK::get_sdk_version);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_version_info"), &ObserveSDK::get_version_info);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_delivery_stats"),
+								&ObserveSDK::get_delivery_stats);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_platform_capabilities"),
+								&ObserveSDK::get_platform_capabilities);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_redacted_config_summary"),
+								&ObserveSDK::get_redacted_config_summary);
+
+	// Capture, logging, and metrics
+	godot::ClassDB::bind_method(godot::D_METHOD("capture_message", "message", "level"),
+								&ObserveSDK::capture_message, DEFVAL(SeverityLevel::LEVEL_ERROR));
+	godot::ClassDB::bind_method(godot::D_METHOD("capture_event", "event"),
+								&ObserveSDK::capture_event);
+	godot::ClassDB::bind_method(godot::D_METHOD("capture_feedback", "feedback"),
+								&ObserveSDK::capture_feedback);
+
+	godot::ClassDB::bind_method(godot::D_METHOD("get_logger"), &ObserveSDK::get_logger);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_metrics"), &ObserveSDK::get_metrics);
+
+	godot::ClassDB::bind_method(godot::D_METHOD("log_trace", "body", "attributes"),
+								&ObserveSDK::log_trace, DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("log_debug", "body", "attributes"),
+								&ObserveSDK::log_debug, DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("log_info", "body", "attributes"),
+								&ObserveSDK::log_info, DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("log_warn", "body", "attributes"),
+								&ObserveSDK::log_warn, DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("log_error", "body", "attributes"),
+								&ObserveSDK::log_error, DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("log_fatal", "body", "attributes"),
+								&ObserveSDK::log_fatal, DEFVAL(godot::Dictionary()));
+
+	godot::ClassDB::bind_method(godot::D_METHOD("count", "name", "value", "unit", "attributes"),
+								&ObserveSDK::count, DEFVAL(1.0), DEFVAL(godot::String()),
+								DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(godot::D_METHOD("gauge", "name", "value", "unit", "attributes"),
+								&ObserveSDK::gauge, DEFVAL(godot::String()),
+								DEFVAL(godot::Dictionary()));
+	godot::ClassDB::bind_method(
+		godot::D_METHOD("distribution", "name", "value", "unit", "attributes"),
+		&ObserveSDK::distribution, DEFVAL(godot::String()), DEFVAL(godot::Dictionary()));
+
+	// Tracing, scopes, and sessions
+	godot::ClassDB::bind_method(godot::D_METHOD("start_span", "name", "operation"),
+								&ObserveSDK::start_span, DEFVAL(godot::String("default")));
+	godot::ClassDB::bind_method(godot::D_METHOD("with_scope", "callable"), &ObserveSDK::with_scope);
+	godot::ClassDB::bind_method(godot::D_METHOD("with_span", "span", "callable"),
+								&ObserveSDK::with_span);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_global_scope"), &ObserveSDK::get_global_scope);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_current_scope"),
+								&ObserveSDK::get_current_scope);
+	godot::ClassDB::bind_method(godot::D_METHOD("add_breadcrumb", "breadcrumb"),
+								&ObserveSDK::add_breadcrumb);
+
+	godot::ClassDB::bind_method(godot::D_METHOD("set_user", "user"), &ObserveSDK::set_user);
+	godot::ClassDB::bind_method(godot::D_METHOD("clear_user"), &ObserveSDK::clear_user);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_tag", "key", "value"), &ObserveSDK::set_tag);
+	godot::ClassDB::bind_method(godot::D_METHOD("remove_tag", "key"), &ObserveSDK::remove_tag);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_context", "key", "value"),
+								&ObserveSDK::set_context);
+	godot::ClassDB::bind_method(godot::D_METHOD("remove_context", "key"),
+								&ObserveSDK::remove_context);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_attribute", "key", "value"),
+								&ObserveSDK::set_attribute);
+	godot::ClassDB::bind_method(godot::D_METHOD("remove_attribute", "key"),
+								&ObserveSDK::remove_attribute);
+
+	godot::ClassDB::bind_method(godot::D_METHOD("start_session"), &ObserveSDK::start_session);
+	godot::ClassDB::bind_method(godot::D_METHOD("end_session"), &ObserveSDK::end_session);
+	godot::ClassDB::bind_method(godot::D_METHOD("poll_main_thread"), &ObserveSDK::poll_main_thread);
+
+	// Processing hooks
+	godot::ClassDB::bind_method(godot::D_METHOD("set_before_send_event", "callable"),
+								&ObserveSDK::set_before_send_event);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_before_send_log", "callable"),
+								&ObserveSDK::set_before_send_log);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_before_send_metric", "callable"),
+								&ObserveSDK::set_before_send_metric);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_before_send_transaction", "callable"),
+								&ObserveSDK::set_before_send_transaction);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_before_send_feedback", "callable"),
+								&ObserveSDK::set_before_send_feedback);
+	godot::ClassDB::bind_method(godot::D_METHOD("set_before_breadcrumb", "callable"),
+								&ObserveSDK::set_before_breadcrumb);
+
+	// Signals
+	ADD_SIGNAL(godot::MethodInfo("delivery_succeeded",
+								 godot::PropertyInfo(godot::Variant::STRING, "event_id")));
+	ADD_SIGNAL(godot::MethodInfo("delivery_failed",
+								 godot::PropertyInfo(godot::Variant::STRING, "event_id"),
+								 godot::PropertyInfo(godot::Variant::INT, "error_code"),
+								 godot::PropertyInfo(godot::Variant::STRING, "message")));
+	ADD_SIGNAL(godot::MethodInfo("telemetry_dropped",
+								 godot::PropertyInfo(godot::Variant::INT, "reason"),
+								 godot::PropertyInfo(godot::Variant::INT, "category"),
+								 godot::PropertyInfo(godot::Variant::INT, "count")));
+	ADD_SIGNAL(godot::MethodInfo("sdk_diagnostic",
+								 godot::PropertyInfo(godot::Variant::INT, "level"),
+								 godot::PropertyInfo(godot::Variant::STRING, "message")));
+
+	// Enums
+	BIND_ENUM_CONSTANT(ERROR_OK);
+	BIND_ENUM_CONSTANT(ERROR_INVALID_ARGUMENT);
+	BIND_ENUM_CONSTANT(ERROR_INVALID_CONFIGURATION);
+	BIND_ENUM_CONSTANT(ERROR_INVALID_ENDPOINT);
+	BIND_ENUM_CONSTANT(ERROR_INVALID_PROJECT_ID);
+	BIND_ENUM_CONSTANT(ERROR_INVALID_PROJECT_KEY);
+	BIND_ENUM_CONSTANT(ERROR_INVALID_VALUE_TYPE);
+	BIND_ENUM_CONSTANT(ERROR_NON_FINITE_NUMBER);
+	BIND_ENUM_CONSTANT(ERROR_CYCLE_DETECTED);
+	BIND_ENUM_CONSTANT(ERROR_SIZE_LIMIT_EXCEEDED);
+	BIND_ENUM_CONSTANT(ERROR_DEPTH_LIMIT_EXCEEDED);
+	BIND_ENUM_CONSTANT(ERROR_DISABLED);
+	BIND_ENUM_CONSTANT(ERROR_NOT_INITIALIZED);
+	BIND_ENUM_CONSTANT(ERROR_ALREADY_INITIALIZED);
+	BIND_ENUM_CONSTANT(ERROR_SHUTTING_DOWN);
+	BIND_ENUM_CONSTANT(ERROR_QUEUE_FULL);
+	BIND_ENUM_CONSTANT(ERROR_SAMPLED_OUT);
+	BIND_ENUM_CONSTANT(ERROR_FILTERED_OUT);
+	BIND_ENUM_CONSTANT(ERROR_HOOK_ERROR);
+	BIND_ENUM_CONSTANT(ERROR_UNAVAILABLE);
+	BIND_ENUM_CONSTANT(ERROR_PATH_REJECTED);
+	BIND_ENUM_CONSTANT(ERROR_IO_ERROR);
+	BIND_ENUM_CONSTANT(ERROR_ENCODING_ERROR);
+	BIND_ENUM_CONSTANT(ERROR_TRANSPORT_ERROR);
+	BIND_ENUM_CONSTANT(ERROR_RATE_LIMITED);
+	BIND_ENUM_CONSTANT(ERROR_TIMED_OUT);
+	BIND_ENUM_CONSTANT(ERROR_CANCELLED);
+	BIND_ENUM_CONSTANT(ERROR_PERMANENT_FAILURE);
+	BIND_ENUM_CONSTANT(ERROR_INTERNAL_ERROR);
+
+	BIND_ENUM_CONSTANT(LEVEL_TRACE);
+	BIND_ENUM_CONSTANT(LEVEL_DEBUG);
+	BIND_ENUM_CONSTANT(LEVEL_INFO);
+	BIND_ENUM_CONSTANT(LEVEL_WARNING);
+	BIND_ENUM_CONSTANT(LEVEL_ERROR);
+	BIND_ENUM_CONSTANT(LEVEL_FATAL);
+
+	BIND_ENUM_CONSTANT(METRIC_COUNTER);
+	BIND_ENUM_CONSTANT(METRIC_GAUGE);
+	BIND_ENUM_CONSTANT(METRIC_DISTRIBUTION);
+
+	BIND_ENUM_CONSTANT(SPAN_STATUS_UNSET);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_OK);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_ERROR);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_CANCELLED);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_DEADLINE_EXCEEDED);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_INVALID_ARGUMENT);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_NOT_FOUND);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_PERMISSION_DENIED);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_RESOURCE_EXHAUSTED);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_UNAUTHENTICATED);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_UNAVAILABLE);
+	BIND_ENUM_CONSTANT(SPAN_STATUS_INTERNAL_ERROR);
+
+	BIND_ENUM_CONSTANT(SESSION_OK);
+	BIND_ENUM_CONSTANT(SESSION_EXITED);
+	BIND_ENUM_CONSTANT(SESSION_ERRORED);
+	BIND_ENUM_CONSTANT(SESSION_CRASHED);
+	BIND_ENUM_CONSTANT(SESSION_ABNORMAL);
+
+	BIND_BITFIELD_FLAG(LOGGER_MASK_NONE);
+	BIND_BITFIELD_FLAG(LOGGER_MASK_ERROR);
+	BIND_BITFIELD_FLAG(LOGGER_MASK_WARNING);
+	BIND_BITFIELD_FLAG(LOGGER_MASK_SCRIPT);
+	BIND_BITFIELD_FLAG(LOGGER_MASK_SHADER);
+	BIND_BITFIELD_FLAG(LOGGER_MASK_MESSAGE);
+
+	BIND_ENUM_CONSTANT(STATE_UNINITIALIZED);
+	BIND_ENUM_CONSTANT(STATE_DISABLED);
+	BIND_ENUM_CONSTANT(STATE_INITIALIZING);
+	BIND_ENUM_CONSTANT(STATE_RUNNING);
+	BIND_ENUM_CONSTANT(STATE_SHUTTING_DOWN);
+	BIND_ENUM_CONSTANT(STATE_STOPPED);
+
+	BIND_ENUM_CONSTANT(DISCARD_QUEUE_OVERFLOW);
+	BIND_ENUM_CONSTANT(DISCARD_SPOOL_OVERFLOW);
+	BIND_ENUM_CONSTANT(DISCARD_RATE_LIMIT_BACKOFF);
+	BIND_ENUM_CONSTANT(DISCARD_SAMPLE_RATE);
+	BIND_ENUM_CONSTANT(DISCARD_BEFORE_SEND);
+	BIND_ENUM_CONSTANT(DISCARD_NETWORK_ERROR);
+	BIND_ENUM_CONSTANT(DISCARD_PERMANENT_HTTP_ERROR);
+	BIND_ENUM_CONSTANT(DISCARD_SIZE_LIMIT);
+	BIND_ENUM_CONSTANT(DISCARD_THROTTLED);
+	BIND_ENUM_CONSTANT(DISCARD_INVALID_RECORD);
+
+	BIND_ENUM_CONSTANT(CATEGORY_ERROR);
+	BIND_ENUM_CONSTANT(CATEGORY_LOG_ITEM);
+	BIND_ENUM_CONSTANT(CATEGORY_METRIC_BUCKET);
+	BIND_ENUM_CONSTANT(CATEGORY_TRANSACTION);
+	BIND_ENUM_CONSTANT(CATEGORY_ATTACHMENT);
+	BIND_ENUM_CONSTANT(CATEGORY_FEEDBACK);
+	BIND_ENUM_CONSTANT(CATEGORY_SESSION);
 }
 
-godot::String ObserveSDK::get_sdk_version() {
-	const std::string_view version = observe::core::get_sdk_version();
-	return godot::String::utf8(version.data(), static_cast<int64_t>(version.size()));
+ObserveSDK::ErrorCode ObserveSDK::initialize(const godot::Ref<ObserveOptions> &options) {
+	try {
+		const core::ObserveConfigOverrides ps_overrides = read_project_settings_overrides();
+		const core::EnvironmentMap env_map = core::read_process_environment();
+		const core::ObserveConfigOverrides explicit_overrides =
+			options.is_valid() ? options->explicit_overrides() : core::ObserveConfigOverrides{};
+
+		const core::ObserveConfig resolved =
+			core::resolve_config(core::ObserveConfig{}, ps_overrides, env_map, explicit_overrides);
+
+		const core::Status status = ObserveRuntimeHub::instance().initialize(resolved);
+		return static_cast<ErrorCode>(status.code);
+	} catch (...) {
+		return ERROR_INTERNAL_ERROR;
+	}
 }
 
-godot::String ObserveSDK::get_sdk_name() {
-	const std::string_view name = observe::core::get_sdk_name();
-	return godot::String::utf8(name.data(), static_cast<int64_t>(name.size()));
+ObserveSDK::ErrorCode
+ObserveSDK::initialize_with_callable(const godot::Callable &configure_callable) {
+	try {
+		if (!configure_callable.is_valid()) {
+			return ERROR_INVALID_ARGUMENT;
+		}
+		const core::ObserveConfigOverrides ps_overrides = read_project_settings_overrides();
+		const core::EnvironmentMap env_map = core::read_process_environment();
+		const core::ObserveConfig base = core::resolve_config(
+			core::ObserveConfig{}, ps_overrides, env_map, core::ObserveConfigOverrides{});
+
+		godot::Ref<ObserveOptions> options;
+		options.instantiate();
+		options->load_base_config(base);
+
+		if (configure_callable.get_argument_count() >= 1) {
+			(void)configure_callable.call(options);
+		} else {
+			(void)configure_callable.call();
+		}
+
+		const core::ObserveConfig resolved = core::resolve_config(
+			core::ObserveConfig{}, ps_overrides, env_map, options->explicit_overrides());
+
+		const core::Status status = ObserveRuntimeHub::instance().initialize(resolved);
+		return static_cast<ErrorCode>(status.code);
+	} catch (...) {
+		return ERROR_INTERNAL_ERROR;
+	}
+}
+
+ObserveSDK::ErrorCode ObserveSDK::initialize_from_project_settings() {
+	try {
+		const core::ObserveConfigOverrides ps_overrides = read_project_settings_overrides();
+		const core::EnvironmentMap env_map = core::read_process_environment();
+		const core::ObserveConfig resolved = core::resolve_config(
+			core::ObserveConfig{}, ps_overrides, env_map, core::ObserveConfigOverrides{});
+
+		const core::Status status = ObserveRuntimeHub::instance().initialize(resolved);
+		return static_cast<ErrorCode>(status.code);
+	} catch (...) {
+		return ERROR_INTERNAL_ERROR;
+	}
+}
+
+godot::Ref<ObserveOperation> ObserveSDK::shutdown(int32_t timeout_ms) {
+	try {
+		const uint32_t bounded_timeout = (timeout_ms < 0) ? 0U : static_cast<uint32_t>(timeout_ms);
+		const core::Status status = ObserveRuntimeHub::instance().shutdown(bounded_timeout);
+		poll_main_thread();
+		return ObserveOperation::create_completed(status);
+	} catch (...) {
+		return ObserveOperation::create_completed(core::Status::failure(
+			core::ErrorCode::InternalError, "Unexpected internal error during shutdown."));
+	}
+}
+
+godot::Ref<ObserveOperation> ObserveSDK::flush(int32_t timeout_ms) {
+	try {
+		const uint32_t bounded_timeout = (timeout_ms < 0) ? 0U : static_cast<uint32_t>(timeout_ms);
+		const core::Status status = ObserveRuntimeHub::instance().flush(bounded_timeout);
+		poll_main_thread();
+		return ObserveOperation::create_completed(status);
+	} catch (...) {
+		return ObserveOperation::create_completed(core::Status::failure(
+			core::ErrorCode::InternalError, "Unexpected internal error during flush."));
+	}
+}
+
+bool ObserveSDK::is_initialized() const {
+	return ObserveRuntimeHub::instance().is_initialized();
+}
+
+bool ObserveSDK::is_enabled() const {
+	return ObserveRuntimeHub::instance().is_enabled();
+}
+
+ObserveSDK::LifecycleState ObserveSDK::get_lifecycle_state() const {
+	return static_cast<LifecycleState>(ObserveRuntimeHub::instance().lifecycle_state());
+}
+
+godot::String ObserveSDK::get_sdk_name() const {
+	return to_godot_string(core::get_sdk_name());
+}
+
+godot::String ObserveSDK::get_sdk_version() const {
+	return to_godot_string(core::get_sdk_version());
+}
+
+godot::Ref<ObserveVersionInfo> ObserveSDK::get_version_info() const {
+	try {
+		return ObserveVersionInfo::from_core(ObserveRuntimeHub::instance().version_info());
+	} catch (...) {
+		godot::Ref<ObserveVersionInfo> fallback;
+		fallback.instantiate();
+		return fallback;
+	}
+}
+
+godot::Ref<ObserveDeliveryStats> ObserveSDK::get_delivery_stats() const {
+	try {
+		return ObserveDeliveryStats::from_snapshot(ObserveRuntimeHub::instance().delivery_stats());
+	} catch (...) {
+		godot::Ref<ObserveDeliveryStats> fallback;
+		fallback.instantiate();
+		return fallback;
+	}
+}
+
+godot::Dictionary ObserveSDK::get_platform_capabilities() const {
+	godot::Dictionary dict;
+	try {
+		const core::PlatformCapabilities caps =
+			ObserveRuntimeHub::instance().platform_capabilities();
+		dict["os_name"] = to_godot_string(caps.os_name);
+		dict["architecture"] = to_godot_string(caps.architecture);
+		dict["secure_random"] = caps.secure_random;
+		dict["atomic_fs"] = caps.atomic_fs;
+		dict["native_http"] = caps.native_http;
+		dict["native_crash_capture"] = caps.native_crash_capture;
+		dict["hang_or_anr_detection"] = caps.hang_or_anr_detection;
+		dict["metrickit"] = caps.metrickit;
+		dict["debug_image_enumeration"] = caps.debug_image_enumeration;
+	} catch (...) {
+	}
+	return dict;
+}
+
+godot::String ObserveSDK::get_redacted_config_summary() const {
+	try {
+		return to_godot_string(ObserveRuntimeHub::instance().redacted_config_summary());
+	} catch (...) {
+		return godot::String();
+	}
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::capture_message(const godot::String &message,
+															 SeverityLevel level) {
+	try {
+		core::EventRecord record;
+		record.message = to_std_string(message);
+		if (static_cast<int32_t>(level) >= static_cast<int32_t>(core::SeverityLevel::Trace) &&
+			static_cast<int32_t>(level) <= static_cast<int32_t>(core::SeverityLevel::Fatal)) {
+			record.level = static_cast<core::SeverityLevel>(level);
+		}
+		return ObserveCaptureResult::from_core(
+			ObserveRuntimeHub::instance().capture_event(std::move(record)));
+	} catch (...) {
+		return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+			core::ErrorCode::InternalError, "Unexpected internal error capturing message."));
+	}
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::capture_event(const godot::Ref<ObserveEvent> &event) {
+	try {
+		if (!event.is_valid()) {
+			ObserveRuntimeHub::instance().record_invalid_rejection(core::TelemetryCategory::Error);
+			return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+				core::ErrorCode::InvalidArgument, "Event must not be null."));
+		}
+		const std::optional<core::ObserveConfig> cfg =
+			ObserveRuntimeHub::instance().active_config();
+		core::EventRecord record;
+		const core::Status convert_status =
+			event->to_core(record, cfg.has_value() ? &(*cfg) : nullptr);
+		if (!convert_status.ok()) {
+			ObserveRuntimeHub::instance().record_invalid_rejection(core::TelemetryCategory::Error);
+			return ObserveCaptureResult::from_core(
+				core::CaptureResult::reject(convert_status.code, convert_status.message));
+		}
+		return ObserveCaptureResult::from_core(
+			ObserveRuntimeHub::instance().capture_event(std::move(record)));
+	} catch (...) {
+		return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+			core::ErrorCode::InternalError, "Unexpected internal error capturing event."));
+	}
+}
+
+godot::Ref<ObserveCaptureResult>
+ObserveSDK::capture_feedback(const godot::Ref<ObserveFeedback> &feedback) {
+	try {
+		if (!feedback.is_valid()) {
+			ObserveRuntimeHub::instance().record_invalid_rejection(
+				core::TelemetryCategory::Feedback);
+			return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+				core::ErrorCode::InvalidArgument, "Feedback must not be null."));
+		}
+		const std::optional<core::ObserveConfig> cfg =
+			ObserveRuntimeHub::instance().active_config();
+		core::FeedbackRecord record;
+		const core::Status convert_status =
+			feedback->to_core(record, cfg.has_value() ? &(*cfg) : nullptr);
+		if (!convert_status.ok()) {
+			ObserveRuntimeHub::instance().record_invalid_rejection(
+				core::TelemetryCategory::Feedback);
+			return ObserveCaptureResult::from_core(
+				core::CaptureResult::reject(convert_status.code, convert_status.message));
+		}
+		return ObserveCaptureResult::from_core(
+			ObserveRuntimeHub::instance().capture_feedback(std::move(record)));
+	} catch (...) {
+		return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+			core::ErrorCode::InternalError, "Unexpected internal error capturing feedback."));
+	}
+}
+
+godot::Ref<ObserveLogger> ObserveSDK::get_logger() const {
+	godot::Ref<ObserveLogger> logger;
+	logger.instantiate();
+	return logger;
+}
+
+godot::Ref<ObserveMetrics> ObserveSDK::get_metrics() const {
+	godot::Ref<ObserveMetrics> metrics;
+	metrics.instantiate();
+	return metrics;
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::log_trace(const godot::String &body,
+													   const godot::Dictionary &attributes) {
+	return ObserveLogger::emit_log(core::SeverityLevel::Trace, body, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::log_debug(const godot::String &body,
+													   const godot::Dictionary &attributes) {
+	return ObserveLogger::emit_log(core::SeverityLevel::Debug, body, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::log_info(const godot::String &body,
+													  const godot::Dictionary &attributes) {
+	return ObserveLogger::emit_log(core::SeverityLevel::Info, body, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::log_warn(const godot::String &body,
+													  const godot::Dictionary &attributes) {
+	return ObserveLogger::emit_log(core::SeverityLevel::Warning, body, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::log_error(const godot::String &body,
+													   const godot::Dictionary &attributes) {
+	return ObserveLogger::emit_log(core::SeverityLevel::Error, body, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::log_fatal(const godot::String &body,
+													   const godot::Dictionary &attributes) {
+	return ObserveLogger::emit_log(core::SeverityLevel::Fatal, body, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::count(const godot::String &name, double value,
+												   const godot::String &unit,
+												   const godot::Dictionary &attributes) {
+	return ObserveMetrics::emit_metric(core::MetricKind::Counter, name, value, unit, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::gauge(const godot::String &name, double value,
+												   const godot::String &unit,
+												   const godot::Dictionary &attributes) {
+	return ObserveMetrics::emit_metric(core::MetricKind::Gauge, name, value, unit, attributes);
+}
+
+godot::Ref<ObserveCaptureResult> ObserveSDK::distribution(const godot::String &name, double value,
+														  const godot::String &unit,
+														  const godot::Dictionary &attributes) {
+	return ObserveMetrics::emit_metric(core::MetricKind::Distribution, name, value, unit,
+									   attributes);
+}
+
+godot::Ref<ObserveSpan> ObserveSDK::start_span(const godot::String &name,
+											   const godot::String &operation) {
+	try {
+		auto [trace_status, trace_id] = core::generate_trace_id();
+		auto [span_status, span_id] = core::generate_span_id();
+		if (!trace_status.ok() || !span_status.ok()) {
+			godot::Ref<ObserveSpan> empty;
+			empty.instantiate();
+			return empty;
+		}
+		const std::optional<core::ObserveConfig> cfg =
+			ObserveRuntimeHub::instance().active_config();
+		const double sample_rate = cfg.has_value() ? cfg->trace_sample_rate : 0.0;
+		const bool sampled = core::should_sample_trace(sample_rate, trace_id);
+		return ObserveSpan::create_root(to_std_string(name), to_std_string(operation),
+										std::move(trace_id), std::move(span_id), sampled);
+	} catch (...) {
+		godot::Ref<ObserveSpan> fallback;
+		fallback.instantiate();
+		return fallback;
+	}
+}
+
+godot::Variant ObserveSDK::with_scope(const godot::Callable &callable) {
+	try {
+		if (!callable.is_valid()) {
+			return godot::Variant();
+		}
+		godot::Variant result;
+		ObserveRuntimeHub::instance().scope_bridge().run_with_forked_scope(
+			[&](std::shared_ptr<BoundScopeAnchor> anchor) {
+				if (callable.get_argument_count() >= 1) {
+					godot::Ref<ObserveScope> scope_wrapper =
+						ObserveScope::bind_to_anchor(std::move(anchor));
+					result = callable.call(scope_wrapper);
+				} else {
+					result = callable.call();
+				}
+			});
+		return result;
+	} catch (...) {
+		return godot::Variant();
+	}
+}
+
+godot::Variant ObserveSDK::with_span(const godot::Ref<ObserveSpan> &span,
+									 const godot::Callable &callable) {
+	try {
+		if (!callable.is_valid()) {
+			return godot::Variant();
+		}
+		if (!span.is_valid()) {
+			return callable.call();
+		}
+		godot::Variant result;
+		const std::string trace_id = to_std_string(span->get_trace_id());
+		const std::string span_id = to_std_string(span->get_span_id());
+		ObserveRuntimeHub::instance().scope_bridge().run_with_active_span(trace_id, span_id, [&]() {
+			if (callable.get_argument_count() >= 1) {
+				result = callable.call(span);
+			} else {
+				result = callable.call();
+			}
+		});
+		return result;
+	} catch (...) {
+		return godot::Variant();
+	}
+}
+
+godot::Ref<ObserveScope> ObserveSDK::get_global_scope() const {
+	return ObserveScope::bind_to_anchor(ObserveRuntimeHub::instance().global_scope_anchor());
+}
+
+godot::Ref<ObserveScope> ObserveSDK::get_current_scope() const {
+	return ObserveScope::bind_to_anchor(ObserveRuntimeHub::instance().current_scope_anchor());
+}
+
+godot::Ref<ObserveCaptureResult>
+ObserveSDK::add_breadcrumb(const godot::Ref<ObserveBreadcrumb> &breadcrumb) {
+	try {
+		if (!breadcrumb.is_valid()) {
+			return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+				core::ErrorCode::InvalidArgument, "Breadcrumb must not be null."));
+		}
+		core::BreadcrumbRecord record;
+		if (const core::Status st = breadcrumb->to_core(record); !st.ok()) {
+			return ObserveCaptureResult::from_core(
+				core::CaptureResult::reject(st.code, st.message));
+		}
+		return ObserveCaptureResult::from_core(
+			ObserveRuntimeHub::instance().add_breadcrumb(std::move(record)));
+	} catch (...) {
+		return ObserveCaptureResult::from_core(core::CaptureResult::reject(
+			core::ErrorCode::InternalError, "Unexpected internal error adding breadcrumb."));
+	}
+}
+
+void ObserveSDK::set_user(const godot::Dictionary &user) {
+	get_current_scope()->set_user(user);
+}
+
+void ObserveSDK::clear_user() {
+	get_current_scope()->clear_user();
+}
+
+void ObserveSDK::set_tag(const godot::String &key, const godot::String &value) {
+	get_current_scope()->set_tag(key, value);
+}
+
+void ObserveSDK::remove_tag(const godot::String &key) {
+	get_current_scope()->remove_tag(key);
+}
+
+void ObserveSDK::set_context(const godot::String &key, const godot::Dictionary &value) {
+	get_current_scope()->set_context(key, value);
+}
+
+void ObserveSDK::remove_context(const godot::String &key) {
+	get_current_scope()->remove_context(key);
+}
+
+void ObserveSDK::set_attribute(const godot::String &key, const godot::Variant &value) {
+	get_current_scope()->set_attribute(key, value);
+}
+
+void ObserveSDK::remove_attribute(const godot::String &key) {
+	get_current_scope()->remove_attribute(key);
+}
+
+ObserveSDK::ErrorCode ObserveSDK::start_session() {
+	try {
+		return static_cast<ErrorCode>(ObserveRuntimeHub::instance().start_session().code);
+	} catch (...) {
+		return ERROR_INTERNAL_ERROR;
+	}
+}
+
+ObserveSDK::ErrorCode ObserveSDK::end_session() {
+	try {
+		return static_cast<ErrorCode>(ObserveRuntimeHub::instance().end_session().code);
+	} catch (...) {
+		return ERROR_INTERNAL_ERROR;
+	}
+}
+
+void ObserveSDK::schedule_main_thread_poll() {
+	if (tearing_down_.load(std::memory_order_acquire)) {
+		return;
+	}
+	bool expected = false;
+	if (!poll_scheduled_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		return;
+	}
+	try {
+		call_deferred("poll_main_thread");
+	} catch (...) {
+		poll_scheduled_.store(false, std::memory_order_release);
+	}
+}
+
+void ObserveSDK::poll_main_thread() {
+	poll_scheduled_.store(false, std::memory_order_release);
+	if (tearing_down_.load(std::memory_order_acquire)) {
+		return;
+	}
+	try {
+		godot::OS *os = godot::OS::get_singleton();
+		if (os != nullptr && os->get_thread_caller_id() != os->get_main_thread_id()) {
+			schedule_main_thread_poll();
+			return;
+		}
+		const std::vector<MainThreadEvent> events =
+			ObserveRuntimeHub::instance().drain_main_thread_events();
+		for (const MainThreadEvent &ev : events) {
+			if (tearing_down_.load(std::memory_order_acquire)) {
+				break;
+			}
+			switch (ev.kind) {
+			case MainThreadEvent::Kind::DeliverySucceeded:
+				emit_signal("delivery_succeeded", to_godot_string(ev.event_id));
+				break;
+			case MainThreadEvent::Kind::DeliveryFailed:
+				emit_signal("delivery_failed", to_godot_string(ev.event_id),
+							static_cast<int64_t>(ev.error_code), to_godot_string(ev.message));
+				break;
+			case MainThreadEvent::Kind::TelemetryDropped:
+				emit_signal("telemetry_dropped", static_cast<int64_t>(ev.discard_reason),
+							static_cast<int64_t>(ev.category), static_cast<int64_t>(ev.count));
+				break;
+			case MainThreadEvent::Kind::SdkDiagnostic:
+				emit_signal("sdk_diagnostic", static_cast<int64_t>(ev.diagnostic_level),
+							to_godot_string(ev.message));
+				break;
+			}
+		}
+	} catch (...) {
+	}
+}
+
+void ObserveSDK::set_before_send_event(const godot::Callable &callable) {
+	try {
+		core::HookRegistry &registry = ObserveRuntimeHub::instance().hook_registry();
+		if (!callable.is_valid()) {
+			registry.clear_before_send_event();
+			return;
+		}
+		registry.set_before_send_event(
+			[cb = callable](core::EventRecord record) -> std::optional<core::EventRecord> {
+				godot::Ref<ObserveEvent> wrapper = ObserveEvent::from_core(record);
+				const godot::Variant returned = cb.call(wrapper);
+				if (returned.get_type() == godot::Variant::NIL) {
+					return std::nullopt;
+				}
+				const godot::Ref<ObserveEvent> result_event = returned;
+				if (!result_event.is_valid()) {
+					throw std::runtime_error(
+						"before_send_event hook must return an ObserveEvent or null.");
+				}
+				const std::optional<core::ObserveConfig> cfg =
+					ObserveRuntimeHub::instance().active_config();
+				core::EventRecord mutated;
+				const core::Status st =
+					result_event->to_core(mutated, cfg.has_value() ? &(*cfg) : nullptr);
+				if (!st.ok()) {
+					throw std::runtime_error(st.message);
+				}
+				return mutated;
+			});
+	} catch (...) {
+	}
+}
+
+void ObserveSDK::set_before_send_log(const godot::Callable &callable) {
+	try {
+		core::HookRegistry &registry = ObserveRuntimeHub::instance().hook_registry();
+		if (!callable.is_valid()) {
+			registry.clear_before_send_log();
+			return;
+		}
+		registry.set_before_send_log([cb = callable](
+										 core::LogRecord record) -> std::optional<core::LogRecord> {
+			godot::Ref<ObserveLog> wrapper = ObserveLog::from_core(record);
+			const godot::Variant returned = cb.call(wrapper);
+			if (returned.get_type() == godot::Variant::NIL) {
+				return std::nullopt;
+			}
+			const godot::Ref<ObserveLog> result_log = returned;
+			if (!result_log.is_valid()) {
+				throw std::runtime_error("before_send_log hook must return an ObserveLog or null.");
+			}
+			core::LogRecord mutated;
+			const core::Status st = result_log->to_core(mutated);
+			if (!st.ok()) {
+				throw std::runtime_error(st.message);
+			}
+			return mutated;
+		});
+	} catch (...) {
+	}
+}
+
+void ObserveSDK::set_before_send_metric(const godot::Callable &callable) {
+	try {
+		core::HookRegistry &registry = ObserveRuntimeHub::instance().hook_registry();
+		if (!callable.is_valid()) {
+			registry.clear_before_send_metric();
+			return;
+		}
+		registry.set_before_send_metric(
+			[cb = callable](core::MetricRecord record) -> std::optional<core::MetricRecord> {
+				godot::Ref<ObserveMetric> wrapper = ObserveMetric::from_core(record);
+				const godot::Variant returned = cb.call(wrapper);
+				if (returned.get_type() == godot::Variant::NIL) {
+					return std::nullopt;
+				}
+				const godot::Ref<ObserveMetric> result_metric = returned;
+				if (!result_metric.is_valid()) {
+					throw std::runtime_error(
+						"before_send_metric hook must return an ObserveMetric or null.");
+				}
+				core::MetricRecord mutated;
+				const core::Status st = result_metric->to_core(mutated);
+				if (!st.ok()) {
+					throw std::runtime_error(st.message);
+				}
+				return mutated;
+			});
+	} catch (...) {
+	}
+}
+
+void ObserveSDK::set_before_send_transaction(const godot::Callable &callable) {
+	try {
+		core::HookRegistry &registry = ObserveRuntimeHub::instance().hook_registry();
+		if (!callable.is_valid()) {
+			registry.clear_before_send_transaction();
+			return;
+		}
+		registry.set_before_send_transaction([cb = callable](core::TransactionRecord record)
+												 -> std::optional<core::TransactionRecord> {
+			godot::Ref<ObserveSpan> wrapper = ObserveSpan::from_transaction_record(record);
+			const godot::Variant returned = cb.call(wrapper);
+			if (returned.get_type() == godot::Variant::NIL) {
+				return std::nullopt;
+			}
+			const godot::Ref<ObserveSpan> result_span = returned;
+			if (!result_span.is_valid()) {
+				throw std::runtime_error(
+					"before_send_transaction hook must return an ObserveSpan or null.");
+			}
+			core::TransactionRecord mutated = result_span->to_transaction_record();
+			mutated.event_id = record.event_id;
+			mutated.common = record.common;
+			mutated.tags = record.tags;
+			return mutated;
+		});
+	} catch (...) {
+	}
+}
+
+void ObserveSDK::set_before_send_feedback(const godot::Callable &callable) {
+	try {
+		core::HookRegistry &registry = ObserveRuntimeHub::instance().hook_registry();
+		if (!callable.is_valid()) {
+			registry.clear_before_send_feedback();
+			return;
+		}
+		registry.set_before_send_feedback(
+			[cb = callable](core::FeedbackRecord record) -> std::optional<core::FeedbackRecord> {
+				godot::Ref<ObserveFeedback> wrapper = ObserveFeedback::from_core(record);
+				const godot::Variant returned = cb.call(wrapper);
+				if (returned.get_type() == godot::Variant::NIL) {
+					return std::nullopt;
+				}
+				const godot::Ref<ObserveFeedback> result_feedback = returned;
+				if (!result_feedback.is_valid()) {
+					throw std::runtime_error(
+						"before_send_feedback hook must return an ObserveFeedback or null.");
+				}
+				const std::optional<core::ObserveConfig> cfg =
+					ObserveRuntimeHub::instance().active_config();
+				core::FeedbackRecord mutated;
+				const core::Status st =
+					result_feedback->to_core(mutated, cfg.has_value() ? &(*cfg) : nullptr);
+				if (!st.ok()) {
+					throw std::runtime_error(st.message);
+				}
+				mutated.event_id = record.event_id;
+				mutated.timestamp_seconds = record.timestamp_seconds;
+				mutated.trace_id = record.trace_id;
+				mutated.span_id = record.span_id;
+				mutated.common = record.common;
+				mutated.tags = record.tags;
+				mutated.user = record.user;
+				return mutated;
+			});
+	} catch (...) {
+	}
+}
+
+void ObserveSDK::set_before_breadcrumb(const godot::Callable &callable) {
+	try {
+		core::HookRegistry &registry = ObserveRuntimeHub::instance().hook_registry();
+		if (!callable.is_valid()) {
+			registry.clear_before_breadcrumb();
+			return;
+		}
+		registry.set_before_breadcrumb(
+			[cb =
+				 callable](core::BreadcrumbRecord record) -> std::optional<core::BreadcrumbRecord> {
+				godot::Ref<ObserveBreadcrumb> wrapper = ObserveBreadcrumb::from_core(record);
+				const godot::Variant returned = cb.call(wrapper);
+				if (returned.get_type() == godot::Variant::NIL) {
+					return std::nullopt;
+				}
+				const godot::Ref<ObserveBreadcrumb> result_crumb = returned;
+				if (!result_crumb.is_valid()) {
+					throw std::runtime_error(
+						"before_breadcrumb hook must return an ObserveBreadcrumb or null.");
+				}
+				core::BreadcrumbRecord mutated;
+				const core::Status st = result_crumb->to_core(mutated);
+				if (!st.ok()) {
+					throw std::runtime_error(st.message);
+				}
+				return mutated;
+			});
+	} catch (...) {
+	}
 }
 
 } // namespace observe::api

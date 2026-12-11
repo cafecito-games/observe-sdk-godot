@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ObserveBreadcrumb" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="create" qualifiers="static">
+			<return type="ObserveBreadcrumb" />
+			<param index="0" name="message" type="String" />
+			<param index="1" name="category" type="String" default="&quot;&quot;" />
+			<param index="2" name="level" type="int" default="2" />
+			<description>
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="category" type="String" setter="set_category" getter="get_category" default="&quot;&quot;">
+		</member>
+		<member name="data" type="Dictionary" setter="set_data" getter="get_data" default="{}">
+		</member>
+		<member name="level" type="int" setter="set_level" getter="get_level" default="2">
+		</member>
+		<member name="message" type="String" setter="set_message" getter="get_message" default="&quot;&quot;">
+		</member>
+		<member name="timestamp" type="float" setter="set_timestamp" getter="get_timestamp" default="0.0">
+		</member>
+		<member name="type" type="String" setter="set_type" getter="get_type" default="&quot;&quot;">
+		</member>
+	</members>
+</class>

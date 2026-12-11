@@ -306,6 +306,8 @@ else:
 
     if plat in ("macos", "ios"):
         observe_env.AppendUnique(FRAMEWORKS=["Security", "Foundation"])
+        if plat == "macos":
+            observe_env.Append(LINKFLAGS=["-framework", "Security", "-framework", "Foundation"])
     elif plat == "linux":
         observe_env.AppendUnique(CCFLAGS=["-pthread"])
         observe_env.AppendUnique(LINKFLAGS=["-pthread"])
