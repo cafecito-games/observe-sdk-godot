@@ -9,9 +9,9 @@ commits, test commands, and artifact evidence before changing a package to `veri
 | --- | --- | --- | --- | --- |
 | WP00 pins and feasibility | verified | coordinator + WP00 swarm | — | ADRs 0004–0008, `docs/dependencies.md`, `scripts/deps-manifest.json`, `scripts/fetch-deps.sh`, `spikes/apple/`, `spikes/platforms/` |
 | WP01 foundation/build | verified | coordinator + WP01 swarm | WP00 | `task ci` (format, lint, headers, no-sentry, shellcheck, swiftlint, clang-tidy, CTest, Swift Testing 4/4), `task docs:check`, `core-asan`/`core-tsan`, macOS arm64 GDExtension headless Godot load, iOS device+sim xcodebuild, Android Gradle 8.11.1 + `godot-lib` AAR + JUnit4 |
-| WP02 API/config/lifecycle | not started | — | WP01 | — |
-| WP03 records/scope/hooks | not started | — | WP02 | — |
-| WP04 wire/fixtures | not started | — | WP01 + WP03 interfaces | — |
+| WP02 API/config/lifecycle | in progress | wp02-core-config + coordinator | WP01 | Implementing config, validation, precedence, lifecycle, platform CSPRNG/FS, and Godot API |
+| WP03 records/scope/hooks | in progress | wp03-records-scope | WP02 | Implementing IDs, record builders/validators, scopes, hooks, sampler, and concurrency tests |
+| WP04 wire/fixtures | in progress | wp04-wire-fixtures | WP01 + WP03 interfaces | Implementing deterministic envelope encoder, auth headers, golden fixtures, and live Observe round-trip tests |
 | WP05 delivery/spool | not started | — | WP02–WP04 | — |
 | WP06 Godot diagnostics | not started | — | WP03 + WP05 | — |
 | WP07 attachments/feedback | not started | — | WP03 + WP05 | — |
