@@ -261,12 +261,25 @@ jobs:
             echo "[pending] live Observe integration suite (scripts/test-integration.sh) is not yet installed"
           fi
 
-  android-build-inspect:
-    name: Android Build & Inspect
+  android-native-build:
+    name: Android Native (${{ matrix.build_target }}, ${{ matrix.build_variant }})
     runs-on: ubuntu-24.04
     needs:
       - extension-api
     if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        build_target:
+          - arm64
+          - x86_64
+        build_variant: ${{ fromJSON(github.event_name == 'pull_request' && '["template_debug"]' || '["template_debug", "template_release"]') }}
+        include:
+          - build_target: arm64
+            artifact_root: build/android-arm64
+          - build_target: x86_64
+            artifact_root: build/android-x86_64
     steps:
       - name: Require verified Godot extension API
         run: |
@@ -275,6 +288,70 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin Java 17 for Android tools
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install Android native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            python3 \
+            scons
+
+      - name: Install pinned Android NDK
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-android-native-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned Android native build dependencies
+        run: ./scripts/fetch-deps.sh godot-cpp
+
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api
+
+      - name: Build and inspect ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
+        run: |
+          ./scripts/build-android-all.sh \
+            --build-target "${{ matrix.build_target }}" \
+            --variant "${{ matrix.build_variant }}" \
+            --jobs "$(nproc)"
+
+      - name: Stage ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
+        run: |
+          source_dir="${{ matrix.artifact_root }}-${{ matrix.build_variant }}/bin"
+          payload_dir="android-native-payload/${source_dir}"
+          mkdir -p "${payload_dir}"
+          cp "${source_dir}"/* "${payload_dir}/"
+
+      - name: Upload ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-android-native-${{ matrix.build_target }}-${{ matrix.build_variant }}
+          path: android-native-payload
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  android-plugin-tests:
+    name: Android Plugin Tests
+    runs-on: ubuntu-24.04
+    steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -288,57 +365,103 @@ jobs:
             android/*.gradle
             android/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Install Android native build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            python3 \
-            scons
-
-      - name: Install pinned Android SDK and NDK components
+      - name: Install pinned Android SDK components
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-${ANDROID_COMPILE_SDK}" \
-            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
-            "ndk;${ANDROID_NDK_VERSION}"
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}"
 
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
         with:
           path: .cache/deps
-          key: deps-android-${{ hashFiles('scripts/deps-manifest.json') }}
+          key: deps-android-plugin-${{ hashFiles('scripts/deps-manifest.json') }}
 
-      - name: Fetch pinned Android native build dependencies
-        run: ./scripts/fetch-deps.sh godot-cpp
+      - name: Build, test, lint, and inspect Android plugin AAR
+        run: ./scripts/build-android-all.sh --build-target plugin
 
-      - name: Download verified Godot extension API
+      - name: Stage Android plugin AAR
+        run: |
+          source_dir="android/build/outputs/aar"
+          payload_dir="android-plugin-payload/${source_dir}"
+          mkdir -p "${payload_dir}"
+          cp "${source_dir}/observe-android-plugin-release.aar" "${payload_dir}/"
+
+      - name: Upload Android plugin AAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-android-plugin
+          path: android-plugin-payload
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  android-build-inspect:
+    name: Android Build & Inspect
+    runs-on: ubuntu-24.04
+    needs:
+      - android-native-build
+      - android-plugin-tests
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Require Android native and plugin lanes
+        run: |
+          if [ "${{ needs.android-native-build.result }}" != "success" ] \
+            || [ "${{ needs.android-plugin-tests.result }}" != "success" ]; then
+            echo "error: one or more Android prerequisite jobs did not succeed" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin Java 17 for Android tools
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install pinned Android NDK
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Download Android native artifacts
         uses: actions/download-artifact@v4
         with:
-          name: observe-extension-api
-          path: .cache/deps/src/godot-api
+          pattern: observe-android-native-*
+          path: .
+          merge-multiple: true
 
-      - name: Build and inspect all Android artifacts
-        run: ./scripts/build-android-all.sh --jobs "$(nproc)"
+      - name: Download Android plugin AAR
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-android-plugin
+          path: .
 
-      - name: Inspect Android release AAR contents
+      - name: Inspect combined Android payload
         run: |
-          set -euo pipefail
-          aar_path="$(find android/build/outputs/aar -maxdepth 2 -type f -name '*-release.aar' | head -n 1 || true)"
-          if [ -z "${aar_path}" ]; then
-            echo "error: release AAR not found under android/build/outputs/aar" >&2
-            exit 1
-          fi
-          listing="$(unzip -l "${aar_path}")"
-          echo "${listing}"
-          echo "${listing}" | grep -q 'AndroidManifest.xml'
-          echo "${listing}" | grep -q 'classes.jar'
-          if echo "${listing}" | grep -Eiq 'godot-lib|sentry'; then
-            echo "error: forbidden bundled godot-lib or Sentry artifact found in ${aar_path}" >&2
-            exit 1
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./scripts/build-android-all.sh --skip-build --variant template_debug
+          else
+            ./scripts/build-android-all.sh --skip-build
           fi
 
-      - name: Upload Android build artifacts
+      - name: Upload Android PR debug artifacts
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-android-build
+          path: |
+            build/android-arm64-template_debug/bin/*.so
+            build/android-x86_64-template_debug/bin/*.so
+            android/build/outputs/aar/observe-android-plugin-release.aar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload full Android build artifacts
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v4
         with:
           name: observe-android-build
