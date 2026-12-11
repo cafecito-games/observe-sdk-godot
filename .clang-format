@@ -18,4 +18,21 @@ IncludeBlocks: Preserve
 SortIncludes: CaseSensitive
 PointerAlignment: Right
 ReferenceAlignment: Pointer
+---
+Language: ObjC
+BasedOnStyle: LLVM
+UseTab: Always
+IndentWidth: 4
+TabWidth: 4
+ColumnLimit: 100
+AccessModifierOffset: -4
+NamespaceIndentation: None
+BreakBeforeBraces: Attach
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+IncludeBlocks: Preserve
+SortIncludes: CaseSensitive
+PointerAlignment: Right
+ReferenceAlignment: Pointer
 ...

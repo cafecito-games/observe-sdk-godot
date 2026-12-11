@@ -1,0 +1,133 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include "core/observe_config.h"
+#include "core/observe_error.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace observe::transport {
+
+struct CategoryCount {
+	core::TelemetryCategory category = core::TelemetryCategory::Error;
+	uint64_t quantity = 1U;
+
+	[[nodiscard]] bool operator==(const CategoryCount &) const = default;
+};
+
+struct SpoolEntry {
+	std::string filename;
+	uint64_t sequence = 0U;
+	core::PriorityClass priority = core::PriorityClass::Standard;
+	std::string event_id;
+	std::size_t size_bytes = 0U;
+	std::vector<CategoryCount> categories;
+
+	[[nodiscard]] bool operator==(const SpoolEntry &) const = default;
+};
+
+struct SpoolConfig {
+	std::filesystem::path directory;
+	std::size_t max_spool_bytes = core::kDefaultMaxSpoolBytes;
+	std::size_t max_envelope_bytes = core::kDefaultMaxEnvelopeBytes;
+	std::size_t max_quarantine_bytes = 0U; // 0 derives a bounded default from max_spool_bytes.
+};
+
+struct SpoolPersistResult {
+	core::Status status;
+	SpoolEntry entry;
+	std::vector<SpoolEntry> evicted;
+	bool rejected_due_to_cap = false;
+};
+
+struct SpoolReconcileResult {
+	core::Status status;
+	std::vector<SpoolEntry> recovered;
+	std::vector<SpoolEntry> evicted;
+	uint64_t quarantined_count = 0U;
+	uint64_t orphan_temp_removed = 0U;
+};
+
+// Formats a canonical spool filename `<p>-<seq20>-<sanitized_id>.env`.
+[[nodiscard]] std::string format_spool_filename(core::PriorityClass priority, uint64_t sequence,
+												std::string_view event_id);
+
+// Strictly parses and validates a spool basename `<p>-<seq20>-<id>.env`.
+// Rejects path separators, parent traversal (`..`), embedded NUL, invalid priority digits,
+// non-20-digit sequences, and unsafe characters.
+[[nodiscard]] std::optional<SpoolEntry> parse_spool_filename(std::string_view filename);
+
+// Validates basic Observe envelope framing (JSON header line + at least one framed item with valid
+// length bounds) and optionally extracts category counts for client-report accounting.
+[[nodiscard]] bool
+validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max_envelope_bytes,
+							std::vector<CategoryCount> *categories_out = nullptr);
+
+// Priority-aware, bounded, crash-safe persistent spool backed by atomic file replacement.
+// Thread safety: all public methods are internally synchronized.
+class SpoolStore {
+public:
+	explicit SpoolStore(SpoolConfig config);
+
+	SpoolStore(const SpoolStore &) = delete;
+	SpoolStore &operator=(const SpoolStore &) = delete;
+
+	// Reconciles the spool directory on startup: deletes orphaned `.tmp-*` writes, quarantines
+	// corrupt/truncated/empty/oversized/traversal/symlink/duplicate entries, enforces the spool
+	// byte cap with priority protection, and returns valid entries ordered by priority then FIFO.
+	[[nodiscard]] SpoolReconcileResult reconcile();
+
+	// Atomically persists an encoded envelope before its first network attempt, enforcing
+	// `max_spool_bytes` by evicting oldest lower-or-equal-priority entries while protecting higher
+	// priority entries (`Crash > Error > Standard`).
+	[[nodiscard]] SpoolPersistResult persist(uint64_t sequence, core::PriorityClass priority,
+											 std::string_view event_id,
+											 std::span<const uint8_t> bytes,
+											 std::vector<CategoryCount> categories = {});
+
+	// Reads and validates a spooled envelope by basename without following symlinks.
+	[[nodiscard]] core::Status read_entry(const std::string &filename,
+										  std::vector<uint8_t> &bytes_out) const;
+
+	// Atomically removes a committed spool entry and syncs the spool directory.
+	[[nodiscard]] core::Status remove(const std::string &filename);
+
+	// Returns current active entries sorted by priority then FIFO sequence.
+	[[nodiscard]] std::vector<SpoolEntry> list_entries() const;
+
+	[[nodiscard]] std::size_t current_bytes() const noexcept;
+	[[nodiscard]] std::size_t entry_count() const noexcept;
+	[[nodiscard]] const std::filesystem::path &directory() const noexcept {
+		return config_.directory;
+	}
+	[[nodiscard]] std::filesystem::path quarantine_directory() const {
+		return config_.directory / "quarantine";
+	}
+
+private:
+	[[nodiscard]] std::size_t effective_quarantine_cap() const noexcept;
+	[[nodiscard]] bool sync_directory(const std::filesystem::path &dir) const noexcept;
+	void quarantine_regular_file_locked(const std::filesystem::path &source_path,
+										std::size_t file_size);
+	void enforce_quarantine_cap_locked(std::size_t incoming_bytes);
+	[[nodiscard]] core::Status unlink_entry_file_locked(const std::string &filename);
+
+	SpoolConfig config_;
+	mutable std::mutex mutex_;
+	std::map<std::string, SpoolEntry> entries_;
+	std::size_t current_bytes_ = 0U;
+};
+
+} // namespace observe::transport

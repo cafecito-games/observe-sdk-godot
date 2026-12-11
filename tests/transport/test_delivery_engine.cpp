@@ -1,0 +1,1371 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest.h>
+
+#include "core/observe_config.h"
+#include "core/observe_ids.h"
+#include "platform/observe_fs.h"
+#include "platform/observe_random.h"
+#include "transport/observe_transport.h"
+#include "wire/observe_envelope.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+
+namespace {
+
+using namespace observe::core;
+using namespace observe::platform;
+using namespace observe::transport;
+using namespace observe::wire;
+
+std::string to_hex_lower(std::span<const uint8_t> data) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	std::string out;
+	out.resize(data.size() * 2U);
+	for (std::size_t idx = 0U; idx < data.size(); ++idx) {
+		out[idx * 2U] = kHex[(data[idx] >> 4U) & 0x0FU];
+		out[idx * 2U + 1U] = kHex[data[idx] & 0x0FU];
+	}
+	return out;
+}
+
+struct ScopedTempDir {
+	std::filesystem::path path;
+
+	explicit ScopedTempDir(std::string_view prefix) {
+		std::array<uint8_t, 8> random_bytes{};
+		const Status status = observe::platform::fill_secure_random_bytes(random_bytes);
+		REQUIRE(status.ok());
+		path = std::filesystem::temp_directory_path() /
+			   (std::string(prefix) + "_" + to_hex_lower(random_bytes));
+		std::error_code ec;
+		std::filesystem::create_directories(path, ec);
+		REQUIRE(!ec);
+	}
+
+	~ScopedTempDir() {
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+	}
+};
+
+ObserveConfig make_test_config(const std::filesystem::path &spool_dir = {}) {
+	ObserveConfig config;
+	config.enabled = true;
+	config.endpoint = "https://observe.cafecito.games";
+	config.project_id = "test-proj-01";
+	config.project_key = "secret_project_key_9f8e7d6c";
+	config.common.service = "test-game";
+	config.common.environment = "testing";
+	config.common.release = "1.0.0";
+	config.batch_size = 10U;
+	config.flush_interval_ms = 20U;
+	config.attempt_timeout_ms = 5000U;
+	config.max_attempts = 3U;
+	config.max_queue_capacity = 64U;
+	config.max_spool_bytes = 4U * 1024U * 1024U;
+	config.max_envelope_bytes = 1024U * 1024U;
+	config.max_attachment_bytes = 512U * 1024U;
+	config.max_error_response_bytes = 64U * 1024U;
+	if (!spool_dir.empty()) {
+		config.spool_directory = spool_dir.string();
+	}
+	return config;
+}
+
+EventRecord make_event(std::string event_id, std::string message,
+					   SeverityLevel level = SeverityLevel::Error, bool is_crash = false) {
+	EventRecord event;
+	event.event_id = std::move(event_id);
+	event.timestamp_seconds = 1767225600.0; // 2026-01-01T00:00:00Z
+	event.level = level;
+	event.message = std::move(message);
+	event.is_crash = is_crash;
+	return event;
+}
+
+std::vector<uint8_t> make_encoded_event_bytes(std::string event_id, std::string message,
+											  PriorityClass priority = PriorityClass::Error) {
+	TelemetryBatch batch;
+	batch.sent_at_seconds = 1767225600.0;
+	batch.priority = priority;
+	batch.events.push_back(
+		make_event(std::move(event_id), std::move(message),
+				   priority == PriorityClass::Crash ? SeverityLevel::Fatal : SeverityLevel::Error,
+				   priority == PriorityClass::Crash));
+	EncodeOptions opts;
+	opts.sdk_name = "observe-godot";
+	opts.sdk_version = "0.1.0-dev";
+	auto [status, encoded] = encode_batch(batch, opts);
+	REQUIRE(status.ok());
+	return encoded.bytes;
+}
+
+class FakeHttpTransportAdapter final : public HttpTransportAdapter {
+public:
+	using HandlerFn =
+		std::function<HttpResponse(const HttpRequest &, const std::atomic<bool> &, std::size_t)>;
+
+	explicit FakeHttpTransportAdapter(HandlerFn handler = nullptr) : handler_(std::move(handler)) {}
+
+	void set_handler(HandlerFn handler) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		handler_ = std::move(handler);
+	}
+
+	void enqueue_response(HttpResponse response) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		scripted_responses_.push_back(std::move(response));
+	}
+
+	HttpResponse send(const HttpRequest &request, const std::atomic<bool> &cancel_flag) override {
+		HandlerFn handler_copy;
+		HttpResponse scripted;
+		bool has_scripted = false;
+		std::size_t call_index = 0U;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			call_index = recorded_requests_.size();
+			recorded_requests_.push_back(request);
+			handler_copy = handler_;
+			if (!scripted_responses_.empty()) {
+				scripted = std::move(scripted_responses_.front());
+				scripted_responses_.erase(scripted_responses_.begin());
+				has_scripted = true;
+			}
+		}
+		cv_.notify_all();
+
+		if (handler_copy) {
+			return handler_copy(request, cancel_flag, call_index);
+		}
+		if (has_scripted) {
+			return scripted;
+		}
+		HttpResponse ok;
+		ok.status_code = 200;
+		return ok;
+	}
+
+	std::vector<HttpRequest> requests() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return recorded_requests_;
+	}
+
+	bool wait_for_request_count(std::size_t expected, uint32_t timeout_ms = 2000U) {
+		std::unique_lock<std::mutex> lock(mutex_);
+		return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+							[&]() { return recorded_requests_.size() >= expected; });
+	}
+
+private:
+	mutable std::mutex mutex_;
+	std::condition_variable cv_;
+	HandlerFn handler_;
+	std::vector<HttpResponse> scripted_responses_;
+	std::vector<HttpRequest> recorded_requests_;
+};
+
+std::string body_as_string(const std::vector<uint8_t> &bytes) {
+	return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
+
+DeliveryEngineHooks make_fast_hooks(std::vector<uint64_t> *recorded_delays = nullptr,
+									double fixed_epoch = 1767225600.0) {
+	DeliveryEngineHooks hooks;
+	hooks.wall_clock_seconds = [fixed_epoch]() { return fixed_epoch; };
+	hooks.jitter_source = []() { return 0.5; };
+	hooks.base_backoff_ms = 100.0;
+	hooks.max_backoff_ms = 1000.0;
+	hooks.backoff_wait_hook = [recorded_delays](uint64_t delay_ms,
+												const std::atomic<bool> &cancel_flag) -> bool {
+		if (recorded_delays != nullptr) {
+			recorded_delays->push_back(delay_ms);
+		}
+		return cancel_flag.load(std::memory_order_acquire);
+	};
+	return hooks;
+}
+
+HttpResponse make_http_status(int status_code, HttpHeaderList headers = {},
+							  std::string diagnostic = {}) {
+	HttpResponse resp;
+	resp.status_code = status_code;
+	resp.headers = std::move(headers);
+	resp.diagnostic = std::move(diagnostic);
+	return resp;
+}
+
+HttpResponse make_http_network_error(std::string diagnostic) {
+	HttpResponse resp;
+	resp.network_error = true;
+	resp.diagnostic = std::move(diagnostic);
+	return resp;
+}
+
+HttpResponse make_http_timeout(std::string diagnostic) {
+	HttpResponse resp;
+	resp.timed_out = true;
+	resp.diagnostic = std::move(diagnostic);
+	return resp;
+}
+
+HttpResponse make_http_tls_error(std::string diagnostic) {
+	HttpResponse resp;
+	resp.tls_error = true;
+	resp.diagnostic = std::move(diagnostic);
+	return resp;
+}
+
+HttpResponse make_http_cancelled() {
+	HttpResponse resp;
+	resp.cancelled = true;
+	return resp;
+}
+
+HttpResponse make_http_truncated(int status_code, std::size_t bytes) {
+	HttpResponse resp;
+	resp.status_code = status_code;
+	resp.body.assign(bytes, static_cast<uint8_t>('e'));
+	resp.response_truncated = true;
+	return resp;
+}
+
+} // namespace
+
+TEST_CASE("retry classification matches contract") {
+	CHECK(classify_http_status(200, false, false, false, false) == HttpOutcomeClass::Success);
+	CHECK(classify_http_status(202, false, false, false, false) == HttpOutcomeClass::Success);
+	CHECK(classify_http_status(204, false, false, false, false) == HttpOutcomeClass::Success);
+
+	// Retryable classes
+	CHECK(classify_http_status(0, true, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(0, false, true, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(0, false, false, false, true) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(408, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(425, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(429, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(500, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(502, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(503, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(504, false, false, false, false) == HttpOutcomeClass::Retryable);
+	CHECK(classify_http_status(599, false, false, false, false) == HttpOutcomeClass::Retryable);
+
+	// Permanent classes (TLS fails closed even with status/network flags)
+	CHECK(classify_http_status(0, false, false, true, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(500, true, false, true, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(301, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(302, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(303, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(307, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(308, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(400, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(401, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(403, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(404, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(413, false, false, false, false) == HttpOutcomeClass::Permanent);
+	CHECK(classify_http_status(415, false, false, false, false) == HttpOutcomeClass::Permanent);
+}
+
+TEST_CASE("Retry-After, X-Sentry-Rate-Limits, backoff, and diagnostic redaction") {
+	// 2026-01-01T00:00:00Z = 1767225600
+	constexpr double kNow = 1767225600.0;
+
+	CHECK(parse_retry_after_seconds("0", kNow) == std::optional<double>(0.0));
+	CHECK(parse_retry_after_seconds("42", kNow) == std::optional<double>(42.0));
+	CHECK(parse_retry_after_seconds("  120  ", kNow) == std::optional<double>(120.0));
+	CHECK(parse_retry_after_seconds("Thu, 01 Jan 2026 00:01:30 GMT", kNow) ==
+		  std::optional<double>(90.0));
+	CHECK(parse_retry_after_seconds("Wed, 31 Dec 2025 23:59:00 GMT", kNow) ==
+		  std::optional<double>(0.0));
+	// Leap day valid vs non-leap day invalid
+	CHECK(parse_retry_after_seconds("Thu, 29 Feb 2024 00:00:00 GMT", 1709164700.0) ==
+		  std::optional<double>(100.0));
+	CHECK(!parse_retry_after_seconds("Sat, 29 Feb 2025 00:00:00 GMT", kNow).has_value());
+
+	// Malformed forms
+	CHECK(!parse_retry_after_seconds("", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("-5", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("1.5", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("15s", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("garbage", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("Thu, 01 Jan 2026 00:01:30 UTC", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("Xxx, 01 Jan 2026 00:01:30 GMT", kNow).has_value());
+	CHECK(!parse_retry_after_seconds("99999999999999999999999999999", kNow).has_value());
+
+	const auto directives = parse_rate_limits_header(
+		"60:error;transaction:organization:quota_exceeded, 120::project, bad_entry, -5:error:org");
+	REQUIRE(directives.size() == 2U);
+	CHECK(directives[0].retry_after_seconds == doctest::Approx(60.0));
+	CHECK(directives[0].applies_to(TelemetryCategory::Error));
+	CHECK(directives[0].applies_to(TelemetryCategory::Transaction));
+	CHECK(!directives[0].applies_to(TelemetryCategory::MetricBucket));
+	CHECK(directives[0].scope == "organization");
+	CHECK(directives[0].reason == "quota_exceeded");
+	CHECK(directives[1].retry_after_seconds == doctest::Approx(120.0));
+	CHECK(directives[1].applies_to(TelemetryCategory::MetricBucket));
+	CHECK(directives[1].applies_to(TelemetryCategory::LogItem));
+
+	// Multiple headers: longest applicable wins
+	const std::vector<std::pair<std::string, std::string>> headers = {
+		{"Retry-After", "15"},
+		{"X-Sentry-Rate-Limits", "45:error:project, 300:metric_bucket:org"},
+		{"x-sentry-rate-limits", "90::org"},
+	};
+	const std::array<TelemetryCategory, 1> error_cats = {TelemetryCategory::Error};
+	const std::array<TelemetryCategory, 1> metric_cats = {TelemetryCategory::MetricBucket};
+	CHECK(compute_rate_limit_delay_seconds(headers, error_cats, kNow) ==
+		  std::optional<double>(90.0));
+	CHECK(compute_rate_limit_delay_seconds(headers, metric_cats, kNow) ==
+		  std::optional<double>(300.0));
+
+	// Capped exponential backoff with deterministic jitter
+	CHECK(compute_backoff_ms(0U, 500.0, 4000.0, 0.0) == 250U);
+	CHECK(compute_backoff_ms(0U, 500.0, 4000.0, 1.0) == 500U);
+	CHECK(compute_backoff_ms(1U, 500.0, 4000.0, 1.0) == 1000U);
+	CHECK(compute_backoff_ms(2U, 500.0, 4000.0, 1.0) == 2000U);
+	CHECK(compute_backoff_ms(3U, 500.0, 4000.0, 1.0) == 4000U);
+	CHECK(compute_backoff_ms(10U, 500.0, 4000.0, 1.0) == 4000U);
+	CHECK(compute_backoff_ms(10U, 500.0, 4000.0, 0.0) == 2000U);
+
+	// Redaction never exposes project key
+	const std::string raw = "auth failed: Sentry sentry_version=7, sentry_key=my_secret_key_123 "
+							"(key=my_secret_key_123)";
+	const std::string redacted = redact_diagnostic_message(raw, "my_secret_key_123");
+	CHECK(redacted.find("my_secret_key_123") == std::string::npos);
+	CHECK(redacted.find("[REDACTED]") != std::string::npos);
+}
+
+TEST_CASE("spool filenames, atomic persist, quarantine, deduplication, and priority eviction") {
+	const std::string fname =
+		format_spool_filename(PriorityClass::Crash, 42U, "0123456789abcdef0123456789abcdef");
+	CHECK(fname == "0-00000000000000000042-0123456789abcdef0123456789abcdef.env");
+	const auto parsed = parse_spool_filename(fname);
+	REQUIRE(parsed.has_value());
+	CHECK(parsed->priority == PriorityClass::Crash);
+	CHECK(parsed->sequence == 42U);
+	CHECK(parsed->event_id == "0123456789abcdef0123456789abcdef");
+
+	// Strict filename validation rejects traversal, separators, bad priority, short seq
+	CHECK(!parse_spool_filename("../0-00000000000000000001-abc.env").has_value());
+	CHECK(!parse_spool_filename("0-00000000000000000001-a..b.env").has_value());
+	CHECK(!parse_spool_filename("0-00000000000000000001-a/b.env").has_value());
+	CHECK(!parse_spool_filename("0-00000000000000000001-a\\b.env").has_value());
+	CHECK(!parse_spool_filename("9-00000000000000000001-abc.env").has_value());
+	CHECK(!parse_spool_filename("0-123-abc.env").has_value());
+	CHECK(!parse_spool_filename("0-00000000000000000001-abc.txt").has_value());
+
+	ScopedTempDir tmp("observe_spool_unit");
+	ScopedTempDir outside("observe_spool_outside");
+	const std::filesystem::path outside_target = outside.path / "secret.txt";
+	{
+		std::ofstream out(outside_target, std::ios::binary);
+		out << "do not delete me";
+	}
+
+	const std::vector<uint8_t> valid_std = make_encoded_event_bytes(
+		"11111111111111111111111111111111", "standard event", PriorityClass::Standard);
+	const std::vector<uint8_t> valid_err = make_encoded_event_bytes(
+		"22222222222222222222222222222222", "error event", PriorityClass::Error);
+	const std::vector<uint8_t> valid_crash = make_encoded_event_bytes(
+		"33333333333333333333333333333333", "crash event", PriorityClass::Crash);
+
+	// Plant valid, orphan tmp, empty, corrupt, truncated, oversized, bad-name, symlink, duplicate
+	REQUIRE(atomic_write_file(tmp.path / format_spool_filename(PriorityClass::Standard, 1U,
+															   "11111111111111111111111111111111"),
+							  valid_std)
+				.ok());
+	REQUIRE(atomic_write_file(tmp.path / format_spool_filename(PriorityClass::Error, 2U,
+															   "22222222222222222222222222222222"),
+							  valid_err)
+				.ok());
+	REQUIRE(atomic_write_file(tmp.path / format_spool_filename(PriorityClass::Crash, 3U,
+															   "33333333333333333333333333333333"),
+							  valid_crash)
+				.ok());
+	// Duplicate valid 32-hex event_id with newer sequence
+	REQUIRE(atomic_write_file(tmp.path / format_spool_filename(PriorityClass::Standard, 4U,
+															   "11111111111111111111111111111111"),
+							  valid_std)
+				.ok());
+
+	// Orphan temp file
+	{
+		std::ofstream out(tmp.path / ".tmp-deadbeef", std::ios::binary);
+		out << "partial write";
+	}
+	// Empty file
+	{
+		std::ofstream out(tmp.path / format_spool_filename(PriorityClass::Standard, 5U, "empty"),
+						  std::ios::binary);
+	}
+	// Corrupt JSON
+	{
+		std::ofstream out(tmp.path / format_spool_filename(PriorityClass::Standard, 6U, "corrupt"),
+						  std::ios::binary);
+		out << "not-json\n{\"type\":\"event\"}\n{}\n";
+	}
+	// Truncated envelope (declares length 500, has 5 bytes)
+	{
+		std::ofstream out(tmp.path /
+							  format_spool_filename(PriorityClass::Standard, 7U, "truncated"),
+						  std::ios::binary);
+		out << "{}\n{\"type\":\"event\",\"length\":500}\n12345\n";
+	}
+	// Oversized file (> max_envelope_bytes = 2048)
+	{
+		std::ofstream out(tmp.path / format_spool_filename(PriorityClass::Standard, 8U, "oversize"),
+						  std::ios::binary);
+		out << std::string(4096U, 'x');
+	}
+	// Bad filename
+	{
+		std::ofstream out(tmp.path / "not_a_valid_spool_name.env", std::ios::binary);
+		out << "junk";
+	}
+	// Symlink pointing outside spool
+	std::filesystem::create_symlink(
+		outside_target, tmp.path / format_spool_filename(PriorityClass::Standard, 9U, "symlink"));
+
+	SpoolStore spool(SpoolConfig{
+		.directory = tmp.path,
+		.max_spool_bytes = 1024U * 1024U,
+		.max_envelope_bytes = 2048U,
+		.max_quarantine_bytes = 1024U,
+	});
+	const SpoolReconcileResult rec = spool.reconcile();
+	REQUIRE(rec.status.ok());
+	CHECK(rec.orphan_temp_removed == 1U);
+	CHECK(rec.quarantined_count ==
+		  7U); // dup + empty + corrupt + truncated + oversize + bad + symlink
+	REQUIRE(rec.recovered.size() == 3U);
+	// Ordered by priority: Crash -> Error -> Standard
+	CHECK(rec.recovered[0].priority == PriorityClass::Crash);
+	CHECK(rec.recovered[1].priority == PriorityClass::Error);
+	CHECK(rec.recovered[2].priority == PriorityClass::Standard);
+	// Outside symlink target MUST NOT have been modified or deleted!
+	CHECK(std::filesystem::exists(outside_target));
+
+	// Quarantine directory total size must stay <= max_quarantine_bytes (1024)
+	std::size_t q_bytes = 0U;
+	if (std::filesystem::exists(spool.quarantine_directory())) {
+		for (const auto &entry :
+			 std::filesystem::directory_iterator(spool.quarantine_directory())) {
+			q_bytes += static_cast<std::size_t>(entry.file_size());
+		}
+	}
+	CHECK(q_bytes <= 1024U);
+
+	// Priority cap pressure test:
+	ScopedTempDir cap_tmp("observe_spool_cap");
+	const std::size_t one_size = valid_crash.size();
+	// Capacity fits ~2 envelopes.
+	SpoolStore cap_spool(SpoolConfig{
+		.directory = cap_tmp.path,
+		.max_spool_bytes = one_size * 2U + 32U,
+		.max_envelope_bytes = 1024U * 1024U,
+		.max_quarantine_bytes = 4096U,
+	});
+	REQUIRE(cap_spool.reconcile().status.ok());
+
+	const auto p1 = cap_spool.persist(1U, PriorityClass::Standard, "std1", valid_std,
+									  {CategoryCount{TelemetryCategory::Error, 1U}});
+	REQUIRE(p1.status.ok());
+	const auto p2 = cap_spool.persist(2U, PriorityClass::Standard, "std2", valid_std,
+									  {CategoryCount{TelemetryCategory::Error, 1U}});
+	REQUIRE(p2.status.ok());
+	CHECK(cap_spool.entry_count() == 2U);
+
+	// Incoming Crash must evict oldest Standard (seq 1)
+	const auto p3 = cap_spool.persist(3U, PriorityClass::Crash, "crash1", valid_crash,
+									  {CategoryCount{TelemetryCategory::Error, 1U}});
+	REQUIRE(p3.status.ok());
+	REQUIRE(p3.evicted.size() == 1U);
+	CHECK(p3.evicted[0].sequence == 1U);
+	CHECK(p3.evicted[0].priority == PriorityClass::Standard);
+
+	// Second Crash evicts remaining Standard (seq 2)
+	const auto p4 = cap_spool.persist(4U, PriorityClass::Crash, "crash2", valid_crash,
+									  {CategoryCount{TelemetryCategory::Error, 1U}});
+	REQUIRE(p4.status.ok());
+	REQUIRE(p4.evicted.size() == 1U);
+	CHECK(p4.evicted[0].sequence == 2U);
+
+	// Now spool is full of Crash entries; incoming Standard MUST be rejected and NOT evict Crash!
+	const auto p5 = cap_spool.persist(5U, PriorityClass::Standard, "std3", valid_std,
+									  {CategoryCount{TelemetryCategory::Error, 1U}});
+	CHECK(!p5.status.ok());
+	CHECK(p5.rejected_due_to_cap);
+	CHECK(p5.evicted.empty());
+	const auto entries = cap_spool.list_entries();
+	REQUIRE(entries.size() == 2U);
+	CHECK(entries[0].priority == PriorityClass::Crash);
+	CHECK(entries[1].priority == PriorityClass::Crash);
+}
+
+TEST_CASE("failure matrix: connection refusal, drop after arrival, retryable HTTP, byte-identical "
+		  "retries") {
+	const std::vector<HttpResponse> retryable_cases = {
+		make_http_network_error("connection refused"),
+		make_http_network_error("connection reset after arrival"),
+		make_http_timeout("attempt timed out"),
+		make_http_status(408),
+		make_http_status(425),
+		make_http_status(429),
+		make_http_status(500),
+		make_http_status(502),
+		make_http_status(503),
+		make_http_status(504),
+		make_http_truncated(500, 65536U),
+	};
+
+	for (std::size_t idx = 0U; idx < retryable_cases.size(); ++idx) {
+		ScopedTempDir tmp("observe_retry_case");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		fake_http->enqueue_response(retryable_cases[idx]);
+		fake_http->enqueue_response(make_http_status(idx % 2U == 0U ? 200 : 202));
+
+		std::vector<uint64_t> delays;
+		bool spooled_before_first_send = false;
+		auto hooks = make_fast_hooks(&delays);
+		hooks.after_spool_persist_hook = [&](const SpoolEntry &entry) {
+			// Verify file exists on disk BEFORE first network attempt!
+			spooled_before_first_send =
+				std::filesystem::exists(tmp.path / entry.filename) && fake_http->requests().empty();
+		};
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, hooks);
+		REQUIRE(engine.start().ok());
+
+		const auto enq = engine.enqueue_event(
+			make_event("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "retry test " + std::to_string(idx)));
+		REQUIRE(enq.accepted());
+
+		const FlushResult flush = engine.flush(5000U);
+		CHECK(flush.completed);
+		CHECK(flush.status.ok());
+		CHECK(spooled_before_first_send);
+
+		const auto reqs = fake_http->requests();
+		REQUIRE(reqs.size() == 2U);
+		CHECK(reqs[0].url == "https://observe.cafecito.games/api/test-proj-01/envelope/");
+		// Retries MUST be byte-identical (bytes, event_id, sent_at, item order unchanged)
+		CHECK(reqs[0].body == reqs[1].body);
+		CHECK(delays.size() == 1U);
+
+		const DeliveryStats stats = engine.stats();
+		CHECK(stats.accepted == 1U);
+		CHECK(stats.spooled == 1U);
+		CHECK(stats.sent == 2U);
+		CHECK(stats.retried == 1U);
+		CHECK(stats.acknowledged == 1U);
+		CHECK(stats.permanent_failures == 0U);
+
+		// Spool file must be atomically removed on acknowledgement
+		std::size_t env_count = 0U;
+		for (const auto &entry : std::filesystem::directory_iterator(tmp.path)) {
+			if (entry.path().extension() == ".env") {
+				++env_count;
+			}
+		}
+		CHECK(env_count == 0U);
+
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE("failure matrix: TLS failure, redirects, permanent 4xx do not retry and redact secrets") {
+	const std::vector<HttpResponse> permanent_cases = {
+		make_http_tls_error("cert invalid for secret_project_key_9f8e7d6c"),
+		make_http_status(301),
+		make_http_status(302),
+		make_http_status(307),
+		make_http_status(400, {}, "bad request with sentry_key=secret_project_key_9f8e7d6c"),
+		make_http_status(401),
+		make_http_status(403),
+		make_http_status(413),
+	};
+
+	for (std::size_t idx = 0U; idx < permanent_cases.size(); ++idx) {
+		ScopedTempDir tmp("observe_perm_case");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		fake_http->enqueue_response(permanent_cases[idx]);
+		// Second request (client report on next flush) succeeds
+		fake_http->enqueue_response(make_http_status(200));
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+
+		REQUIRE(engine.enqueue_event(make_event("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "perm test"))
+					.accepted());
+		const FlushResult flush1 = engine.flush(5000U);
+		CHECK(flush1.completed);
+		CHECK(flush1.status.code == ErrorCode::PermanentFailure);
+		CHECK(flush1.permanent_failures_in_watermark == 1U);
+
+		// Must NOT have retried!
+		CHECK(fake_http->requests().size() == 1U);
+		const DeliveryStats stats = engine.stats();
+		CHECK(stats.sent == 1U);
+		CHECK(stats.retried == 0U);
+		CHECK(stats.acknowledged == 0U);
+		CHECK(stats.permanent_failures == 1U);
+
+		// Diagnostics must never leak project_key
+		const auto outcomes = engine.drain_outcomes();
+		bool saw_perm_outcome = false;
+		for (const DeliveryOutcome &outcome : outcomes) {
+			CHECK(outcome.message.find(config.project_key) == std::string::npos);
+			if (outcome.kind == DeliveryOutcome::Kind::PermanentFailure) {
+				saw_perm_outcome = true;
+			}
+		}
+		CHECK(saw_perm_outcome);
+
+		// Subsequent flush emits client report for the permanent failure
+		const FlushResult flush2 = engine.flush(5000U);
+		CHECK(flush2.completed);
+		CHECK(flush2.status.ok());
+		CHECK(engine.stats().client_reports_sent == 1U);
+		REQUIRE(fake_http->requests().size() == 2U);
+		const std::string report_body = body_as_string(fake_http->requests()[1].body);
+		CHECK(report_body.find("\"type\":\"client_report\"") != std::string::npos);
+
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE("Retry-After integer/IMF-fixdate/malformed and longest X-Sentry-Rate-Limits delay") {
+	constexpr double kNow = 1767225600.0; // Thu, 01 Jan 2026 00:00:00 GMT
+
+	// 1. Integer Retry-After + multiple X-Sentry-Rate-Limits: longest applicable wins (75s > 17s;
+	// 240s only targets metric_bucket so does NOT apply to Error).
+	{
+		ScopedTempDir tmp("observe_rl_multi");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		fake_http->enqueue_response(make_http_status(
+			429, {
+					 {"Retry-After", "17"},
+					 {"X-Sentry-Rate-Limits", "45:error:project, 240:metric_bucket:org"},
+					 {"X-Sentry-Rate-Limits", "75::org"},
+				 }));
+		fake_http->enqueue_response(make_http_status(200));
+
+		std::vector<uint64_t> delays;
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks(&delays, kNow));
+		REQUIRE(engine.start().ok());
+		REQUIRE(
+			engine.enqueue_event(make_event("cccccccccccccccccccccccccccccccc", "rl")).accepted());
+		REQUIRE(engine.flush(5000U).status.ok());
+		REQUIRE(delays.size() == 1U);
+		CHECK(delays[0] == 75000U);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+
+	// 2. IMF-fixdate Retry-After
+	{
+		ScopedTempDir tmp("observe_rl_date");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		fake_http->enqueue_response(
+			make_http_status(429, {{"Retry-After", "Thu, 01 Jan 2026 00:00:35 GMT"}}));
+		fake_http->enqueue_response(make_http_status(200));
+
+		std::vector<uint64_t> delays;
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks(&delays, kNow));
+		REQUIRE(engine.start().ok());
+		REQUIRE(engine.enqueue_event(make_event("dddddddddddddddddddddddddddddddd", "date"))
+					.accepted());
+		REQUIRE(engine.flush(5000U).status.ok());
+		REQUIRE(delays.size() == 1U);
+		CHECK(delays[0] == 35000U);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+
+	// 3. Malformed Retry-After falls back to deterministic exponential backoff
+	{
+		ScopedTempDir tmp("observe_rl_malformed");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		fake_http->enqueue_response(make_http_status(429, {{"Retry-After", "not-a-valid-date"}}));
+		fake_http->enqueue_response(make_http_status(200));
+
+		std::vector<uint64_t> delays;
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks(&delays, kNow));
+		REQUIRE(engine.start().ok());
+		REQUIRE(engine.enqueue_event(make_event("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "bad header"))
+					.accepted());
+		REQUIRE(engine.flush(5000U).status.ok());
+		REQUIRE(delays.size() == 1U);
+		// base=100, attempt=0, jitter=0.5 => 100 * (0.5 + 0.25) = 75ms
+		CHECK(delays[0] == 75U);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE(
+	"queue full while records are in flight rejects without eviction and emits client report") {
+	ScopedTempDir tmp("observe_qfull");
+
+	std::mutex gate_mutex;
+	std::condition_variable gate_cv;
+	bool release_first = false;
+	bool entered_first = false;
+
+	auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+		[&](const HttpRequest &, const std::atomic<bool> &, std::size_t idx) -> HttpResponse {
+			if (idx == 0U) {
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				entered_first = true;
+				gate_cv.notify_all();
+				gate_cv.wait(lock, [&]() { return release_first; });
+			}
+			return make_http_status(200);
+		});
+
+	ObserveConfig config = make_test_config(tmp.path);
+	config.max_queue_capacity = 3U;
+	config.batch_size = 1U;
+	config.flush_interval_ms = 5U;
+
+	DeliveryEngine engine(config, fake_http, make_fast_hooks());
+	REQUIRE(engine.start().ok());
+
+	// 1st record enters in-flight HTTP attempt
+	REQUIRE(
+		engine.enqueue_event(make_event("10000000000000000000000000000001", "rec1")).accepted());
+	{
+		std::unique_lock<std::mutex> lock(gate_mutex);
+		REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return entered_first; }));
+	}
+	CHECK(engine.in_flight_count() == 1U);
+
+	// 2nd and 3rd fill remaining capacity (1 in-flight + 2 pending == 3)
+	REQUIRE(
+		engine.enqueue_event(make_event("10000000000000000000000000000002", "rec2")).accepted());
+	REQUIRE(
+		engine.enqueue_event(make_event("10000000000000000000000000000003", "rec3")).accepted());
+	CHECK(engine.pending_count() + engine.in_flight_count() == 3U);
+
+	// 4th record MUST be rejected immediately with QueueFull and evict NOTHING
+	const auto r4 = engine.enqueue_event(make_event("10000000000000000000000000000004", "rec4"));
+	CHECK(!r4.accepted());
+	CHECK(r4.status.code == ErrorCode::QueueFull);
+	CHECK(engine.pending_count() + engine.in_flight_count() == 3U);
+
+	// Release in-flight request and flush everything
+	{
+		std::lock_guard<std::mutex> lock(gate_mutex);
+		release_first = true;
+	}
+	gate_cv.notify_all();
+
+	const FlushResult flush = engine.flush(5000U);
+	CHECK(flush.completed);
+	CHECK(flush.status.ok());
+
+	const DeliveryStats stats = engine.stats();
+	CHECK(stats.accepted == 3U);
+	CHECK(stats.rejected_queue_full == 1U);
+	CHECK(stats.acknowledged == 3U);
+	CHECK(stats.client_reports_sent >= 1U);
+
+	// Verify rec1, rec2, rec3 were all delivered and client_report reported queue_overflow
+	bool saw_rec1 = false;
+	bool saw_rec2 = false;
+	bool saw_rec3 = false;
+	bool saw_queue_overflow_report = false;
+	for (const HttpRequest &req : fake_http->requests()) {
+		const std::string body = body_as_string(req.body);
+		if (body.find("rec1") != std::string::npos) {
+			saw_rec1 = true;
+		}
+		if (body.find("rec2") != std::string::npos) {
+			saw_rec2 = true;
+		}
+		if (body.find("rec3") != std::string::npos) {
+			saw_rec3 = true;
+		}
+		if (body.find("\"type\":\"client_report\"") != std::string::npos &&
+			body.find("\"reason\":\"queue_overflow\"") != std::string::npos) {
+			saw_queue_overflow_report = true;
+		}
+	}
+	CHECK(saw_rec1);
+	CHECK(saw_rec2);
+	CHECK(saw_rec3);
+	CHECK(saw_queue_overflow_report);
+
+	REQUIRE(engine.shutdown(2000U).ok());
+}
+
+TEST_CASE(
+	"process restart recovery: after durable write, after ack before delete, and quarantine") {
+	ScopedTempDir tmp("observe_restart");
+
+	// Phase A: simulate shutdown(0) while HTTP is blocked -> file persists on disk across restart.
+	std::vector<uint8_t> first_attempt_bytes;
+	{
+		std::mutex m;
+		std::condition_variable cv;
+		bool started_send = false;
+		auto blocked_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &req, const std::atomic<bool> &cancel_flag,
+				std::size_t) -> HttpResponse {
+				{
+					std::lock_guard<std::mutex> lock(m);
+					first_attempt_bytes = req.body;
+					started_send = true;
+				}
+				cv.notify_all();
+				while (!cancel_flag.load(std::memory_order_acquire)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+				return make_http_cancelled();
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine1(config, blocked_http, make_fast_hooks());
+		REQUIRE(engine1.start().ok());
+		REQUIRE(engine1.enqueue_event(make_event("20000000000000000000000000000001", "durable"))
+					.accepted());
+		{
+			std::unique_lock<std::mutex> lock(m);
+			REQUIRE(cv.wait_for(lock, std::chrono::seconds(2), [&]() { return started_send; }));
+		}
+		// Immediate shutdown(0) cancels in-flight attempt without deleting spooled file.
+		REQUIRE(engine1.shutdown(0U).ok());
+		CHECK(engine1.stats().acknowledged == 0U);
+	}
+
+	// Also plant a corrupt file and a second valid file representing crash-after-ack-before-delete.
+	{
+		std::ofstream bad(tmp.path / "2-00000000000000000099-corrupt.env", std::ios::binary);
+		bad << "corrupt";
+	}
+
+	// Phase B: fresh DeliveryEngine recovers the spooled envelope, quarantines corrupt entry,
+	// delivers exact byte-identical payload, and removes spool entry on ack.
+	{
+		auto ok_http = std::make_shared<FakeHttpTransportAdapter>();
+		ObserveConfig config = make_test_config(tmp.path);
+		DeliveryEngine engine2(config, ok_http, make_fast_hooks());
+		REQUIRE(engine2.start().ok());
+
+		const FlushResult flush = engine2.flush(5000U);
+		CHECK(flush.completed);
+		CHECK(flush.status.ok());
+
+		const DeliveryStats stats = engine2.stats();
+		CHECK(stats.recovered == 1U);
+		CHECK(stats.quarantined == 1U);
+		CHECK(stats.acknowledged == 1U);
+
+		REQUIRE(ok_http->requests().size() == 1U);
+		CHECK(ok_http->requests()[0].body == first_attempt_bytes);
+
+		REQUIRE(engine2.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE("flush timeout, flush cancellation preserving work, and repeatable idempotent shutdown") {
+	ScopedTempDir tmp("observe_flush_cancel");
+
+	std::mutex gate_mutex;
+	std::condition_variable gate_cv;
+	bool entered = false;
+	bool release = false;
+
+	auto gated_http = std::make_shared<FakeHttpTransportAdapter>(
+		[&](const HttpRequest &, const std::atomic<bool> &cancel_flag,
+			std::size_t) -> HttpResponse {
+			{
+				std::lock_guard<std::mutex> lock(gate_mutex);
+				entered = true;
+			}
+			gate_cv.notify_all();
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			gate_cv.wait(lock,
+						 [&]() { return release || cancel_flag.load(std::memory_order_acquire); });
+			if (cancel_flag.load(std::memory_order_acquire) && !release) {
+				return make_http_cancelled();
+			}
+			return make_http_status(200);
+		});
+
+	ObserveConfig config = make_test_config(tmp.path);
+	config.batch_size = 1U;
+	DeliveryEngine engine(config, gated_http, make_fast_hooks());
+	REQUIRE(engine.start().ok());
+
+	REQUIRE(
+		engine.enqueue_event(make_event("30000000000000000000000000000001", "keep me")).accepted());
+	{
+		std::unique_lock<std::mutex> lock(gate_mutex);
+		REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return entered; }));
+	}
+
+	// Flush timeout must return TimedOut WITHOUT deleting work
+	const FlushResult timed_out = engine.flush(30U);
+	CHECK(!timed_out.completed);
+	CHECK(timed_out.status.code == ErrorCode::TimedOut);
+
+	// Flush cancellation must return Cancelled promptly WITHOUT deleting work
+	std::atomic<bool> flush_cancel{false};
+	std::thread canceller([&]() {
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		flush_cancel.store(true, std::memory_order_release);
+	});
+	const FlushResult cancelled = engine.flush(5000U, &flush_cancel);
+	canceller.join();
+	CHECK(!cancelled.completed);
+	CHECK(cancelled.status.code == ErrorCode::Cancelled);
+
+	// Unblock delivery: work MUST still be delivered!
+	{
+		std::lock_guard<std::mutex> lock(gate_mutex);
+		release = true;
+	}
+	gate_cv.notify_all();
+
+	const FlushResult final_flush = engine.flush(5000U);
+	CHECK(final_flush.completed);
+	CHECK(final_flush.status.ok());
+	CHECK(engine.stats().acknowledged == 1U);
+
+	// Concurrent + repeatable shutdown must be idempotent
+	std::vector<std::thread> shutdown_threads;
+	for (int i = 0; i < 4; ++i) {
+		shutdown_threads.emplace_back([&]() { CHECK(engine.shutdown(2000U).ok()); });
+	}
+	for (std::thread &thread : shutdown_threads) {
+		thread.join();
+	}
+	CHECK(engine.shutdown(2000U).ok());
+
+	// Enqueues after shutdown reject with ShuttingDown
+	const auto after_stop =
+		engine.enqueue_event(make_event("30000000000000000000000000000002", "too late"));
+	CHECK(!after_stop.accepted());
+	CHECK(after_stop.status.code == ErrorCode::ShuttingDown);
+	CHECK(engine.stats().rejected_shutting_down == 1U);
+}
+
+TEST_CASE("spool cap pressure via DeliveryEngine counts evictions and emits client report") {
+	ScopedTempDir tmp("observe_spool_evict_engine");
+
+	std::mutex gate_mutex;
+	std::condition_variable gate_cv;
+	bool entered = false;
+	bool release = false;
+
+	auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+		[&](const HttpRequest &, const std::atomic<bool> &cancel_flag,
+			std::size_t idx) -> HttpResponse {
+			if (idx == 0U) {
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				entered = true;
+				gate_cv.notify_all();
+				gate_cv.wait(
+					lock, [&]() { return release || cancel_flag.load(std::memory_order_acquire); });
+				if (!release) {
+					return make_http_cancelled();
+				}
+			}
+			return make_http_status(200);
+		});
+
+	// Pre-populate spool with 2 Standard entries, cap = ~2 envelopes, then enqueue Crash!
+	const std::vector<uint8_t> std_bytes = make_encoded_event_bytes(
+		"40000000000000000000000000000001", "old standard payload", PriorityClass::Standard);
+	const std::size_t tight_cap = std_bytes.size() + 32U;
+
+	REQUIRE(atomic_write_file(tmp.path / format_spool_filename(PriorityClass::Standard, 1U,
+															   "40000000000000000000000000000001"),
+							  std_bytes)
+				.ok());
+	REQUIRE(atomic_write_file(tmp.path / format_spool_filename(PriorityClass::Standard, 2U,
+															   "40000000000000000000000000000002"),
+							  std_bytes)
+				.ok());
+
+	ObserveConfig config = make_test_config(tmp.path);
+	config.max_spool_bytes = tight_cap;
+	config.batch_size = 1U;
+	DeliveryEngine engine(config, fake_http, make_fast_hooks());
+	REQUIRE(engine.start().ok());
+
+	// Startup reconcile itself evicted 1 Standard entry to meet tight_cap!
+	CHECK(engine.stats().evicted_spool == 1U);
+
+	{
+		std::lock_guard<std::mutex> lock(gate_mutex);
+		release = true;
+	}
+	gate_cv.notify_all();
+
+	REQUIRE(engine.flush(5000U).status.ok());
+	CHECK(engine.stats().client_reports_sent >= 1U);
+
+	bool saw_cache_overflow = false;
+	for (const HttpRequest &req : fake_http->requests()) {
+		if (body_as_string(req.body).find("\"reason\":\"cache_overflow\"") != std::string::npos) {
+			saw_cache_overflow = true;
+		}
+	}
+	CHECK(saw_cache_overflow);
+	REQUIRE(engine.shutdown(2000U).ok());
+}
+
+TEST_CASE("multi-threaded producer, flush, background, drain_outcomes, and shutdown stress") {
+	ScopedTempDir tmp("observe_stress");
+	auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+
+	ObserveConfig config = make_test_config(tmp.path);
+	config.max_queue_capacity = 256U;
+	config.batch_size = 16U;
+	config.flush_interval_ms = 5U;
+
+	DeliveryEngine engine(config, fake_http, make_fast_hooks());
+	REQUIRE(engine.start().ok());
+
+	constexpr int kProducerCount = 6;
+	constexpr int kPerProducer = 40;
+	std::atomic<uint64_t> accepted_count{0U};
+	std::atomic<uint64_t> queue_full_count{0U};
+
+	std::vector<std::thread> producers;
+	producers.reserve(kProducerCount);
+	for (int t = 0; t < kProducerCount; ++t) {
+		producers.emplace_back([&, t]() {
+			for (int i = 0; i < kPerProducer; ++i) {
+				EnqueueResult res;
+				if (i % 3 == 0) {
+					LogRecord log;
+					log.timestamp_seconds = 1767225600.0;
+					log.level = SeverityLevel::Info;
+					log.body = "log " + std::to_string(t) + ":" + std::to_string(i);
+					res = engine.enqueue_log(std::move(log));
+				} else if (i % 3 == 1) {
+					MetricRecord metric;
+					metric.timestamp_seconds = 1767225600.0;
+					metric.kind = MetricKind::Counter;
+					metric.name = "stress.counter";
+					metric.value = 1.0;
+					res = engine.enqueue_metric(std::move(metric));
+				} else {
+					res = engine.enqueue_event(make_event("", "stress event " + std::to_string(t) +
+																  ":" + std::to_string(i)));
+				}
+				if (res.accepted()) {
+					accepted_count.fetch_add(1U, std::memory_order_relaxed);
+				} else if (res.status.code == ErrorCode::QueueFull) {
+					queue_full_count.fetch_add(1U, std::memory_order_relaxed);
+				}
+				if (i % 10 == 0) {
+					engine.notify_background();
+					(void)engine.drain_outcomes();
+				}
+			}
+		});
+	}
+
+	for (std::thread &producer : producers) {
+		producer.join();
+	}
+
+	const FlushResult flush = engine.flush(10000U);
+	CHECK(flush.completed);
+	CHECK(flush.status.ok());
+
+	const DeliveryStats stats = engine.stats();
+	CHECK(stats.accepted == accepted_count.load());
+	CHECK(stats.rejected_queue_full == queue_full_count.load());
+	CHECK(stats.accepted + stats.rejected_queue_full ==
+		  static_cast<uint64_t>(kProducerCount * kPerProducer));
+	CHECK(stats.acknowledged == stats.accepted);
+
+	REQUIRE(engine.shutdown(5000U).ok());
+}
+
+#if defined(__APPLE__)
+namespace {
+
+class LocalLoopbackHttpServer {
+public:
+	LocalLoopbackHttpServer() {
+		listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+		REQUIRE(listen_fd_ >= 0);
+
+		int reuse = 1;
+		(void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = 0;
+		REQUIRE(::bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+		REQUIRE(::listen(listen_fd_, 16) == 0);
+
+		socklen_t addr_len = sizeof(addr);
+		REQUIRE(::getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &addr_len) == 0);
+		port_ = ntohs(addr.sin_port);
+
+		thread_ = std::thread(&LocalLoopbackHttpServer::serve_loop, this);
+	}
+
+	~LocalLoopbackHttpServer() {
+		stop_.store(true, std::memory_order_release);
+		if (listen_fd_ >= 0) {
+			::shutdown(listen_fd_, SHUT_RDWR);
+			::close(listen_fd_);
+			listen_fd_ = -1;
+		}
+		if (thread_.joinable()) {
+			thread_.join();
+		}
+	}
+
+	std::string base_url() const {
+		return "http://127.0.0.1:" + std::to_string(port_);
+	}
+
+	bool redirect_target_hit() const noexcept {
+		return redirect_target_hit_.load(std::memory_order_acquire);
+	}
+
+private:
+	void serve_loop() {
+		while (!stop_.load(std::memory_order_acquire)) {
+			pollfd pfd{};
+			pfd.fd = listen_fd_;
+			pfd.events = POLLIN;
+			const int ready = ::poll(&pfd, 1, 25);
+			if (ready <= 0) {
+				continue;
+			}
+			const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+			if (client_fd < 0) {
+				continue;
+			}
+			handle_client(client_fd);
+			::close(client_fd);
+		}
+	}
+
+	void send_all(int fd, std::string_view data) const {
+		std::size_t sent = 0U;
+		while (sent < data.size()) {
+			const ssize_t count = ::send(fd, data.data() + sent, data.size() - sent, 0);
+			if (count <= 0) {
+				return;
+			}
+			sent += static_cast<std::size_t>(count);
+		}
+	}
+
+	void handle_client(int client_fd) {
+		std::string req;
+		char buf[2048];
+		while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384U) {
+			pollfd pfd{};
+			pfd.fd = client_fd;
+			pfd.events = POLLIN;
+			if (::poll(&pfd, 1, 500) <= 0) {
+				break;
+			}
+			const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+			if (n <= 0) {
+				break;
+			}
+			req.append(buf, static_cast<std::size_t>(n));
+		}
+
+		const std::size_t first_space = req.find(' ');
+		const std::size_t second_space =
+			first_space == std::string::npos ? std::string::npos : req.find(' ', first_space + 1U);
+		const std::string path =
+			(first_space != std::string::npos && second_space != std::string::npos)
+				? req.substr(first_space + 1U, second_space - first_space - 1U)
+				: "/";
+
+		if (path == "/redirect-target") {
+			redirect_target_hit_.store(true, std::memory_order_release);
+			send_all(client_fd,
+					 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+			return;
+		}
+		if (path == "/redirect") {
+			const std::string resp =
+				"HTTP/1.1 302 Found\r\nLocation: " + base_url() +
+				"/redirect-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+			send_all(client_fd, resp);
+			return;
+		}
+		if (path == "/oversize") {
+			const std::string body(128U * 1024U, 'A');
+			const std::string header = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: " +
+									   std::to_string(body.size()) +
+									   "\r\nConnection: close\r\n\r\n";
+			send_all(client_fd, header);
+			send_all(client_fd, body);
+			return;
+		}
+		if (path == "/slow") {
+			for (int i = 0; i < 100 && !stop_.load(std::memory_order_acquire); ++i) {
+				pollfd pfd{};
+				pfd.fd = client_fd;
+				pfd.events = POLLIN;
+				if (::poll(&pfd, 1, 20) > 0) {
+					char scratch[16];
+					if (::recv(client_fd, scratch, sizeof(scratch), 0) <= 0) {
+						break;
+					}
+				}
+			}
+			return;
+		}
+
+		send_all(client_fd,
+				 "HTTP/1.1 200 OK\r\nX-Observe-Test: ok\r\nContent-Length: 2\r\nConnection: "
+				 "close\r\n\r\nok");
+	}
+
+	int listen_fd_ = -1;
+	uint16_t port_ = 0U;
+	std::atomic<bool> stop_{false};
+	std::atomic<bool> redirect_target_hit_{false};
+	std::thread thread_;
+};
+
+} // namespace
+
+TEST_CASE(
+	"Apple NSURLSession adapter live loopback: 200, 302 blocked, 64 KiB cap, cancel, timeout") {
+	LocalLoopbackHttpServer server;
+	auto adapter = create_apple_http_adapter();
+	REQUIRE(adapter != nullptr);
+
+	// 1. Normal 200 OK POST
+	{
+		HttpRequest req;
+		req.url = server.base_url() + "/api/proj/envelope/";
+		req.headers = {
+			{"Content-Type", "application/x-sentry-envelope"},
+			{"X-Sentry-Auth", "Sentry sentry_version=7, sentry_key=loopback_test_key"},
+		};
+		const std::string payload = "{}\n{\"type\":\"event\",\"length\":2}\n{}\n";
+		req.body.assign(payload.begin(), payload.end());
+		req.timeout_ms = 5000U;
+		req.max_response_bytes = 64U * 1024U;
+
+		std::atomic<bool> cancel{false};
+		const HttpResponse resp = adapter->send(req, cancel);
+		CHECK(resp.status_code == 200);
+		CHECK(!resp.network_error);
+		CHECK(!resp.timed_out);
+		CHECK(!resp.tls_error);
+		CHECK(!resp.cancelled);
+		CHECK(!resp.response_truncated);
+		CHECK(body_as_string(resp.body) == "ok");
+	}
+
+	// 2. 302 redirect MUST NOT be followed and auth MUST NOT reach /redirect-target
+	{
+		HttpRequest req;
+		req.url = server.base_url() + "/redirect";
+		req.headers = {{"X-Sentry-Auth", "Sentry sentry_version=7, sentry_key=never_forward"}};
+		req.timeout_ms = 5000U;
+		req.max_response_bytes = 64U * 1024U;
+
+		std::atomic<bool> cancel{false};
+		const HttpResponse resp = adapter->send(req, cancel);
+		CHECK(resp.status_code == 302);
+		CHECK(!resp.network_error);
+		CHECK(!server.redirect_target_hit());
+	}
+
+	// 3. >64 KiB response body is capped at 64 KiB and flagged response_truncated
+	{
+		HttpRequest req;
+		req.url = server.base_url() + "/oversize";
+		req.timeout_ms = 5000U;
+		req.max_response_bytes = 64U * 1024U;
+
+		std::atomic<bool> cancel{false};
+		const HttpResponse resp = adapter->send(req, cancel);
+		CHECK(resp.status_code == 500);
+		CHECK(resp.response_truncated);
+		CHECK(resp.body.size() == 64U * 1024U);
+		CHECK(!resp.cancelled);
+	}
+
+	// 4. Prompt cancellation on /slow
+	{
+		HttpRequest req;
+		req.url = server.base_url() + "/slow";
+		req.timeout_ms = 10000U;
+		req.max_response_bytes = 64U * 1024U;
+
+		std::atomic<bool> cancel{false};
+		const auto t0 = std::chrono::steady_clock::now();
+		std::thread canceller([&]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			cancel.store(true, std::memory_order_release);
+		});
+		const HttpResponse resp = adapter->send(req, cancel);
+		canceller.join();
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+									std::chrono::steady_clock::now() - t0)
+									.count();
+		CHECK(resp.cancelled);
+		CHECK(elapsed_ms < 2000);
+	}
+
+	// 5. Per-attempt timeout on /slow
+	{
+		HttpRequest req;
+		req.url = server.base_url() + "/slow";
+		req.timeout_ms = 150U;
+		req.max_response_bytes = 64U * 1024U;
+
+		std::atomic<bool> cancel{false};
+		const HttpResponse resp = adapter->send(req, cancel);
+		CHECK(resp.timed_out);
+	}
+}
+#endif

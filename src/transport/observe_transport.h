@@ -3,6 +3,12 @@
 
 #pragma once
 
+#include "transport/observe_delivery_engine.h"
+#include "transport/observe_http.h"
+#include "transport/observe_retry.h"
+#include "transport/observe_spool.h"
+#include "transport/observe_stats.h"
+
 #include <cstddef>
 #include <cstdint>
 

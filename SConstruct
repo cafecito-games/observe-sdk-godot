@@ -5,6 +5,9 @@ import os
 import platform as py_platform
 import sys
 
+import SCons.Defaults
+import SCons.Tool
+
 EnsureSConsVersion(4, 0)
 EnsurePythonVersion(3, 8)
 
@@ -45,6 +48,21 @@ def collect_sources(rel_dir):
     return sorted(Glob(os.path.join(rel_dir, "*.cpp")), key=lambda node: str(node))
 
 
+def collect_objc_sources(rel_dir):
+    return sorted(Glob(os.path.join(rel_dir, "*.mm")), key=lambda node: str(node))
+
+
+def make_objcxx_env(env):
+    objcxx_env = env.Clone()
+    static_obj, shared_obj = SCons.Tool.createObjBuilders(objcxx_env)
+    static_obj.add_action(".mm", SCons.Defaults.CXXAction)
+    static_obj.add_emitter(".mm", SCons.Defaults.StaticObjectEmitter)
+    shared_obj.add_action(".mm", SCons.Defaults.ShCXXAction)
+    shared_obj.add_emitter(".mm", SCons.Defaults.SharedObjectEmitter)
+    objcxx_env.AppendUnique(CXXFLAGS=["-fobjc-arc"])
+    return objcxx_env
+
+
 def normalize_cpp20_flags(env):
     cxxflags = [flag for flag in env.get("CXXFLAGS", []) if flag not in ("-std=c++17", "/std:c++17")]
     cxxflags.append("-std=c++20")
@@ -76,21 +94,28 @@ def configure_host_platform_flags(env):
     elif host_sys.startswith("linux"):
         env.AppendUnique(LINKFLAGS=["-pthread"])
         env.AppendUnique(CCFLAGS=["-pthread"])
+        env.AppendUnique(LIBS=["dl"])
         env.AppendUnique(CPPDEFINES=["LINUX_ENABLED", "UNIX_ENABLED"])
 
 
 def make_variant_objs(env, sources, obj_root, shared=False):
     objs = []
-    builder = env.SharedObject if shared else env.Object
-    suffix = env["SHOBJSUFFIX"] if shared else env["OBJSUFFIX"]
+    objcxx_env = None
     for src in sources:
         rel_path = os.path.relpath(src.abspath, REPO_ROOT)
+        target_env = env
+        if rel_path.endswith(".mm"):
+            if objcxx_env is None:
+                objcxx_env = make_objcxx_env(env)
+            target_env = objcxx_env
+        builder = target_env.SharedObject if shared else target_env.Object
+        suffix = target_env["SHOBJSUFFIX"] if shared else target_env["OBJSUFFIX"]
         obj_target = os.path.join(obj_root, os.path.splitext(rel_path)[0] + suffix)
         objs.append(builder(target=obj_target, source=src))
     return objs
 
 
-def build_core_libraries(base_env, build_root, include_integrations=False):
+def build_core_libraries(base_env, build_root, include_integrations=False, is_apple=False, is_linux=False):
     lib_env = base_env.Clone()
     lib_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
     lib_env.AppendUnique(CCFLAGS=["-fvisibility=hidden", "-fvisibility-inlines-hidden"])
@@ -107,9 +132,16 @@ def build_core_libraries(base_env, build_root, include_integrations=False):
         target=os.path.join(lib_dir, "observe_wire"),
         source=make_variant_objs(lib_env, collect_sources("src/wire"), obj_root),
     )
+    transport_sources = [
+        node
+        for node in collect_sources("src/transport")
+        if is_linux or not str(node).endswith("observe_http_linux.cpp")
+    ]
+    if is_apple:
+        transport_sources = transport_sources + collect_objc_sources("src/transport")
     transport_lib = lib_env.StaticLibrary(
         target=os.path.join(lib_dir, "observe_transport"),
-        source=make_variant_objs(lib_env, collect_sources("src/transport"), obj_root),
+        source=make_variant_objs(lib_env, transport_sources, obj_root),
     )
     platform_lib = lib_env.StaticLibrary(
         target=os.path.join(lib_dir, "observe_platform"),
@@ -208,7 +240,13 @@ if tests_only:
     configure_host_platform_flags(host_env)
     apply_sanitizers(host_env)
 
-    libs = build_core_libraries(host_env, build_root, include_integrations=False)
+    libs = build_core_libraries(
+        host_env,
+        build_root,
+        include_integrations=False,
+        is_apple=(sys.platform == "darwin"),
+        is_linux=sys.platform.startswith("linux"),
+    )
     targets = [libs["core"], libs["wire"], libs["transport"], libs["platform"]]
     if build_tests:
         targets.extend(build_doctest_suites(host_env, libs, build_root))
@@ -306,11 +344,20 @@ else:
 
     if plat in ("macos", "ios"):
         observe_env.AppendUnique(FRAMEWORKS=["Security", "Foundation"])
+        if plat == "macos":
+            observe_env.Append(LINKFLAGS=["-framework", "Security", "-framework", "Foundation"])
     elif plat == "linux":
         observe_env.AppendUnique(CCFLAGS=["-pthread"])
         observe_env.AppendUnique(LINKFLAGS=["-pthread"])
+        observe_env.AppendUnique(LIBS=["dl"])
 
-    libs = build_core_libraries(observe_env, build_root, include_integrations=True)
+    libs = build_core_libraries(
+        observe_env,
+        build_root,
+        include_integrations=True,
+        is_apple=(plat in ("macos", "ios")),
+        is_linux=(plat == "linux"),
+    )
 
     api_env = observe_env.Clone()
     api_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
@@ -336,10 +383,15 @@ else:
     if plat == "ios":
         # iOS GDExtensions are packaged as static libraries inside an XCFramework.
         static_name = "libobserve{}{}".format(env["suffix"], env["LIBSUFFIX"])
+        ios_transport_sources = [
+            node
+            for node in collect_sources("src/transport")
+            if not str(node).endswith("observe_http_linux.cpp")
+        ] + collect_objc_sources("src/transport")
         all_ios_objs = api_objs + make_variant_objs(
             libs["lib_env"],
             collect_sources("src/integrations")
-            + collect_sources("src/transport")
+            + ios_transport_sources
             + collect_sources("src/wire")
             + collect_sources("src/platform")
             + collect_sources("src/core"),
