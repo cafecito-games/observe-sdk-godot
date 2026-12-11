@@ -52,7 +52,7 @@ tasks:
       - ./scripts/run-cpp-tests.sh build/core-debug/bin
       - |
         if [ "$(uname -s)" = "Darwin" ] && [ -f apple/Package.swift ]; then
-            swift test --package-path apple
+            xcrun swift test --package-path apple
         fi
 
   test:sanitizers:

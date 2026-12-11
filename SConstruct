@@ -85,8 +85,8 @@ def apply_sanitizers(env):
 def configure_host_platform_flags(env):
     host_sys = sys.platform
     if host_sys == "darwin":
-        env["CC"] = "clang"
-        env["CXX"] = "clang++"
+        env["CC"] = "/usr/bin/clang" if os.path.exists("/usr/bin/clang") else "clang"
+        env["CXX"] = "/usr/bin/clang++" if os.path.exists("/usr/bin/clang++") else "clang++"
         env.AppendUnique(CCFLAGS=["-arch", "arm64", "-mmacosx-version-min=14.0"])
         env.AppendUnique(LINKFLAGS=["-arch", "arm64", "-mmacosx-version-min=14.0"])
         env.AppendUnique(FRAMEWORKS=["Security", "Foundation"])
@@ -345,6 +345,11 @@ else:
     if plat in ("macos", "ios"):
         observe_env.AppendUnique(FRAMEWORKS=["Security", "Foundation"])
         if plat == "macos":
+            if sys.platform == "darwin" and os.path.exists("/usr/bin/clang++"):
+                observe_env["CC"] = "/usr/bin/clang"
+                observe_env["CXX"] = "/usr/bin/clang++"
+                observe_env["LINK"] = "/usr/bin/clang++"
+                observe_env["SHLINK"] = "/usr/bin/clang++"
             observe_env.Append(LINKFLAGS=["-framework", "Security", "-framework", "Foundation"])
     elif plat == "linux":
         observe_env.AppendUnique(CCFLAGS=["-pthread"])
