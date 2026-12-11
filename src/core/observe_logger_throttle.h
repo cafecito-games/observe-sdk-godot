@@ -24,6 +24,7 @@ inline constexpr int32_t kMaxSourceContextRadius = 20;
 inline constexpr std::size_t kMaxLocalVariableValueLength = 512U;
 inline constexpr std::size_t kMaxTrackedRepeatedErrors = 2048U;
 
+/// Classification of a Godot engine logger callback matching `logger_mask` bit flags.
 enum class DiagnosticKind : uint32_t {
 	Error = logger_mask::kError,
 	Warning = logger_mask::kWarning,
@@ -66,6 +67,7 @@ enum class DiagnosticKind : uint32_t {
 	return "error";
 }
 
+/// Routing decision describing which Observe outputs a Godot diagnostic should emit.
 struct LoggerMaskDecision {
 	bool emit_event = false;
 	bool emit_log = false;
@@ -78,12 +80,13 @@ struct LoggerMaskDecision {
 	[[nodiscard]] bool operator==(const LoggerMaskDecision &) const = default;
 };
 
-// Evaluates independent event, log, and breadcrumb masks for a Godot diagnostic kind.
-// Ordinary messages (DiagnosticKind::Message) are never emitted as events even when bit 128
-// is set in config.logger_event_mask.
+/// Evaluates independent event, log, and breadcrumb masks for a Godot diagnostic kind.
+/// Ordinary messages (DiagnosticKind::Message) are never emitted as events even when bit 128
+/// is set in config.logger_event_mask.
 [[nodiscard]] LoggerMaskDecision evaluate_masks(const ObserveConfig &config,
 												DiagnosticKind kind) noexcept;
 
+/// Rate-limit and deduplication thresholds governing Godot logger capture.
 struct LoggerThrottleLimits {
 	uint32_t events_per_frame = 5U;
 	uint32_t repeated_error_window_ms = 1000U;
@@ -102,6 +105,7 @@ struct LoggerThrottleLimits {
 	[[nodiscard]] bool operator==(const LoggerThrottleLimits &) const = default;
 };
 
+/// Deduplication identity key for a repeating Godot engine diagnostic.
 struct DiagnosticKey {
 	std::string function;
 	std::string file;
@@ -111,6 +115,7 @@ struct DiagnosticKey {
 	[[nodiscard]] auto operator<=>(const DiagnosticKey &) const = default;
 };
 
+/// Specific reason a diagnostic was allowed or suppressed by `LoggerThrottle`.
 enum class ThrottleOutcome : int32_t {
 	Allow = 0,
 	FrameLimitExceeded = 1,
@@ -118,6 +123,7 @@ enum class ThrottleOutcome : int32_t {
 	GlobalWindowExceeded = 3,
 };
 
+/// Decision returned by `LoggerThrottle::should_allow`, carrying any discard reason.
 struct ThrottleDecision {
 	bool allowed = false;
 	ThrottleOutcome outcome = ThrottleOutcome::Allow;
@@ -126,6 +132,7 @@ struct ThrottleDecision {
 	[[nodiscard]] bool operator==(const ThrottleDecision &) const = default;
 };
 
+/// Cumulative allow and suppression counters recorded by `LoggerThrottle`.
 struct LoggerThrottleStats {
 	uint64_t allowed = 0U;
 	uint64_t throttled_total = 0U;
@@ -136,8 +143,8 @@ struct LoggerThrottleStats {
 	[[nodiscard]] bool operator==(const LoggerThrottleStats &) const = default;
 };
 
-// Thread-safe diagnostic throttler enforcing repeating-error deduplication, per-frame bounds,
-// and a global sliding time window with explicit discard accounting.
+/// Thread-safe diagnostic throttler enforcing repeating-error deduplication, per-frame bounds,
+/// and a global sliding time window with explicit discard accounting.
 class LoggerThrottle {
 public:
 	LoggerThrottle() = default;
@@ -149,17 +156,22 @@ public:
 	LoggerThrottle(LoggerThrottle &&) = delete;
 	LoggerThrottle &operator=(LoggerThrottle &&) = delete;
 
+	/// Updates active throttle limits while preserving existing counters. Thread-safe.
 	void reconfigure(LoggerThrottleLimits limits);
+	/// Updates active throttle limits from `config`. Thread-safe.
 	void reconfigure(const ObserveConfig &config);
+	/// Resets frame state, sliding windows, deduplication map, and counters. Thread-safe.
 	void reset();
 
-	// Evaluates throttle policy for a diagnostic at the given frame and monotonic timestamp
-	// (in seconds). Thread-safe; denied decisions always carry DiscardReason::Throttled and
-	// increment the explicit discard counters.
+	/// Evaluates throttle policy for a diagnostic at the given frame and monotonic timestamp
+	/// (in seconds). Thread-safe; denied decisions always carry DiscardReason::Throttled and
+	/// increment the explicit discard counters.
 	[[nodiscard]] ThrottleDecision should_allow(const DiagnosticKey &key, uint64_t frame_id,
 												double now_seconds);
 
+	/// Returns a thread-safe snapshot of cumulative throttle statistics.
 	[[nodiscard]] LoggerThrottleStats stats() const;
+	/// Returns a thread-safe copy of the active throttle limits.
 	[[nodiscard]] LoggerThrottleLimits limits() const;
 
 private:
@@ -179,6 +191,7 @@ private:
 	LoggerThrottleStats stats_{};
 };
 
+/// Sanitized script source lines surrounding a stack frame's error line.
 struct SourceContext {
 	std::vector<std::string> pre_context;
 	std::string context_line;
@@ -191,31 +204,31 @@ struct SourceContext {
 	[[nodiscard]] bool operator==(const SourceContext &) const = default;
 };
 
-// Strips ANSI escape sequences, ASCII control characters (preserving tabs when requested),
-// and invisible Unicode formatting/bidi characters, then bounds the result to max_length bytes
-// on a valid UTF-8 code-point boundary.
+/// Strips ANSI escape sequences, ASCII control characters (preserving tabs when requested),
+/// and invisible Unicode formatting/bidi characters, then bounds the result to max_length bytes
+/// on a valid UTF-8 code-point boundary.
 [[nodiscard]] std::string
 sanitize_diagnostic_text(std::string_view text,
 						 std::size_t max_length = kMaxSourceContextLineLength,
 						 bool preserve_tabs = true);
 
-// Extracts bounded source context lines around a 1-based line_number from source_text.
-// Each extracted line has control/invisible characters stripped and is bounded to 512 bytes.
+/// Extracts bounded source context lines around a 1-based line_number from source_text.
+/// Each extracted line has control/invisible characters stripped and is bounded to 512 bytes.
 [[nodiscard]] SourceContext
 extract_source_context(std::string_view source_text, int32_t line_number,
 					   int32_t context_radius = kDefaultSourceContextRadius);
 
-// Sanitizes a script local variable value: strips unsafe/invisible characters, bounds size,
-// and redacts sensitive credential/key/token/password names when send_default_pii is false.
+/// Sanitizes a script local variable value: strips unsafe/invisible characters, bounds size,
+/// and redacts sensitive credential/key/token/password names when send_default_pii is false.
 [[nodiscard]] std::string
 sanitize_local_variable(std::string_view name, std::string_view value_repr, bool send_default_pii);
 
-// Detects SDK-owned diagnostic messages prefixed with "[observe]", "[observe:", or "observe::"
-// (case-insensitive after optional leading whitespace) so internal diagnostics never recurse.
+/// Detects SDK-owned diagnostic messages prefixed with "[observe]", "[observe:", or "observe::"
+/// (case-insensitive after optional leading whitespace) so internal diagnostics never recurse.
 [[nodiscard]] bool is_sdk_internal_diagnostic(std::string_view message) noexcept;
 
-// Thread-local RAII recursion guard preventing a single Godot diagnostic callback from
-// recursively triggering unbounded SDK diagnostic output on the same thread.
+/// Thread-local RAII recursion guard preventing a single Godot diagnostic callback from
+/// recursively triggering unbounded SDK diagnostic output on the same thread.
 class LoggerRecursionGuard {
 public:
 	LoggerRecursionGuard() noexcept;

@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveDeliveryStats" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Immutable point-in-time snapshot of Observe SDK telemetry admission, spooling, retry, and delivery counters.
 	</brief_description>
 	<description>
+		[ObserveDeliveryStats] exposes race-safe cumulative delivery metrics retrieved via [method ObserveSDK.get_delivery_stats]. Every counter reflects observable pipeline accounting so no accepted or rejected telemetry disappears silently.
+		[codeblock]
+		var stats := ObserveSDK.get_delivery_stats()
+		print("Accepted: %d, Acknowledged: %d, Permanent failures: %d" % [
+			stats.get_accepted(),
+			stats.get_acknowledged(),
+			stats.get_permanent_failures(),
+		])
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -10,86 +20,103 @@
 		<method name="get_accepted" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the total number of telemetry items synchronously accepted into the delivery pipeline.
 			</description>
 		</method>
 		<method name="get_acknowledged" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the total number of envelopes or items acknowledged as delivered by the Observe server.
 			</description>
 		</method>
 		<method name="get_client_reports_sent" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the total number of client-report outcome summaries sent to Observe to account for dropped items.
 			</description>
 		</method>
 		<method name="get_evicted_spool" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of older spooled entries evicted oldest-first when the persistent spool reached [member ObserveOptions.max_spool_bytes].
 			</description>
 		</method>
 		<method name="get_filtered_out" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of records intentionally dropped by pre-admission [code]before_send_*[/code] or [code]before_breadcrumb[/code] hooks.
 			</description>
 		</method>
 		<method name="get_permanent_failures" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of deliveries that failed permanently after non-retryable responses or exhausted retry attempts.
 			</description>
 		</method>
 		<method name="get_quarantined" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of corrupt or invalid persisted spool or recovery files moved to quarantine rather than discarded silently.
 			</description>
 		</method>
 		<method name="get_recovered" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of previously spooled envelopes or crash artifacts recovered on startup for delivery.
 			</description>
 		</method>
 		<method name="get_rejected_disabled" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of producer calls rejected because the SDK was disabled or not initialized.
 			</description>
 		</method>
 		<method name="get_rejected_invalid" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of producer calls rejected synchronously due to validation errors.
 			</description>
 		</method>
 		<method name="get_rejected_queue_full" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of producer calls rejected because the bounded in-memory queue was full.
 			</description>
 		</method>
 		<method name="get_rejected_shutting_down" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of producer calls rejected because SDK shutdown was already in progress.
 			</description>
 		</method>
 		<method name="get_retried" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the total number of HTTP delivery retry attempts scheduled after retryable network or server responses.
 			</description>
 		</method>
 		<method name="get_sampled_out" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the number of events or transactions excluded by [member ObserveOptions.error_sample_rate] or [member ObserveOptions.trace_sample_rate].
 			</description>
 		</method>
 		<method name="get_sent" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the total number of outbound HTTP delivery attempts issued by the transport.
 			</description>
 		</method>
 		<method name="get_spooled" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the total number of encoded envelopes atomically persisted to the on-disk spool before transmission.
 			</description>
 		</method>
 		<method name="to_dictionary" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
+				Returns a fresh [Dictionary] containing all sixteen counter fields keyed by their snake_case names (such as [code]"accepted"[/code], [code]"sent"[/code], [code]"acknowledged"[/code], and [code]"permanent_failures"[/code]).
 			</description>
 		</method>
 	</methods>

@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveCaptureResult" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Synchronous admission result returned by Observe producer methods indicating acceptance or rejection.
 	</brief_description>
 	<description>
+		[ObserveCaptureResult] reports the immediate outcome of calling producer methods such as [method ObserveSDK.capture_event], [method ObserveSDK.capture_message], [method ObserveSDK.capture_feedback], [method ObserveSDK.log_info], or [method ObserveSDK.count].
+		An event ID is populated only when [method is_accepted] returns [code]true[/code]. Acceptance means the record passed validation, hooks, and sampling and entered the bounded queue; asynchronous HTTP delivery outcomes are later reported via [signal ObserveSDK.delivery_succeeded] and [signal ObserveSDK.delivery_failed].
+		[codeblock]
+		var result := ObserveSDK.capture_message("Shader cache miss", ObserveSDK.LEVEL_WARNING)
+		if result.is_accepted():
+			print("Queued event ID: ", result.get_event_id())
+		else:
+			push_warning("Observe rejected (%s): %s" % [result.get_error_name(), result.get_message()])
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -10,26 +20,31 @@
 		<method name="get_error_code" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the [enum ObserveSDK.ErrorCode] describing admission success ([constant ObserveSDK.ERROR_OK]) or the synchronous rejection reason.
 			</description>
 		</method>
 		<method name="get_error_name" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the stable snake_case name corresponding to [method get_error_code] (for example, [code]"ok"[/code], [code]"queue_full"[/code], or [code]"invalid_argument"[/code]).
 			</description>
 		</method>
 		<method name="get_event_id" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the 32-character lowercase hexadecimal event ID for an accepted event or feedback record, or an empty string when rejected or not applicable.
 			</description>
 		</method>
 		<method name="get_message" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns a diagnostic explanation when the record was rejected, or an empty string on acceptance.
 			</description>
 		</method>
 		<method name="is_accepted" qualifiers="const">
 			<return type="bool" />
 			<description>
+				Returns [code]true[/code] if the record was accepted ([constant ObserveSDK.ERROR_OK]); [code]false[/code] if it was rejected, disabled, sampled out, or filtered out.
 			</description>
 		</method>
 	</methods>

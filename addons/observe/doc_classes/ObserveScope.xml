@@ -1,8 +1,19 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveScope" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Contextual enrichment container holding tags, attributes, user metadata, contexts, breadcrumbs, and attachments applied to captured telemetry.
 	</brief_description>
 	<description>
+		[ObserveScope] stores ambient metadata merged into events, logs, metrics, feedback, and transactions with precedence: record-local values override the current forked scope, which overrides the global scope, which overrides configuration common fields.
+		Obtain live scopes via [method ObserveSDK.get_global_scope], [method ObserveSDK.get_current_scope], or inside [method ObserveSDK.with_scope]. All mutations are thread-safe and deep-copy caller-owned values synchronously.
+		[codeblock]
+		ObserveSDK.with_scope(func(scope: ObserveScope) -&gt; void:
+			scope.set_tag("level", "forest_02")
+			scope.set_attribute("difficulty", "hard")
+			scope.add_breadcrumb(ObserveBreadcrumb.create("Entered boss arena", "gameplay"))
+			ObserveSDK.capture_message("Boss phase transition failed")
+		)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -11,60 +22,71 @@
 			<return type="void" />
 			<param index="0" name="attachment" type="ObserveAttachment" />
 			<description>
+				Adds [param attachment] to this scope so subsequent events captured under it receive a copy of the attachment.
 			</description>
 		</method>
 		<method name="add_breadcrumb">
 			<return type="void" />
 			<param index="0" name="breadcrumb" type="ObserveBreadcrumb" />
 			<description>
+				Appends a validated deep copy of [param breadcrumb] to this scope's bounded FIFO breadcrumb ring buffer.
 			</description>
 		</method>
 		<method name="clear">
 			<return type="void" />
 			<description>
+				Resets all tags, attributes, level, user, contexts, fingerprint, breadcrumbs, and attachments on this scope.
 			</description>
 		</method>
 		<method name="clear_attachments">
 			<return type="void" />
 			<description>
+				Removes all attachments currently stored on this scope.
 			</description>
 		</method>
 		<method name="clear_breadcrumbs">
 			<return type="void" />
 			<description>
+				Removes all breadcrumbs currently stored on this scope.
 			</description>
 		</method>
 		<method name="clear_fingerprint">
 			<return type="void" />
 			<description>
+				Clears any custom grouping fingerprint set on this scope.
 			</description>
 		</method>
 		<method name="clear_level">
 			<return type="void" />
 			<description>
+				Clears the severity level override set on this scope so captured events keep their own level.
 			</description>
 		</method>
 		<method name="clear_user">
 			<return type="void" />
 			<description>
+				Removes the user identity metadata set on this scope.
 			</description>
 		</method>
 		<method name="remove_attribute">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the attribute named [param key] from this scope.
 			</description>
 		</method>
 		<method name="remove_context">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the structured context named [param key] from this scope.
 			</description>
 		</method>
 		<method name="remove_tag">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the tag named [param key] from this scope.
 			</description>
 		</method>
 		<method name="set_attribute">
@@ -72,6 +94,7 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets validated scalar or homogeneous scalar-array attribute [param key] to [param value] on this scope. Values are copied synchronously.
 			</description>
 		</method>
 		<method name="set_context">
@@ -79,18 +102,21 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Dictionary" />
 			<description>
+				Sets named structured context [param key] to a validated deep copy of [param value] on this scope.
 			</description>
 		</method>
 		<method name="set_fingerprint">
 			<return type="void" />
 			<param index="0" name="fingerprint" type="PackedStringArray" />
 			<description>
+				Sets custom issue-grouping fingerprint tokens applied to events captured within this scope.
 			</description>
 		</method>
 		<method name="set_level">
 			<return type="void" />
 			<param index="0" name="level" type="int" />
 			<description>
+				Sets an explicit [enum ObserveSDK.SeverityLevel] override applied to events captured within this scope.
 			</description>
 		</method>
 		<method name="set_tag">
@@ -98,12 +124,14 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="String" />
 			<description>
+				Sets indexed string tag [param key] to [param value] on this scope.
 			</description>
 		</method>
 		<method name="set_user">
 			<return type="void" />
 			<param index="0" name="user" type="Dictionary" />
 			<description>
+				Sets user metadata (such as [code]id[/code], [code]username[/code], [code]email[/code], or [code]ip_address[/code]) on this scope. Caller-owned [param user] is validated and deep-copied synchronously.
 			</description>
 		</method>
 	</methods>

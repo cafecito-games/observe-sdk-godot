@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveOperation" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Awaitable operation handle tracking completion and terminal status of flush and shutdown calls.
 	</brief_description>
 	<description>
+		[ObserveOperation] is returned by [method ObserveSDK.flush] and [method ObserveSDK.shutdown]. Check [method is_done] immediately or await [signal completed] when an operation finishes asynchronously.
+		Cancelling or timing out an operation ends the caller's wait without deleting queued or spooled telemetry. All getters are thread-safe.
+		[codeblock]
+		var op := ObserveSDK.flush(5000)
+		if not op.is_done():
+			await op.completed
+		if op.get_error_code() != ObserveSDK.ERROR_OK:
+			push_warning("Flush ended with %s: %s" % [op.get_error_name(), op.get_error_message()])
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -10,26 +20,31 @@
 		<method name="cancel">
 			<return type="void" />
 			<description>
+				Marks an unfinished operation as cancelled with [constant ObserveSDK.ERROR_CANCELLED] and emits [signal completed] on the main thread. Does not delete queued or spooled telemetry; no-op if already done.
 			</description>
 		</method>
 		<method name="get_error_code" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the terminal [enum ObserveSDK.ErrorCode] for this operation ([constant ObserveSDK.ERROR_OK] on success).
 			</description>
 		</method>
 		<method name="get_error_message" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns a human-readable diagnostic message describing why the operation failed, timed out, or was cancelled, or an empty string on success.
 			</description>
 		</method>
 		<method name="get_error_name" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the stable snake_case error name for [method get_error_code] (for example, [code]"ok"[/code], [code]"timed_out"[/code], or [code]"cancelled"[/code]).
 			</description>
 		</method>
 		<method name="is_done" qualifiers="const">
 			<return type="bool" />
 			<description>
+				Returns [code]true[/code] once the operation has completed, timed out, failed, or been cancelled.
 			</description>
 		</method>
 	</methods>
@@ -38,6 +53,7 @@
 			<param index="0" name="error_code" type="int" />
 			<param index="1" name="message" type="String" />
 			<description>
+				Emitted on the main thread when the operation reaches a terminal state, carrying the [enum ObserveSDK.ErrorCode] and diagnostic [param message].
 			</description>
 		</signal>
 	</signals>

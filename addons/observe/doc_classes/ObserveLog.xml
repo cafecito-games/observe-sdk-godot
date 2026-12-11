@@ -1,8 +1,19 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveLog" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Structured log record carrying a message body, severity level, timestamp, trace correlation IDs, and scalar attributes.
 	</brief_description>
 	<description>
+		[ObserveLog] represents a structured log item passed into [method ObserveSDK.set_before_send_log] hooks or constructed directly via [code]ObserveLog.new()[/code] or [method create].
+		Caller-owned [member attributes] are validated and deep-copied synchronously on assignment.
+		[codeblock]
+		ObserveSDK.set_before_send_log(func(log_entry: ObserveLog) -&gt; ObserveLog:
+			if log_entry.level &lt; ObserveSDK.LEVEL_INFO:
+				return null
+			log_entry.set_attribute("build_channel", "beta")
+			return log_entry
+		)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -13,12 +24,14 @@
 			<param index="1" name="level" type="int" default="2" />
 			<param index="2" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Creates a new [ObserveLog] with message [param body], [enum ObserveSDK.SeverityLevel] [param level] (default [constant ObserveSDK.LEVEL_INFO]), and a validated copy of [param attributes].
 			</description>
 		</method>
 		<method name="remove_attribute">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the structured attribute named [param key] from this log record if present.
 			</description>
 		</method>
 		<method name="set_attribute">
@@ -26,21 +39,28 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets scalar or homogeneous scalar-array attribute [param key] to a validated deep copy of [param value].
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="attributes" type="Dictionary" setter="set_attributes" getter="get_attributes" default="{}">
+			Scalar and homogeneous scalar-array attributes attached to this log record. Validated and deep-copied synchronously on assignment.
 		</member>
 		<member name="body" type="String" setter="set_body" getter="get_body" default="&quot;&quot;">
+			Primary log message text.
 		</member>
 		<member name="level" type="int" setter="set_level" getter="get_level" default="2">
+			Severity level from [enum ObserveSDK.SeverityLevel] (default [constant ObserveSDK.LEVEL_INFO]).
 		</member>
 		<member name="span_id" type="String" setter="set_span_id" getter="get_span_id" default="&quot;&quot;">
+			Optional 16-character lowercase hexadecimal span ID correlating this log with an active [ObserveSpan].
 		</member>
 		<member name="timestamp" type="float" setter="set_timestamp" getter="get_timestamp" default="0.0">
+			Unix epoch timestamp in seconds when the log was recorded. Populated automatically if left at [code]0.0[/code].
 		</member>
 		<member name="trace_id" type="String" setter="set_trace_id" getter="get_trace_id" default="&quot;&quot;">
+			Optional 32-character lowercase hexadecimal trace ID correlating this log with an active distributed trace.
 		</member>
 	</members>
 </class>

@@ -1,8 +1,23 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveSpan" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Distributed tracing span tracking the duration, status, attributes, child spans, and W3C trace context of an operation.
 	</brief_description>
 	<description>
+		[ObserveSpan] represents either a root transaction span created by [method ObserveSDK.start_span] or a nested child span created by [method start_child].
+		Sampling decisions are fixed at root creation and inherited by all children. Use [method ObserveSDK.with_span] to correlate logs, metrics, events, and feedback with the active span, and call [method finish] (which is idempotent) to emit the completed root transaction. All methods are thread-safe.
+		[codeblock]
+		var span := ObserveSDK.start_span("load_level", "scene.load")
+		span.set_attribute("map_id", "desert_01")
+		ObserveSDK.with_span(span, func() -&gt; void:
+			var child := span.start_child("assets.read", "Load terrain textures")
+			ObserveSDK.log_info("Loading terrain")
+			child.set_status(ObserveSDK.SPAN_STATUS_OK)
+			child.finish()
+		)
+		span.set_status(ObserveSDK.SPAN_STATUS_OK)
+		span.finish()
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -10,51 +25,61 @@
 		<method name="finish">
 			<return type="void" />
 			<description>
+				Marks this span as finished and records its end timestamp. On a sampled root span, admits the completed transaction (including finished child spans) to the delivery pipeline. Idempotent on repeated calls.
 			</description>
 		</method>
 		<method name="get_description" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the human-readable description or label of this span.
 			</description>
 		</method>
 		<method name="get_operation" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the short operation name categorizing this span (for example, [code]"scene.load"[/code] or [code]"http.client"[/code]).
 			</description>
 		</method>
 		<method name="get_parent_span_id" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the 16-character lowercase hexadecimal span ID of the parent span, or an empty string for a root span.
 			</description>
 		</method>
 		<method name="get_span_id" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns this span's 16-character lowercase hexadecimal identifier.
 			</description>
 		</method>
 		<method name="get_status" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the current [enum ObserveSDK.SpanStatus] code for this span.
 			</description>
 		</method>
 		<method name="get_trace_id" qualifiers="const">
 			<return type="String" />
 			<description>
+				Returns the 32-character lowercase hexadecimal trace identifier shared across the root span and all of its children.
 			</description>
 		</method>
 		<method name="get_traceparent" qualifiers="const">
 			<return type="String" />
 			<description>
+				Formats this span as a strict W3C Trace Context version-00 [code]traceparent[/code] header ([code]00-&lt;trace_id&gt;-&lt;span_id&gt;-&lt;flags&gt;[/code]), or an empty string if IDs are invalid.
 			</description>
 		</method>
 		<method name="is_finished" qualifiers="const">
 			<return type="bool" />
 			<description>
+				Returns [code]true[/code] after [method finish] has been called on this span.
 			</description>
 		</method>
 		<method name="is_sampled" qualifiers="const">
 			<return type="bool" />
 			<description>
+				Returns [code]true[/code] if this span's root trace was selected for sampling.
 			</description>
 		</method>
 		<method name="set_attribute">
@@ -62,18 +87,21 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets a validated scalar or homogeneous scalar-array attribute [param key] to [param value] on this span while it is unfinished. Values are copied synchronously.
 			</description>
 		</method>
 		<method name="set_description">
 			<return type="void" />
 			<param index="0" name="description" type="String" />
 			<description>
+				Updates the human-readable [param description] of this span while it is unfinished.
 			</description>
 		</method>
 		<method name="set_status">
 			<return type="void" />
 			<param index="0" name="status" type="int" />
 			<description>
+				Sets the outcome status of this span to a valid [enum ObserveSDK.SpanStatus] constant while it is unfinished.
 			</description>
 		</method>
 		<method name="start_child">
@@ -81,6 +109,7 @@
 			<param index="0" name="operation" type="String" />
 			<param index="1" name="description" type="String" default="&quot;&quot;" />
 			<description>
+				Creates and returns a child [ObserveSpan] sharing this span's trace ID and sampling decision, with this span's ID as its parent.
 			</description>
 		</method>
 	</methods>

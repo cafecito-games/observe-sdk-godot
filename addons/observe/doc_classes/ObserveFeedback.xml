@@ -1,8 +1,20 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveFeedback" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Player or tester feedback report optionally linked to an accepted event ID and file or byte attachments.
 	</brief_description>
 	<description>
+		[ObserveFeedback] encapsulates user-submitted feedback sent through [method ObserveSDK.capture_feedback] or built by [ObserveFeedbackForm]. It supports both [code]ObserveFeedback.new()[/code] and [method create].
+		Attachments are validated and copied synchronously when captured; feedback content is never printed to default debug logs.
+		[codeblock]
+		var fb := ObserveFeedback.create(
+			"Quest NPC disappeared after reloading save.",
+			last_event_id,
+			"Alex",
+			"alex@example.com"
+		)
+		var result := ObserveSDK.capture_feedback(fb)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -11,6 +23,7 @@
 			<return type="void" />
 			<param index="0" name="attachment" type="ObserveAttachment" />
 			<description>
+				Appends [param attachment] (such as a screenshot or save snippet) to this feedback item.
 			</description>
 		</method>
 		<method name="create" qualifiers="static">
@@ -20,19 +33,25 @@
 			<param index="2" name="name" type="String" default="&quot;&quot;" />
 			<param index="3" name="contact_email" type="String" default="&quot;&quot;" />
 			<description>
+				Creates a new [ObserveFeedback] with required [param message] and optional [param associated_event_id], reporter [param name], and [param contact_email].
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="associated_event_id" type="String" setter="set_associated_event_id" getter="get_associated_event_id" default="&quot;&quot;">
+			Optional 32-character lowercase hexadecimal event ID linking this feedback to a previously accepted event.
 		</member>
 		<member name="attachments" type="Array" setter="set_attachments" getter="get_attachments" default="[]">
+			List of [ObserveAttachment] objects submitted with this feedback. Reading returns a fresh [Array] copy.
 		</member>
 		<member name="contact_email" type="String" setter="set_contact_email" getter="get_contact_email" default="&quot;&quot;">
+			Optional email address provided by the user for follow-up.
 		</member>
 		<member name="message" type="String" setter="set_message" getter="get_message" default="&quot;&quot;">
+			Required feedback message text describing the player's issue or suggestion.
 		</member>
 		<member name="name" type="String" setter="set_name" getter="get_name" default="&quot;&quot;">
+			Optional display name of the person submitting feedback.
 		</member>
 	</members>
 </class>

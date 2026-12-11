@@ -23,6 +23,7 @@
 
 namespace observe::api {
 
+/// Immutable point-in-time snapshot of cumulative admission, spool, retry, and delivery counters.
 struct DeliveryStatsSnapshot {
 	uint64_t accepted = 0U;
 	uint64_t sent = 0U;
@@ -42,7 +43,9 @@ struct DeliveryStatsSnapshot {
 	uint64_t client_reports_sent = 0U;
 };
 
+/// Queued background notification marshaled onto Godot's main thread for signal emission.
 struct MainThreadEvent {
+	/// Discriminator identifying which ObserveSDK signal to emit.
 	enum class Kind : int32_t {
 		DeliverySucceeded = 0,
 		DeliveryFailed = 1,
@@ -60,6 +63,7 @@ struct MainThreadEvent {
 	core::SeverityLevel diagnostic_level = core::SeverityLevel::Warning;
 };
 
+/// Callback invoked by a TelemetryBackendSink when an envelope reaches a terminal delivery outcome.
 using DeliveryOutcomeCallback = std::function<void(
 	const std::string &event_id, core::ErrorCode error_code, const std::string &message)>;
 
@@ -69,18 +73,31 @@ class TelemetryBackendSink {
 public:
 	virtual ~TelemetryBackendSink() = default;
 
+	/// Registers the callback invoked on terminal delivery acknowledgement or permanent failure.
 	virtual void set_delivery_callback(DeliveryOutcomeCallback callback) = 0;
+	/// Starts the delivery backend with validated `config`.
 	[[nodiscard]] virtual core::Status start(const core::ObserveConfig &config) = 0;
+	/// Non-blockingly admits an immutable event record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_event(core::EventRecord record) = 0;
+	/// Non-blockingly admits an immutable log record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_log(core::LogRecord record) = 0;
+	/// Non-blockingly admits an immutable metric record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_metric(core::MetricRecord record) = 0;
+	/// Non-blockingly admits an immutable transaction record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_transaction(core::TransactionRecord record) = 0;
+	/// Non-blockingly admits an immutable feedback record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_feedback(core::FeedbackRecord record) = 0;
+	/// Non-blockingly admits an immutable session record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_session(core::SessionRecord record) = 0;
+	/// Flushes accepted records up to the current sequence watermark within `timeout_ms`.
 	[[nodiscard]] virtual core::Status flush(uint32_t timeout_ms) = 0;
+	/// Persists pending records and stops background delivery workers within `timeout_ms`.
 	[[nodiscard]] virtual core::Status shutdown(uint32_t timeout_ms) = 0;
+	/// Notifies the backend that the host application entered the background to trigger flushing.
 	virtual void notify_background() {}
+	/// Polls any pending backend delivery outcomes and invokes the registered outcome callback.
 	virtual void poll_outcomes() {}
+	/// Returns a thread-safe snapshot of backend delivery counters.
 	[[nodiscard]] virtual DeliveryStatsSnapshot stats() const = 0;
 };
 
@@ -101,8 +118,11 @@ public:
 	using EventEnricher =
 		std::function<void(core::EventRecord &event, const core::ObserveConfig &config)>;
 
+	/// Registers a callback invoked on initialization and shutdown transitions.
 	void add_lifecycle_observer(LifecycleObserver observer);
+	/// Registers an internal integration enricher invoked on events before admission.
 	void add_event_enricher(EventEnricher enricher);
+	/// Clears all registered lifecycle observers and event enrichers.
 	void clear_integration_hooks();
 
 	/// Returns the process-wide runtime hub singleton.
@@ -115,45 +135,76 @@ public:
 	/// singleton can schedule deferred main-thread polling.
 	void set_main_thread_wakeup(std::function<void()> wakeup);
 
+	/// Validates `config`, transitions lifecycle state, starts the backend sink, and notifies
+	/// observers.
 	[[nodiscard]] core::Status initialize(const core::ObserveConfig &config);
+	/// Flushes pending telemetry through the active backend sink up to `timeout_ms`.
 	[[nodiscard]] core::Status flush(uint32_t timeout_ms);
+	/// Stops accepting telemetry, shuts down the backend sink up to `timeout_ms`, and notifies
+	/// observers.
 	[[nodiscard]] core::Status shutdown(uint32_t timeout_ms);
+	/// Signals background entry to flush pending batches promptly.
 	void notify_background();
 
+	/// Returns true when the runtime is in LifecycleState::Running. Thread-safe.
 	[[nodiscard]] bool is_initialized() const;
+	/// Returns true when initialized and enabled for telemetry capture. Thread-safe.
 	[[nodiscard]] bool is_enabled() const;
+	/// Returns the current lifecycle state. Thread-safe.
 	[[nodiscard]] core::LifecycleState lifecycle_state() const;
+	/// Returns a copy of the active ObserveConfig when running or shutting down. Thread-safe.
 	[[nodiscard]] std::optional<core::ObserveConfig> active_config() const;
+	/// Returns a redacted diagnostic summary of the active configuration. Thread-safe.
 	[[nodiscard]] std::string redacted_config_summary() const;
+	/// Returns SDK version, build, bridge, and crash backend metadata. Thread-safe.
 	[[nodiscard]] core::VersionInfo version_info() const;
+	/// Returns detected host platform capabilities. Thread-safe.
 	[[nodiscard]] core::PlatformCapabilities platform_capabilities() const;
+	/// Returns merged hub and backend delivery statistics snapshot. Thread-safe.
 	[[nodiscard]] DeliveryStatsSnapshot delivery_stats() const;
 
+	/// Returns the scope bridge managing global and thread-local scopes.
 	[[nodiscard]] ScopeBridge &scope_bridge() noexcept;
 	[[nodiscard]] const ScopeBridge &scope_bridge() const noexcept;
+	/// Returns the pre-admission processing hook registry.
 	[[nodiscard]] core::HookRegistry &hook_registry() noexcept;
 	[[nodiscard]] const core::HookRegistry &hook_registry() const noexcept;
 
+	/// Returns a thread-safe anchor pointing to the global scope.
 	[[nodiscard]] std::shared_ptr<BoundScopeAnchor> global_scope_anchor() const;
+	/// Returns a thread-safe anchor pointing to the calling thread's active scope.
 	[[nodiscard]] std::shared_ptr<BoundScopeAnchor> current_scope_anchor() const;
 
+	/// Validates, enriches, samples, runs hooks, and enqueues an event record. Thread-safe.
 	[[nodiscard]] core::CaptureResult capture_event(core::EventRecord record);
+	/// Validates, enriches, runs hooks, and enqueues a structured log record. Thread-safe.
 	[[nodiscard]] core::CaptureResult capture_log(core::LogRecord record);
+	/// Validates, enriches, runs hooks, and enqueues a metric sample record. Thread-safe.
 	[[nodiscard]] core::CaptureResult capture_metric(core::MetricRecord record);
+	/// Validates, enriches, runs hooks, and enqueues a finished transaction record. Thread-safe.
 	[[nodiscard]] core::CaptureResult capture_transaction(core::TransactionRecord record);
+	/// Validates, enriches, runs hooks, and enqueues a player feedback record. Thread-safe.
 	[[nodiscard]] core::CaptureResult capture_feedback(core::FeedbackRecord record);
+	/// Validates, runs `before_breadcrumb`, and appends a breadcrumb to the current scope.
 	[[nodiscard]] core::CaptureResult add_breadcrumb(core::BreadcrumbRecord breadcrumb);
 
+	/// Starts a new active session, ending any prior session cleanly first. Thread-safe.
 	[[nodiscard]] core::Status start_session();
+	/// Ends the active session if one exists. Thread-safe.
 	[[nodiscard]] core::Status end_session();
 
+	/// Queues an internal SDK diagnostic event for main-thread signal emission. Thread-safe.
 	void record_diagnostic(core::SeverityLevel level, std::string message);
+	/// Queues a telemetry drop notification for main-thread signal emission. Thread-safe.
 	void record_drop(core::DiscardReason reason, core::TelemetryCategory category,
 					 uint64_t count = 1U);
+	/// Increments invalid-rejection accounting for `category` and emits a drop notification.
 	void record_invalid_rejection(core::TelemetryCategory category);
 
+	/// Drains all queued main-thread events in FIFO order for signal dispatch. Thread-safe.
 	[[nodiscard]] std::vector<MainThreadEvent> drain_main_thread_events();
 
+	/// Returns the current wall-clock Unix epoch timestamp in seconds.
 	[[nodiscard]] static double current_unix_timestamp_seconds() noexcept;
 
 private:

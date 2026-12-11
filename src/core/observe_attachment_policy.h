@@ -22,6 +22,8 @@ inline constexpr uint32_t kDefaultSceneTreeMaxNodes = 2000U;
 inline constexpr uint32_t kDefaultSceneTreeMaxDepth = 64U;
 inline constexpr std::size_t kMinSceneTreeMaxBytes = 64U;
 
+/// Result returned by `read_bounded_recent_log`, carrying status, attachment bytes, and truncation
+/// flag.
 struct RecentLogReadResult {
 	Status status = Status::success();
 	AttachmentRecord attachment;
@@ -56,6 +58,8 @@ read_bounded_recent_log(const std::filesystem::path &path,
 						const std::vector<std::filesystem::path> &approved_roots,
 						std::size_t max_bytes, bool send_default_pii);
 
+/// Engine-agnostic descriptor representing a single Godot scene-tree node for snapshot
+/// serialization.
 struct SceneTreeNodeDescriptor {
 	std::string name;
 	std::string class_name;
@@ -64,6 +68,7 @@ struct SceneTreeNodeDescriptor {
 	std::vector<SceneTreeNodeDescriptor> children;
 };
 
+/// Bounds and privacy options controlling scene-tree snapshot serialization.
 struct SceneTreeSnapshotOptions {
 	uint32_t max_nodes = kDefaultSceneTreeMaxNodes;
 	uint32_t max_depth = kDefaultSceneTreeMaxDepth;
@@ -71,6 +76,8 @@ struct SceneTreeSnapshotOptions {
 	bool send_default_pii = false;
 };
 
+/// Result returned by `SceneTreeSnapshotBuilder`, reporting the JSON attachment and truncation
+/// reasons.
 struct SceneTreeSnapshotResult {
 	Status status = Status::success();
 	AttachmentRecord attachment;
@@ -97,7 +104,9 @@ class SceneTreeSnapshotBuilder {
 public:
 	explicit SceneTreeSnapshotBuilder(SceneTreeSnapshotOptions options = {}) noexcept;
 
+	/// Builds a bounded view-hierarchy JSON attachment rooted at `root`.
 	[[nodiscard]] SceneTreeSnapshotResult build(const SceneTreeNodeDescriptor &root) const;
+	/// Builds a bounded view-hierarchy JSON attachment containing multiple top-level windows.
 	[[nodiscard]] SceneTreeSnapshotResult
 	build_windows(const std::vector<SceneTreeNodeDescriptor> &windows) const;
 

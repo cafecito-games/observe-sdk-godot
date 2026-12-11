@@ -1,8 +1,17 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveBreadcrumb" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Typed, timestamped diagnostic trail entry attached to scopes and error events.
 	</brief_description>
 	<description>
+		[ObserveBreadcrumb] records a lightweight gameplay, UI, or system step leading up to an error event. Add breadcrumbs via [method ObserveSDK.add_breadcrumb], [method ObserveScope.add_breadcrumb], or [method ObserveEvent.add_breadcrumb].
+		Caller-owned [member data] dictionaries are validated and deep-copied synchronously on assignment.
+		[codeblock]
+		var crumb := ObserveBreadcrumb.create("Opened crafting menu", "ui.navigation", ObserveSDK.LEVEL_INFO)
+		crumb.type = "user"
+		crumb.data = {"station": "anvil"}
+		ObserveSDK.add_breadcrumb(crumb)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -13,21 +22,28 @@
 			<param index="1" name="category" type="String" default="&quot;&quot;" />
 			<param index="2" name="level" type="int" default="2" />
 			<description>
+				Creates a new [ObserveBreadcrumb] with [param message], optional [param category], and [enum ObserveSDK.SeverityLevel] [param level] (default [constant ObserveSDK.LEVEL_INFO]).
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="category" type="String" setter="set_category" getter="get_category" default="&quot;&quot;">
+			Dot-delimited subsystem or domain label for this breadcrumb (for example, [code]"ui.click"[/code] or [code]"scene"[/code]).
 		</member>
 		<member name="data" type="Dictionary" setter="set_data" getter="get_data" default="{}">
+			Optional JSON-compatible structured metadata for this breadcrumb. Validated and deep-copied synchronously on assignment.
 		</member>
 		<member name="level" type="int" setter="set_level" getter="get_level" default="2">
+			Severity level from [enum ObserveSDK.SeverityLevel] (default [constant ObserveSDK.LEVEL_INFO]).
 		</member>
 		<member name="message" type="String" setter="set_message" getter="get_message" default="&quot;&quot;">
+			Short human-readable description of what happened at this step.
 		</member>
 		<member name="timestamp" type="float" setter="set_timestamp" getter="get_timestamp" default="0.0">
+			Unix epoch timestamp in seconds when the breadcrumb occurred. Populated automatically if left at [code]0.0[/code].
 		</member>
 		<member name="type" type="String" setter="set_type" getter="get_type" default="&quot;&quot;">
+			Optional breadcrumb classification hint (for example, [code]"default"[/code], [code]"navigation"[/code], [code]"http"[/code], or [code]"user"[/code]).
 		</member>
 	</members>
 </class>

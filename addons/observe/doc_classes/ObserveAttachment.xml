@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveAttachment" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Bounded byte-backed or file-backed binary attachment associated with a scope, event, or feedback item.
 	</brief_description>
 	<description>
+		[ObserveAttachment] packages arbitrary binary or text payloads (such as screenshots, logs, or save diagnostics) to attach to [ObserveEvent], [ObserveScope], or [ObserveFeedback].
+		[method from_bytes] deep-copies the caller's [PackedByteArray] synchronously before returning. [method from_file] validates canonical containment beneath [member ObserveOptions.allowed_attachment_roots], rejects symlinks and path traversal, and enforces [member ObserveOptions.max_attachment_bytes] before reading.
+		[codeblock]
+		var payload := "match_seed=42".to_utf8_buffer()
+		var att := ObserveAttachment.from_bytes(payload, "match_state.txt", "text/plain")
+		var ev := ObserveEvent.create_message("Desync detected")
+		ev.add_attachment(att)
+		ObserveSDK.capture_event(ev)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -14,6 +24,7 @@
 			<param index="2" name="content_type" type="String" default="&quot;application/octet-stream&quot;" />
 			<param index="3" name="attachment_type" type="String" default="&quot;event.attachment&quot;" />
 			<description>
+				Creates a byte-backed [ObserveAttachment] by synchronously copying [param bytes] with display [param filename], MIME [param content_type], and wire [param attachment_type].
 			</description>
 		</method>
 		<method name="from_file" qualifiers="static">
@@ -23,27 +34,34 @@
 			<param index="2" name="content_type" type="String" default="&quot;application/octet-stream&quot;" />
 			<param index="3" name="attachment_type" type="String" default="&quot;event.attachment&quot;" />
 			<description>
+				Creates a file-backed [ObserveAttachment] referencing [param path]. At capture time, the path is canonicalized against [member ObserveOptions.allowed_attachment_roots] and bounded by [member ObserveOptions.max_attachment_bytes].
 			</description>
 		</method>
 		<method name="get_bytes" qualifiers="const">
 			<return type="PackedByteArray" />
 			<description>
+				Returns a fresh copy of the in-memory bytes stored in this attachment (empty for an unread file-backed attachment).
 			</description>
 		</method>
 		<method name="get_size" qualifiers="const">
 			<return type="int" />
 			<description>
+				Returns the byte size of the in-memory payload stored in this attachment, or [code]0[/code] if no bytes are loaded yet.
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="attachment_type" type="String" setter="set_attachment_type" getter="get_attachment_type" default="&quot;event.attachment&quot;">
+			Semantic attachment type tag (for example, [code]"event.attachment"[/code] or [code]"event.view_hierarchy"[/code]).
 		</member>
 		<member name="content_type" type="String" setter="set_content_type" getter="get_content_type" default="&quot;application/octet-stream&quot;">
+			MIME content type describing the attachment bytes (for example, [code]"image/jpeg"[/code] or [code]"text/plain"[/code]).
 		</member>
 		<member name="file_path" type="String" setter="set_file_path" getter="get_file_path" default="&quot;&quot;">
+			Filesystem path for a file-backed attachment, validated against approved roots at capture time.
 		</member>
 		<member name="filename" type="String" setter="set_filename" getter="get_filename" default="&quot;&quot;">
+			Filename displayed for this attachment in Observe (required when submitting byte-backed attachments).
 		</member>
 	</members>
 </class>

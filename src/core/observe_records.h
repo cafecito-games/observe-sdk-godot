@@ -14,10 +14,12 @@
 
 namespace observe::core {
 
+/// Allowed scalar and homogeneous scalar-array storage types for structured telemetry attributes.
 using AttributeScalarVariant =
 	std::variant<std::string, int64_t, double, bool, std::vector<std::string>, std::vector<int64_t>,
 				 std::vector<double>, std::vector<bool>>;
 
+/// Validated scalar or homogeneous scalar-array attribute value.
 struct AttributeValue {
 	AttributeScalarVariant value;
 
@@ -34,8 +36,11 @@ struct AttributeValue {
 	[[nodiscard]] bool operator==(const AttributeValue &) const = default;
 };
 
+/// Ordered map of structured attribute keys to validated scalar/array values.
 using AttributeMap = std::map<std::string, AttributeValue>;
 
+/// Immutable JSON-compatible value tree used for extras, contexts, breadcrumbs, and local
+/// variables.
 struct JsonValue {
 	using Array = std::vector<JsonValue>;
 	using Object = std::map<std::string, JsonValue>;
@@ -59,6 +64,7 @@ struct JsonValue {
 	[[nodiscard]] bool operator==(const JsonValue &) const = default;
 };
 
+/// Common deployment and build metadata merged onto emitted telemetry records.
 struct CommonFields {
 	std::string service;
 	std::string server_id;
@@ -69,6 +75,7 @@ struct CommonFields {
 	[[nodiscard]] bool operator==(const CommonFields &) const = default;
 };
 
+/// Optional user identity metadata attached to scopes, events, and feedback.
 struct UserRecord {
 	std::string id;
 	std::string username;
@@ -84,6 +91,7 @@ struct UserRecord {
 	[[nodiscard]] bool operator==(const UserRecord &) const = default;
 };
 
+/// Timestamped diagnostic trail item preceding an error event.
 struct BreadcrumbRecord {
 	double timestamp_seconds = 0.0;
 	SeverityLevel level = SeverityLevel::Info;
@@ -95,6 +103,7 @@ struct BreadcrumbRecord {
 	[[nodiscard]] bool operator==(const BreadcrumbRecord &) const = default;
 };
 
+/// Single script or native call-stack frame with optional source context and local variables.
 struct StackFrameRecord {
 	std::string module;
 	std::string filename;
@@ -116,6 +125,7 @@ struct StackFrameRecord {
 	[[nodiscard]] bool operator==(const StackFrameRecord &) const = default;
 };
 
+/// Structured exception or error entry with mechanism metadata and stack frames.
 struct ExceptionRecord {
 	std::string type;
 	std::string value;
@@ -127,6 +137,7 @@ struct ExceptionRecord {
 	[[nodiscard]] bool operator==(const ExceptionRecord &) const = default;
 };
 
+/// Captured thread metadata and optional stack trace attached to crash or ANR events.
 struct ThreadRecord {
 	std::string id;
 	std::string name;
@@ -137,6 +148,7 @@ struct ThreadRecord {
 	[[nodiscard]] bool operator==(const ThreadRecord &) const = default;
 };
 
+/// Loaded binary module image entry (`debug_meta.images`) used for server-side symbolication.
 struct DebugImageRecord {
 	std::string type;
 	std::string debug_id;
@@ -149,6 +161,7 @@ struct DebugImageRecord {
 	[[nodiscard]] bool operator==(const DebugImageRecord &) const = default;
 };
 
+/// Bounded binary payload attached to an event, feedback item, or scope.
 struct AttachmentRecord {
 	std::string filename;
 	std::string content_type;
@@ -158,6 +171,7 @@ struct AttachmentRecord {
 	[[nodiscard]] bool operator==(const AttachmentRecord &) const = default;
 };
 
+/// Internal immutable-after-admission error, message, or recovered crash event record.
 struct EventRecord {
 	std::string event_id;
 	double timestamp_seconds = 0.0;
@@ -185,6 +199,7 @@ struct EventRecord {
 	[[nodiscard]] bool operator==(const EventRecord &) const = default;
 };
 
+/// Internal structured log record with severity, body, attributes, and trace correlation.
 struct LogRecord {
 	double timestamp_seconds = 0.0;
 	SeverityLevel level = SeverityLevel::Info;
@@ -197,6 +212,7 @@ struct LogRecord {
 	[[nodiscard]] bool operator==(const LogRecord &) const = default;
 };
 
+/// Internal metric sample record (counter, gauge, or distribution).
 struct MetricRecord {
 	double timestamp_seconds = 0.0;
 	MetricKind kind = MetricKind::Counter;
@@ -211,6 +227,7 @@ struct MetricRecord {
 	[[nodiscard]] bool operator==(const MetricRecord &) const = default;
 };
 
+/// Child or root distributed tracing span timing and metadata record.
 struct SpanRecord {
 	std::string trace_id;
 	std::string span_id;
@@ -225,6 +242,7 @@ struct SpanRecord {
 	[[nodiscard]] bool operator==(const SpanRecord &) const = default;
 };
 
+/// Completed root trace transaction record containing its collected child spans.
 struct TransactionRecord {
 	std::string event_id;
 	std::string name;
@@ -243,6 +261,7 @@ struct TransactionRecord {
 	[[nodiscard]] bool operator==(const TransactionRecord &) const = default;
 };
 
+/// Player or developer feedback record optionally linked to an accepted event ID.
 struct FeedbackRecord {
 	std::string event_id;
 	double timestamp_seconds = 0.0;
@@ -260,6 +279,7 @@ struct FeedbackRecord {
 	[[nodiscard]] bool operator==(const FeedbackRecord &) const = default;
 };
 
+/// Application session lifecycle record tracking status and error count.
 struct SessionRecord {
 	std::string session_id;
 	double started_timestamp_seconds = 0.0;
@@ -271,6 +291,7 @@ struct SessionRecord {
 	[[nodiscard]] bool operator==(const SessionRecord &) const = default;
 };
 
+/// Aggregated count of discarded telemetry items for a `(reason, category)` pair.
 struct DiscardedEventCount {
 	DiscardReason reason = DiscardReason::QueueOverflow;
 	TelemetryCategory category = TelemetryCategory::Error;
@@ -279,6 +300,7 @@ struct DiscardedEventCount {
 	[[nodiscard]] bool operator==(const DiscardedEventCount &) const = default;
 };
 
+/// Client-report payload summarizing discarded telemetry counts for server-side observability.
 struct ClientReportRecord {
 	double timestamp_seconds = 0.0;
 	std::vector<DiscardedEventCount> discarded_events;
@@ -286,6 +308,7 @@ struct ClientReportRecord {
 	[[nodiscard]] bool operator==(const ClientReportRecord &) const = default;
 };
 
+/// Prioritized batch of immutable telemetry records encoded into a single outbound envelope.
 struct TelemetryBatch {
 	std::string envelope_event_id;
 	double sent_at_seconds = 0.0;

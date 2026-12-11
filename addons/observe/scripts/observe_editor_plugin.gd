@@ -4,6 +4,12 @@
 @tool
 extends EditorPlugin
 
+## Godot editor plugin for the Observe SDK addon.
+##
+## Registers all [code]observe/*[/code] Project Settings with their defaults and
+## Inspector property hints when the plugin enters the editor scene tree,
+## preserving any values already configured by the project.
+
 const _LOGGER_MASK_HINT := "Error:1,Warning:2,Script:4,Shader:8,Message:128"
 const _LEVEL_HINT := "Trace:0,Debug:1,Info:2,Warning:3,Error:4,Fatal:5"
 

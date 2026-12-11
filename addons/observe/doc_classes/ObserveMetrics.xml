@@ -1,8 +1,17 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveMetrics" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Manual metrics facade for emitting counter, gauge, and distribution samples to Observe.
 	</brief_description>
 	<description>
+		[ObserveMetrics] provides a dedicated handle for recording custom gameplay and runtime metrics. Obtain an instance via [method ObserveSDK.get_metrics] or construct one directly with [code]ObserveMetrics.new()[/code].
+		Every method validates metric names, finite numeric values, and scalar [param attributes] synchronously, deep-copies caller-owned dictionaries before returning, and enqueues non-blockingly.
+		[codeblock]
+		var metrics := ObserveSDK.get_metrics()
+		metrics.count("enemies.defeated", 1.0, "", {"biome": "tundra"})
+		metrics.gauge("players.connected", 12.0)
+		metrics.distribution("level.load_time", 420.5, "millisecond", {"map": "citadel"})
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -14,6 +23,7 @@
 			<param index="2" name="unit" type="String" default="&quot;&quot;" />
 			<param index="3" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Records an additive counter metric named [param name] incremented by finite [param value], with optional [param unit] and copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="distribution">
@@ -23,6 +33,7 @@
 			<param index="2" name="unit" type="String" default="&quot;&quot;" />
 			<param index="3" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Records a statistical distribution sample named [param name] with finite [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 		<method name="gauge">
@@ -32,6 +43,7 @@
 			<param index="2" name="unit" type="String" default="&quot;&quot;" />
 			<param index="3" name="attributes" type="Dictionary" default="{}" />
 			<description>
+				Records a point-in-time gauge measurement named [param name] with finite [param value], optional [param unit], and copied scalar [param attributes]. Thread-safe and non-blocking.
 			</description>
 		</method>
 	</methods>

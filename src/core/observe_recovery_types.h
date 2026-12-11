@@ -12,6 +12,7 @@
 
 namespace observe::core {
 
+/// Source category of a persisted crash, hang, or abnormal exit recovery artifact.
 enum class CrashArtifactKind : int32_t {
 	NativeCrash = 0,
 	AppleHang = 1,
@@ -21,6 +22,7 @@ enum class CrashArtifactKind : int32_t {
 	AndroidNativeExit = 5,
 };
 
+/// Durable per-recovery state in the crash recovery ledger state machine.
 enum class RecoveryLedgerState : int32_t {
 	Discovered = 0,
 	Accepted = 1,
@@ -28,6 +30,7 @@ enum class RecoveryLedgerState : int32_t {
 	Quarantined = 3,
 };
 
+/// Snapshot of session and device identity frozen before a fatal termination.
 struct FrozenSessionMetadata {
 	std::string session_id;
 	double session_started_seconds = 0.0;
@@ -41,6 +44,7 @@ struct FrozenSessionMetadata {
 	[[nodiscard]] bool operator==(const FrozenSessionMetadata &) const = default;
 };
 
+/// Deserialized crash, hang, or ANR recovery artifact processed on the next healthy launch.
 struct CrashArtifactRecord {
 	std::string recovery_id;
 	std::string frozen_event_id;
@@ -62,6 +66,7 @@ struct CrashArtifactRecord {
 	[[nodiscard]] bool operator==(const CrashArtifactRecord &) const = default;
 };
 
+/// Persistent ledger record tracking a recovery artifact's frozen IDs and upload state.
 struct RecoveryLedgerEntry {
 	std::string recovery_id;
 	std::string frozen_event_id;

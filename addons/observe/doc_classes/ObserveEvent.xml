@@ -1,8 +1,18 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="ObserveEvent" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
 	<brief_description>
+		Mutable pre-capture error or message event enriched with tags, attributes, contexts, breadcrumbs, and attachments.
 	</brief_description>
 	<description>
+		[ObserveEvent] represents an error or diagnostic message before it is admitted by [method ObserveSDK.capture_event] or modified inside a [code]before_send_event[/code] hook. It supports both [code]ObserveEvent.new()[/code] and [method create_message].
+		All caller-owned [Dictionary], [Array], and [ObserveAttachment] values are validated and deep-copied synchronously on assignment or capture so later mutations by game code cannot affect queued records.
+		[codeblock]
+		var ev := ObserveEvent.create_message("Inventory save failed", ObserveSDK.LEVEL_ERROR)
+		ev.set_tag("subsystem", "inventory")
+		ev.set_extra("slot_count", 24)
+		ev.set_context("match", {"map": "canyon", "players": 8})
+		var result := ObserveSDK.capture_event(ev)
+		[/codeblock]
 	</description>
 	<tutorials>
 	</tutorials>
@@ -11,17 +21,20 @@
 			<return type="void" />
 			<param index="0" name="attachment" type="ObserveAttachment" />
 			<description>
+				Appends [param attachment] to this event's attachment list. File-backed attachments are validated and read safely when the event is captured.
 			</description>
 		</method>
 		<method name="add_breadcrumb">
 			<return type="void" />
 			<param index="0" name="breadcrumb" type="ObserveBreadcrumb" />
 			<description>
+				Appends a validated deep copy of [param breadcrumb] to this event's breadcrumb trail.
 			</description>
 		</method>
 		<method name="clear_user">
 			<return type="void" />
 			<description>
+				Clears any user identity metadata set directly on this event.
 			</description>
 		</method>
 		<method name="create_message" qualifiers="static">
@@ -29,30 +42,35 @@
 			<param index="0" name="message" type="String" />
 			<param index="1" name="level" type="int" default="4" />
 			<description>
+				Creates a new [ObserveEvent] populated with [param message] and [enum ObserveSDK.SeverityLevel] [param level] (default [constant ObserveSDK.LEVEL_ERROR]).
 			</description>
 		</method>
 		<method name="remove_attribute">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the structured attribute named [param key] from this event if present.
 			</description>
 		</method>
 		<method name="remove_context">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the named context object [param key] from this event if present.
 			</description>
 		</method>
 		<method name="remove_extra">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the extra diagnostic field [param key] from this event if present.
 			</description>
 		</method>
 		<method name="remove_tag">
 			<return type="void" />
 			<param index="0" name="key" type="String" />
 			<description>
+				Removes the string tag named [param key] from this event if present.
 			</description>
 		</method>
 		<method name="set_attribute">
@@ -60,6 +78,7 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets scalar or homogeneous scalar-array attribute [param key] to a validated deep copy of [param value]. Rejects unsupported types, cycles, and non-finite numbers at capture time.
 			</description>
 		</method>
 		<method name="set_context">
@@ -67,6 +86,7 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Dictionary" />
 			<description>
+				Sets named structured context [param key] to a validated deep copy of [param value].
 			</description>
 		</method>
 		<method name="set_extra">
@@ -74,6 +94,7 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="Variant" />
 			<description>
+				Sets arbitrary JSON-compatible extra diagnostic data [param key] to a validated deep copy of [param value].
 			</description>
 		</method>
 		<method name="set_tag">
@@ -81,39 +102,55 @@
 			<param index="0" name="key" type="String" />
 			<param index="1" name="value" type="String" />
 			<description>
+				Sets indexed string tag [param key] to [param value] on this event, overriding any tag with the same key inherited from scope.
 			</description>
 		</method>
 	</methods>
 	<members>
 		<member name="attachments" type="Array" setter="set_attachments" getter="get_attachments" default="[]">
+			List of [ObserveAttachment] objects attached directly to this event. Reading returns a fresh [Array] copy.
 		</member>
 		<member name="attributes" type="Dictionary" setter="set_attributes" getter="get_attributes" default="{}">
+			Scalar and homogeneous scalar-array attributes attached to this event. Validated and deep-copied synchronously on assignment.
 		</member>
 		<member name="breadcrumbs" type="Array" setter="set_breadcrumbs" getter="get_breadcrumbs" default="[]">
+			List of [ObserveBreadcrumb] entries recorded directly on this event. Reading returns a fresh [Array] copy.
 		</member>
 		<member name="contexts" type="Dictionary" setter="set_contexts" getter="get_contexts" default="{}">
+			Map of context names to JSON-compatible [Dictionary] objects attached to this event. Validated and deep-copied synchronously.
 		</member>
 		<member name="culprit" type="String" setter="set_culprit" getter="get_culprit" default="&quot;&quot;">
+			Optional source function or component name identified as the primary culprit for this event.
 		</member>
 		<member name="event_id" type="String" setter="set_event_id" getter="get_event_id" default="&quot;&quot;">
+			32-character lowercase hexadecimal event identifier. Automatically generated with a cryptographically secure RNG when left empty.
 		</member>
 		<member name="extras" type="Dictionary" setter="set_extras" getter="get_extras" default="{}">
+			Additional JSON-compatible diagnostic key-value pairs attached to this event. Validated and deep-copied synchronously.
 		</member>
 		<member name="fingerprint" type="PackedStringArray" setter="set_fingerprint" getter="get_fingerprint" default="PackedStringArray()">
+			Custom issue-grouping fingerprint tokens that override default server grouping when non-empty.
 		</member>
 		<member name="level" type="int" setter="set_level" getter="get_level" default="4">
+			Severity level from [enum ObserveSDK.SeverityLevel] (default [constant ObserveSDK.LEVEL_ERROR]).
 		</member>
 		<member name="logger" type="String" setter="set_logger" getter="get_logger" default="&quot;&quot;">
+			Optional name of the logger or subsystem that emitted this event.
 		</member>
 		<member name="message" type="String" setter="set_message" getter="get_message" default="&quot;&quot;">
+			Human-readable summary message describing the event.
 		</member>
 		<member name="tags" type="Dictionary" setter="set_tags" getter="get_tags" default="{}">
+			Map of string tag keys to string values attached to this event. Validated and deep-copied synchronously.
 		</member>
 		<member name="timestamp" type="float" setter="set_timestamp" getter="get_timestamp" default="0.0">
+			Unix epoch timestamp in seconds when the event occurred. Populated automatically at capture time when left at [code]0.0[/code].
 		</member>
 		<member name="transaction" type="String" setter="set_transaction" getter="get_transaction" default="&quot;&quot;">
+			Optional transaction or scene name associated with this event.
 		</member>
 		<member name="user" type="Dictionary" setter="set_user" getter="get_user" default="{}">
+			Optional user metadata dictionary (for example [code]id[/code], [code]username[/code], [code]email[/code], [code]ip_address[/code]). Validated and deep-copied synchronously.
 		</member>
 	</members>
 </class>
