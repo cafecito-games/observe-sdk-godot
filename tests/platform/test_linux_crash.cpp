@@ -1,0 +1,554 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest.h>
+
+#include "core/observe_ids.h"
+#include "platform/observe_crash_linux.h"
+#include "wire/observe_envelope.h"
+
+#include <array>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace observe::core;
+using namespace observe::platform;
+
+struct TempDirGuard {
+	std::filesystem::path path;
+
+	explicit TempDirGuard(std::string_view suffix) {
+		const auto [status, id] = generate_event_id();
+		REQUIRE(status.ok());
+		path = std::filesystem::temp_directory_path() /
+			   ("observe-linux-crash-test-" + std::string(suffix) + "-" + id);
+		std::filesystem::create_directories(path);
+	}
+
+	~TempDirGuard() {
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+	}
+};
+
+template <std::size_t N> void set_fixed_cstr(char (&dest)[N], std::string_view value) {
+	std::memset(dest, 0, N);
+	const std::size_t len = std::min(value.size(), N - 1U);
+	if (len > 0U) {
+		std::memcpy(dest, value.data(), len);
+	}
+}
+
+LinuxCrashRawArtifact make_valid_raw_artifact() {
+	LinuxCrashRawArtifact raw{};
+	raw.magic = kLinuxCrashArtifactMagic;
+	raw.version = kLinuxCrashArtifactVersion;
+	raw.stage = kLinuxCrashStageUnwound;
+	raw.flags = kLinuxCrashFlagUnwoundLibunwind;
+	raw.signal_number = SIGSEGV;
+	raw.signal_code = 1;
+	raw.crash_timestamp_nanoseconds = INT64_C(1765460000123456789);
+	raw.fault_address = 0x0ULL;
+	raw.process_id = 4242U;
+	raw.thread_id = 4245U;
+
+	raw.registers.instruction_pointer = 0x555555555210ULL;
+	raw.registers.stack_pointer = 0x7fffffffdc00ULL;
+	raw.registers.frame_pointer = 0x7fffffffdc40ULL;
+
+	set_fixed_cstr(raw.metadata.recovery_id, "11111111-2222-4333-8444-555555555555");
+	set_fixed_cstr(raw.metadata.frozen_event_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+	set_fixed_cstr(raw.metadata.session_id, "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff");
+	raw.metadata.session_started_seconds = 1765459900.25;
+	set_fixed_cstr(raw.metadata.service, "game-client");
+	set_fixed_cstr(raw.metadata.server_id, "linux-desktop-01");
+	set_fixed_cstr(raw.metadata.environment, "production");
+	set_fixed_cstr(raw.metadata.release, "1.4.2+linux");
+	set_fixed_cstr(raw.metadata.distribution, "steam-x86_64");
+	set_fixed_cstr(raw.metadata.os_name, "Linux");
+	set_fixed_cstr(raw.metadata.os_version, "6.8.0-generic");
+	set_fixed_cstr(raw.metadata.architecture, "x86_64");
+	set_fixed_cstr(raw.metadata.device_model, "x86_64-workstation");
+	set_fixed_cstr(raw.metadata.process_id, "4242");
+
+	// Raw unwound frames are leaf-first (index 0 = faulting PC, index 2 = oldest caller).
+	raw.frame_count = 3U;
+	raw.frames[0] = 0x555555555210ULL;
+	raw.frames[1] = 0x555555555344ULL;
+	raw.frames[2] = 0x7ffff7c2a128ULL;
+
+	raw.image_count = 3U;
+	// Image 0: Main game binary with 20-byte SHA-1 GNU build ID.
+	raw.images[0].image_address = 0x555555554000ULL;
+	raw.images[0].image_size = 0x00010000ULL;
+	raw.images[0].image_vm_address = 0x0ULL;
+	raw.images[0].build_id_length = 20U;
+	const std::array<uint8_t, 20> game_build_id = {
+		0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0AU,
+		0x0BU, 0x0CU, 0x0DU, 0x0EU, 0x0FU, 0x10U, 0x11U, 0x12U, 0x13U, 0x14U,
+	};
+	std::memcpy(raw.images[0].build_id, game_build_id.data(), game_build_id.size());
+	set_fixed_cstr(raw.images[0].path, "/opt/game/game.x86_64");
+
+	// Image 1: Shared library with 16-byte build ID.
+	raw.images[1].image_address = 0x7ffff7c00000ULL;
+	raw.images[1].image_size = 0x00200000ULL;
+	raw.images[1].image_vm_address = 0x0ULL;
+	raw.images[1].build_id_length = 16U;
+	const std::array<uint8_t, 16> libc_build_id = {
+		0xAAU, 0xBBU, 0xCCU, 0xDDU, 0x11U, 0x22U, 0x33U, 0x44U,
+		0x55U, 0x66U, 0x77U, 0x88U, 0x99U, 0x00U, 0xABU, 0xCDU,
+	};
+	std::memcpy(raw.images[1].build_id, libc_build_id.data(), libc_build_id.size());
+	set_fixed_cstr(raw.images[1].path, "/lib/x86_64-linux-gnu/libc.so.6");
+
+	// Image 2: Unidentified mapping (e.g. vdso with no build ID) must be filtered cleanly.
+	raw.images[2].image_address = 0x7ffff7ffa000ULL;
+	raw.images[2].image_size = 0x00002000ULL;
+	raw.images[2].build_id_length = 0U;
+	set_fixed_cstr(raw.images[2].path, "[vdso]");
+
+	return raw;
+}
+
+std::vector<uint8_t> serialize_raw_artifact(const LinuxCrashRawArtifact &raw) {
+	std::vector<uint8_t> bytes(sizeof(LinuxCrashRawArtifact));
+	std::memcpy(bytes.data(), &raw, sizeof(LinuxCrashRawArtifact));
+	return bytes;
+}
+
+void write_bytes_file(const std::filesystem::path &file_path, std::span<const uint8_t> bytes) {
+	std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+	REQUIRE(out.is_open());
+	out.write(reinterpret_cast<const char *>(bytes.data()),
+			  static_cast<std::streamsize>(bytes.size()));
+	REQUIRE(out.good());
+}
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS 1
+#endif
+#else
+#define OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS 1
+#endif
+#endif
+
+#if defined(OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS)
+char g_chain_marker_path[256] = {};
+
+void test_previous_segv_handler(int) {
+	const int fd = ::open(g_chain_marker_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		const char marker[] = "chained";
+		const ssize_t ignored = ::write(fd, marker, sizeof(marker) - 1U);
+		(void)ignored;
+		::close(fd);
+	}
+	::_exit(77);
+}
+#endif
+
+} // namespace
+
+TEST_CASE("ELF GNU build ID formats into canonical 36-char lowercase Observe UUID") {
+	const std::array<uint8_t, 20> build_id = {
+		0x01U, 0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0AU,
+		0x0BU, 0x0CU, 0x0DU, 0x0EU, 0x0FU, 0x10U, 0x11U, 0x12U, 0x13U, 0x14U,
+	};
+	const std::string uuid = format_elf_build_id_as_uuid(build_id);
+	CHECK(uuid == "04030201-0605-0807-090a-0b0c0d0e0f10");
+	CHECK(is_valid_uuid(uuid));
+	CHECK(format_elf_build_id_as_code_id(build_id) == "0102030405060708090a0b0c0d0e0f1011121314");
+
+	const std::array<uint8_t, 15> short_build_id{};
+	CHECK(format_elf_build_id_as_uuid(short_build_id).empty());
+}
+
+TEST_CASE("TracerPid parser detects attached debuggers and rejects malformed input") {
+	int64_t tracer_pid = -1;
+	CHECK(
+		parse_tracer_pid_from_proc_status("Name:\tgodot\nTracerPid:\t0\nUid:\t1000\n", tracer_pid));
+	CHECK(tracer_pid == 0);
+
+	CHECK(parse_tracer_pid_from_proc_status("Name:\tgodot\nState:\tT (stopped)\nTracerPid:\t9876\n",
+											tracer_pid));
+	CHECK(tracer_pid == 9876);
+
+	CHECK_FALSE(parse_tracer_pid_from_proc_status("Name:\tgodot\nUid:\t1000\n", tracer_pid));
+	CHECK_FALSE(parse_tracer_pid_from_proc_status("TracerPid:\tnotanumber\n", tracer_pid));
+	CHECK_FALSE(parse_tracer_pid_from_proc_status("TracerPid:\t\n", tracer_pid));
+}
+
+TEST_CASE("Editor and debugger default-off crash policy is enforced") {
+	CHECK(evaluate_linux_crash_install_policy(false, false, false, false).ok());
+	CHECK(evaluate_linux_crash_install_policy(true, false, false, false).code ==
+		  ErrorCode::Disabled);
+	CHECK(evaluate_linux_crash_install_policy(true, true, false, false).ok());
+	CHECK(evaluate_linux_crash_install_policy(false, false, true, false).code ==
+		  ErrorCode::Disabled);
+	CHECK(evaluate_linux_crash_install_policy(false, false, true, true).ok());
+	CHECK(evaluate_linux_crash_install_policy(true, false, true, true).code == ErrorCode::Disabled);
+}
+
+TEST_CASE("Valid raw Linux crash artifact parses into wire-compatible CrashArtifactRecord") {
+	const LinuxCrashRawArtifact raw = make_valid_raw_artifact();
+	const std::vector<uint8_t> bytes = serialize_raw_artifact(raw);
+
+	const auto [status, artifact] = parse_linux_crash_artifact_bytes(bytes, "crash-sample.obsraw");
+	REQUIRE(status.ok());
+
+	CHECK(artifact.kind == CrashArtifactKind::NativeCrash);
+	CHECK(artifact.fatal);
+	CHECK(artifact.mechanism_type == "signalhandler");
+	CHECK(artifact.signal_or_exception_type == "SIGSEGV");
+	CHECK(artifact.recovery_id == "11111111-2222-4333-8444-555555555555");
+	CHECK(artifact.frozen_event_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+	CHECK(artifact.timestamp_seconds == doctest::Approx(1765460000.123456789));
+
+	CHECK(artifact.frozen_metadata.session_id == "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff");
+	CHECK(artifact.frozen_metadata.session_started_seconds == doctest::Approx(1765459900.25));
+	CHECK(artifact.frozen_metadata.common.service == "game-client");
+	CHECK(artifact.frozen_metadata.common.server_id == "linux-desktop-01");
+	CHECK(artifact.frozen_metadata.common.environment == "production");
+	CHECK(artifact.frozen_metadata.common.release == "1.4.2+linux");
+	CHECK(artifact.frozen_metadata.common.distribution == "steam-x86_64");
+	CHECK(artifact.frozen_metadata.os_name == "Linux");
+	CHECK(artifact.frozen_metadata.os_version == "6.8.0-generic");
+	CHECK(artifact.frozen_metadata.architecture == "x86_64");
+	CHECK(artifact.frozen_metadata.device_model == "x86_64-workstation");
+	CHECK(artifact.frozen_metadata.process_id == "4242");
+
+	// Only images with valid >=16-byte GNU build IDs are included.
+	REQUIRE(artifact.debug_images.size() == 2U);
+	CHECK(artifact.debug_images[0].type == "elf");
+	CHECK(artifact.debug_images[0].debug_id == "04030201-0605-0807-090a-0b0c0d0e0f10");
+	CHECK(artifact.debug_images[0].code_file == "/opt/game/game.x86_64");
+	CHECK(artifact.debug_images[0].image_address == 0x555555554000ULL);
+	CHECK(artifact.debug_images[0].image_size == 0x00010000ULL);
+	CHECK(artifact.debug_images[1].debug_id == "ddccbbaa-2211-4433-5566-77889900abcd");
+	CHECK(artifact.debug_images[1].code_file == "/lib/x86_64-linux-gnu/libc.so.6");
+
+	// Frames must be emitted oldest-to-newest with unmodified raw instruction addresses.
+	REQUIRE(artifact.exceptions.size() == 1U);
+	CHECK(artifact.exceptions[0].type == "SIGSEGV");
+	CHECK_FALSE(artifact.exceptions[0].handled);
+	REQUIRE(artifact.exceptions[0].frames.size() == 3U);
+	CHECK(artifact.exceptions[0].frames[0].instruction_address == "0x7ffff7c2a128");
+	CHECK(artifact.exceptions[0].frames[0].package == "/lib/x86_64-linux-gnu/libc.so.6");
+	CHECK(artifact.exceptions[0].frames[1].instruction_address == "0x555555555344");
+	CHECK(artifact.exceptions[0].frames[1].package == "/opt/game/game.x86_64");
+	CHECK(artifact.exceptions[0].frames[2].instruction_address == "0x555555555210");
+	CHECK(artifact.exceptions[0].frames[2].package == "/opt/game/game.x86_64");
+
+	REQUIRE(artifact.threads.size() == 1U);
+	CHECK(artifact.threads[0].id == "4245");
+	CHECK(artifact.threads[0].crashed);
+	CHECK(artifact.threads[0].current);
+	CHECK(artifact.threads[0].frames == artifact.exceptions[0].frames);
+
+	CHECK(artifact.raw_attachment_filename == "crash-sample.obsraw");
+	CHECK(artifact.raw_attachment_content_type == "application/octet-stream");
+	CHECK(artifact.raw_attachment_bytes == bytes);
+
+	// Prove the recovered record encodes cleanly via the private wire encoder.
+	EventRecord event{};
+	event.event_id = artifact.frozen_event_id;
+	event.timestamp_seconds = artifact.timestamp_seconds;
+	event.level = SeverityLevel::Fatal;
+	event.message = artifact.message;
+	event.common = artifact.frozen_metadata.common;
+	event.exceptions = artifact.exceptions;
+	event.threads = artifact.threads;
+	event.debug_images = artifact.debug_images;
+	event.is_crash = true;
+
+	TelemetryBatch batch{};
+	batch.envelope_event_id = event.event_id;
+	batch.sent_at_seconds = artifact.timestamp_seconds;
+	batch.priority = PriorityClass::Crash;
+	batch.events.push_back(std::move(event));
+
+	observe::wire::EncodeOptions options{};
+	options.sdk_name = "observe-godot";
+	options.sdk_version = "0.1.0-dev";
+	const auto [encode_status, encoded] = observe::wire::encode_batch(batch, options);
+	CHECK(encode_status.ok());
+	CHECK_FALSE(encoded.bytes.empty());
+}
+
+TEST_CASE("Malformed and out-of-bounds raw Linux crash artifacts are rejected") {
+	const LinuxCrashRawArtifact valid = make_valid_raw_artifact();
+
+	SUBCASE("empty and truncated buffers") {
+		CHECK(parse_linux_crash_artifact_bytes({}).first.code == ErrorCode::InvalidArgument);
+		const std::vector<uint8_t> truncated(128U, 0x42U);
+		CHECK(parse_linux_crash_artifact_bytes(truncated).first.code == ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("wrong magic") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.magic = 0xDEADBEEFU;
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("unsupported version") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.version = 99U;
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("invalid stage") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.stage = 0U;
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+		bad.stage = 3U;
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("invalid signal number") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.signal_number = 0;
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+		bad.signal_number = 999;
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("frame count exceeds maximum") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.frame_count = static_cast<uint32_t>(kLinuxCrashMaxFrames + 1U);
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("image count exceeds maximum") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.image_count = static_cast<uint32_t>(kLinuxCrashMaxImages + 1U);
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("build ID length exceeds maximum") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.images[0].build_id_length = static_cast<uint32_t>(kLinuxCrashMaxBuildIdBytes + 1U);
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+
+	SUBCASE("non-finite session start timestamp") {
+		LinuxCrashRawArtifact bad = valid;
+		bad.metadata.session_started_seconds = std::numeric_limits<double>::quiet_NaN();
+		CHECK(parse_linux_crash_artifact_bytes(serialize_raw_artifact(bad)).first.code ==
+			  ErrorCode::InvalidArgument);
+	}
+}
+
+TEST_CASE("Discovery filters invalid files and preserves valid artifacts across relaunches") {
+	TempDirGuard dir("discover");
+	const std::vector<uint8_t> valid_bytes = serialize_raw_artifact(make_valid_raw_artifact());
+	const std::filesystem::path valid_file = dir.path / "crash-valid.obsraw";
+	write_bytes_file(valid_file, valid_bytes);
+
+	const std::vector<uint8_t> corrupt_bytes = {0x00U, 0x01U, 0x02U, 0x03U};
+	write_bytes_file(dir.path / "crash-corrupt.obsraw", corrupt_bytes);
+	write_bytes_file(dir.path / "unrelated.txt", valid_bytes);
+
+	std::error_code symlink_ec;
+	std::filesystem::create_symlink(valid_file, dir.path / "crash-link.obsraw", symlink_ec);
+
+	const std::vector<CrashArtifactRecord> first_pass =
+		discover_and_parse_linux_crash_artifacts(dir.path);
+	REQUIRE(first_pass.size() == 1U);
+	CHECK(first_pass[0].raw_attachment_filename == "crash-valid.obsraw");
+
+	// Simulate an offline relaunch: artifact remains on disk until explicitly acknowledged.
+	const std::vector<CrashArtifactRecord> second_pass =
+		discover_and_parse_linux_crash_artifacts(dir.path);
+	REQUIRE(second_pass.size() == 1U);
+	CHECK(second_pass[0] == first_pass[0]);
+	CHECK(std::filesystem::exists(valid_file));
+}
+
+#if defined(__linux__)
+
+TEST_CASE("Linux host metadata and ELF debug image enumeration report real runtime images") {
+	const FrozenSessionMetadata metadata = collect_linux_host_metadata();
+	CHECK(metadata.os_name == "Linux");
+	CHECK_FALSE(metadata.os_version.empty());
+	CHECK_FALSE(metadata.architecture.empty());
+	CHECK_FALSE(metadata.process_id.empty());
+
+	const std::vector<DebugImageRecord> images = enumerate_linux_elf_debug_images();
+	REQUIRE_FALSE(images.empty());
+	for (const DebugImageRecord &image : images) {
+		CHECK(image.type == "elf");
+		CHECK(is_valid_uuid(image.debug_id));
+		CHECK(image.image_address > 0U);
+		CHECK(image.image_size > 0U);
+		CHECK_FALSE(image.code_file.empty());
+	}
+}
+
+TEST_CASE("Linux crash handler refuses installation in editor unless explicitly enabled") {
+	TempDirGuard dir("editor-policy");
+	LinuxCrashHandlerConfig config{};
+	config.crash_directory = dir.path;
+	config.running_in_editor = true;
+	config.crash_capture_in_editor = false;
+	config.allow_when_debugger_attached = true;
+
+	const Status status = install_linux_crash_handler(config);
+	CHECK(status.code == ErrorCode::Disabled);
+	CHECK_FALSE(is_linux_crash_handler_installed());
+}
+
+#if defined(OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS)
+
+TEST_CASE("Linux subprocess SIGSEGV recovers unwound frames, ELF UUIDs, and persists offline") {
+	TempDirGuard dir("segv-subprocess");
+
+	std::fflush(nullptr);
+	const pid_t child_pid = ::fork();
+	REQUIRE(child_pid >= 0);
+
+	if (child_pid == 0) {
+		// Reset inherited test-runner signal handlers so the default SIG_DFL path is exercised.
+		std::signal(SIGSEGV, SIG_DFL);
+		LinuxCrashHandlerConfig config{};
+		config.crash_directory = dir.path;
+		config.running_in_editor = false;
+		config.crash_capture_in_editor = false;
+		config.allow_when_debugger_attached = true;
+		config.frozen_metadata.session_id = "12345678-1234-4123-8123-123456789abc";
+		config.frozen_metadata.session_started_seconds = 1765461000.5;
+		config.frozen_metadata.common.service = "observe-linux-test";
+		config.frozen_metadata.common.environment = "ci";
+		config.frozen_metadata.common.release = "0.1.0-linux-proof";
+
+		const Status install_status = install_linux_crash_handler(config);
+		if (!install_status.ok()) {
+			::_exit(90);
+		}
+		trigger_test_segfault_for_testing();
+	}
+
+	int wait_status = 0;
+	REQUIRE(::waitpid(child_pid, &wait_status, 0) == child_pid);
+	REQUIRE(WIFSIGNALED(wait_status));
+	CHECK(WTERMSIG(wait_status) == SIGSEGV);
+
+	const std::vector<CrashArtifactRecord> recovered =
+		discover_and_parse_linux_crash_artifacts(dir.path);
+	REQUIRE(recovered.size() == 1U);
+
+	const CrashArtifactRecord &artifact = recovered[0];
+	CHECK(artifact.kind == CrashArtifactKind::NativeCrash);
+	CHECK(artifact.fatal);
+	CHECK(artifact.signal_or_exception_type == "SIGSEGV");
+	CHECK(is_valid_uuid(artifact.recovery_id));
+	CHECK(is_valid_event_id(artifact.frozen_event_id));
+	CHECK(artifact.frozen_metadata.session_id == "12345678-1234-4123-8123-123456789abc");
+	CHECK(artifact.frozen_metadata.common.service == "observe-linux-test");
+	CHECK(artifact.frozen_metadata.common.environment == "ci");
+	CHECK(artifact.frozen_metadata.common.release == "0.1.0-linux-proof");
+	CHECK(artifact.frozen_metadata.os_name == "Linux");
+	CHECK(artifact.raw_attachment_bytes.size() == sizeof(LinuxCrashRawArtifact));
+
+	REQUIRE(artifact.exceptions.size() == 1U);
+	CHECK(artifact.exceptions[0].frames.size() >= 2U);
+	for (const StackFrameRecord &frame : artifact.exceptions[0].frames) {
+		CHECK(frame.instruction_address.starts_with("0x"));
+		CHECK(frame.instruction_address != "0x0");
+	}
+
+	REQUIRE_FALSE(artifact.debug_images.empty());
+	for (const DebugImageRecord &image : artifact.debug_images) {
+		CHECK(image.type == "elf");
+		CHECK(is_valid_uuid(image.debug_id));
+		CHECK(image.image_size > 0U);
+	}
+
+#if defined(OBSERVE_HAS_LIBUNWIND)
+	CHECK(has_libunwind_support());
+	LinuxCrashRawArtifact raw_copy{};
+	std::memcpy(static_cast<void *>(&raw_copy), artifact.raw_attachment_bytes.data(),
+				sizeof(raw_copy));
+	CHECK(raw_copy.stage == kLinuxCrashStageUnwound);
+	CHECK((raw_copy.flags & kLinuxCrashFlagUnwoundLibunwind) != 0U);
+#endif
+
+	// Verify artifact survives simulated offline relaunch without being deleted during discovery.
+	const std::vector<CrashArtifactRecord> relaunch_recovered =
+		discover_and_parse_linux_crash_artifacts(dir.path);
+	REQUIRE(relaunch_recovered.size() == 1U);
+	CHECK(relaunch_recovered[0] == artifact);
+}
+
+TEST_CASE("Linux crash handler chains cleanly to a previously installed SIGSEGV handler") {
+	TempDirGuard dir("chain-handler");
+	const std::filesystem::path marker_path = dir.path / "chained.marker";
+
+	std::fflush(nullptr);
+	const pid_t child_pid = ::fork();
+	REQUIRE(child_pid >= 0);
+
+	if (child_pid == 0) {
+		const std::string marker_str = marker_path.string();
+		set_fixed_cstr(g_chain_marker_path, marker_str);
+
+		struct sigaction previous{};
+		previous.sa_handler = test_previous_segv_handler;
+		::sigemptyset(&previous.sa_mask);
+		if (::sigaction(SIGSEGV, &previous, nullptr) != 0) {
+			::_exit(91);
+		}
+
+		LinuxCrashHandlerConfig config{};
+		config.crash_directory = dir.path;
+		config.allow_when_debugger_attached = true;
+		config.frozen_metadata.common.release = "chain-test";
+		if (!install_linux_crash_handler(config).ok()) {
+			::_exit(92);
+		}
+		trigger_test_segfault_for_testing();
+	}
+
+	int wait_status = 0;
+	REQUIRE(::waitpid(child_pid, &wait_status, 0) == child_pid);
+	REQUIRE(WIFEXITED(wait_status));
+	CHECK(WEXITSTATUS(wait_status) == 77);
+	CHECK(std::filesystem::exists(marker_path));
+
+	const std::vector<CrashArtifactRecord> recovered =
+		discover_and_parse_linux_crash_artifacts(dir.path);
+	REQUIRE(recovered.size() == 1U);
+	CHECK(recovered[0].signal_or_exception_type == "SIGSEGV");
+	CHECK(recovered[0].frozen_metadata.common.release == "chain-test");
+}
+
+#endif // defined(OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS)
+#endif // defined(__linux__)
