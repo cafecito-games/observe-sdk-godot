@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CACHE_ROOT="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
-EXPECTED_SHA256="f84a48dcc096b959c222017a0e68d4e33407f3986c43ff2c949a68c63f7bf2c3"
+EXPECTED_SHA256="0d82c205b7ef2abbbf09f8c92cce20e88b0d157836937929493e8acfd1fb51da"
 
 GODOT_BIN="${GODOT_BIN:-godot}"
 OUTPUT_PATH="${CACHE_ROOT}/src/godot-api/extension_api.json"

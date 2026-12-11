@@ -55,6 +55,19 @@ print(deps[sys.argv[2]][sys.argv[3]])
 ' "${MANIFEST}" "${dep_name}" "${field_name}"
 }
 
+normalize_dependency_layout() {
+    local dep_name="$1"
+    local target_dir="$2"
+
+    if [[ "${dep_name}" == "godot-linux-editor" ]]; then
+        local extracted_editor="${target_dir}/godot.linuxbsd.editor.x86_64"
+        local stable_editor="${target_dir}/godot_linux_editor.x86_64"
+        if [[ -x "${extracted_editor}" && ! -e "${stable_editor}" ]]; then
+            ln -s "godot.linuxbsd.editor.x86_64" "${stable_editor}"
+        fi
+    fi
+}
+
 fetch_one() {
     local dep_name="$1"
     local url filename expected_sha extract_rel strip_components
@@ -70,6 +83,7 @@ fetch_one() {
     local stamp_path="${target_dir}/.verified-${dep_name}-${expected_sha}"
 
     if [[ -f "${stamp_path}" ]]; then
+        normalize_dependency_layout "${dep_name}" "${target_dir}"
         echo "[ok] ${dep_name} already verified at ${target_dir}"
         return 0
     fi
@@ -123,6 +137,7 @@ fetch_one() {
             ;;
     esac
 
+    normalize_dependency_layout "${dep_name}" "${target_dir}"
     touch "${stamp_path}"
     echo "[verified] ${dep_name} (${expected_sha})"
 }
