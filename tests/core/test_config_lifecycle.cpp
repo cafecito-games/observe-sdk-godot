@@ -628,7 +628,7 @@ void test_atomic_write_file() {
 	EXPECT_TRUE(read_file_text(target) == payload_v2);
 
 	// Check 0600 permissions and size
-	struct stat file_stat{};
+	struct stat file_stat {};
 	EXPECT_TRUE(::stat(target.c_str(), &file_stat) == 0);
 	EXPECT_TRUE((file_stat.st_mode & 0777) == 0600);
 	EXPECT_TRUE(static_cast<std::size_t>(file_stat.st_size) == payload_v2.size());

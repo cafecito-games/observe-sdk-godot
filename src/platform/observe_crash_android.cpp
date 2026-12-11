@@ -1534,7 +1534,7 @@ core::Status install_android_native_crash_handler(const AndroidCrashHandlerConfi
 		g_alt_stack_installed = true;
 	}
 
-	struct sigaction action{};
+	struct sigaction action {};
 	action.sa_sigaction = &android_posix_signal_handler;
 	sigemptyset(&action.sa_mask);
 	action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
