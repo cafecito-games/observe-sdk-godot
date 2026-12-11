@@ -4,15 +4,18 @@
 #include "integrations/observe_integrations.h"
 
 #include "integrations/observe_attachment_processors.h"
+#include "integrations/observe_godot_logger.h"
 
 namespace observe::integrations {
 
 void register_integrations() noexcept {
+	register_godot_logger_integration();
 	register_attachment_processors_integration();
 }
 
 void unregister_integrations() noexcept {
 	unregister_attachment_processors_integration();
+	unregister_godot_logger_integration();
 }
 
 } // namespace observe::integrations

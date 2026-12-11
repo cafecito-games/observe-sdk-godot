@@ -1,0 +1,16 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="ObserveLoggerConformance"
+config/features=PackedStringArray("4.7")
+
+[debug]
+
+settings/gdscript/always_track_local_variables=true
+
+[observe]
+
+config/enabled=true
+config/auto_init=false
