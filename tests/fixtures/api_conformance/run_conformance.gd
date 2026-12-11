@@ -245,7 +245,7 @@ func _test_config_precedence_and_redaction() -> void:
 	_assert_true(not active_summary.contains("ps-secret-key-do-not-leak"), "Active redacted summary never leaks project_key")
 
 	# Explicit options override both env and Project Settings
-	ObserveSDK.shutdown()
+	ObserveSDK.shutdown(0)
 	var explicit := ObserveOptions.new()
 	explicit.environment = "from_explicit"
 	explicit.project_key = "explicit-super-secret"
@@ -257,9 +257,17 @@ func _test_config_precedence_and_redaction() -> void:
 	_assert_true(not explicit_summary.contains("explicit-super-secret"), "Explicit project_key is redacted")
 
 	# Callable init path
-	ObserveSDK.shutdown()
+	ObserveSDK.shutdown(0)
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	var test_spool := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
 	var cb_err := ObserveSDK.initialize_with_callable(func(opts: ObserveOptions) -> void:
 		opts.distribution = "build-42"
+		if not test_endpoint.is_empty():
+			opts.endpoint = test_endpoint
+		if not test_spool.is_empty():
+			opts.spool_directory = test_spool
+		opts.flush_interval_ms = 200
+		opts.attempt_timeout_ms = 2000
 	)
 	_assert_eq(cb_err, ObserveSDK.ERROR_OK, "initialize_with_callable succeeds")
 	_assert_true(ObserveSDK.get_redacted_config_summary().contains("distribution=\"build-42\""), "Callable init applies distribution")
@@ -417,8 +425,14 @@ func _test_hooks_and_sampling() -> void:
 	_assert_eq(crumb_res.get_error_code(), ObserveSDK.ERROR_FILTERED_OUT, "before_breadcrumb returning null discards breadcrumb")
 
 	# error_sample_rate = 0.0 drops all events with empty event_id
-	ObserveSDK.shutdown()
+	ObserveSDK.shutdown(0)
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	var test_spool := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
 	var zero_sample := ObserveOptions.new()
+	if not test_endpoint.is_empty():
+		zero_sample.endpoint = test_endpoint
+	if not test_spool.is_empty():
+		zero_sample.spool_directory = test_spool
 	zero_sample.error_sample_rate = 0.0
 	zero_sample.auto_session_tracking = false
 	_assert_eq(ObserveSDK.initialize(zero_sample), ObserveSDK.ERROR_OK, "Init with error_sample_rate=0.0 succeeds")
@@ -432,12 +446,20 @@ func _test_hooks_and_sampling() -> void:
 
 
 func _test_scopes_spans_feedback_sessions_and_queue() -> void:
-	ObserveSDK.shutdown()
+	ObserveSDK.shutdown(0)
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	var test_spool := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
 	var opts := ObserveOptions.new()
+	if not test_endpoint.is_empty():
+		opts.endpoint = test_endpoint
+	if not test_spool.is_empty():
+		opts.spool_directory = test_spool
 	opts.error_sample_rate = 1.0
 	opts.trace_sample_rate = 1.0
 	opts.max_queue_capacity = 32
 	opts.batch_size = 16
+	opts.flush_interval_ms = 200
+	opts.attempt_timeout_ms = 2000
 	opts.auto_session_tracking = false
 	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "Re-init for scope/span/queue tests succeeds")
 
@@ -548,10 +570,16 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 	_assert_true(delivered_ids.has(fb_res.get_event_id()), "delivery_succeeded signal fires for accepted feedback")
 
 	# Bounded queue capacity enforcement (rejects new records when full without eviction)
-	ObserveSDK.shutdown()
+	ObserveSDK.shutdown(500)
 	var bounded_opts := ObserveOptions.new()
+	if not test_endpoint.is_empty():
+		bounded_opts.endpoint = test_endpoint
+	bounded_opts.project_id = "slow-queue-proj"
 	bounded_opts.max_queue_capacity = 2
 	bounded_opts.batch_size = 2
+	bounded_opts.flush_interval_ms = 60000
+	bounded_opts.attempt_timeout_ms = 2000
+	bounded_opts.max_attempts = 1
 	bounded_opts.auto_session_tracking = false
 	_assert_eq(ObserveSDK.initialize(bounded_opts), ObserveSDK.ERROR_OK, "Bounded queue init succeeds")
 	_assert_true(ObserveSDK.capture_message("q1").is_accepted(), "Queue slot 1 accepted")
@@ -572,7 +600,7 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 
 func _test_repeatable_shutdown() -> void:
 	for i in range(3):
-		var op := ObserveSDK.shutdown(2000)
+		var op := ObserveSDK.shutdown(500)
 		_assert_true(op.is_done(), "shutdown #%d completes" % i)
 		_assert_eq(op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown #%d returns ERROR_OK" % i)
 	_assert_true(not ObserveSDK.is_initialized(), "SDK is not initialized after shutdown")

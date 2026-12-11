@@ -9,14 +9,14 @@ commits, test commands, and artifact evidence before changing a package to `veri
 | --- | --- | --- | --- | --- |
 | WP00 pins and feasibility | verified | coordinator + WP00 swarm | — | ADRs 0004–0008, `docs/dependencies.md`, `scripts/deps-manifest.json`, `scripts/fetch-deps.sh`, `spikes/apple/`, `spikes/platforms/` |
 | WP01 foundation/build | verified | coordinator + WP01 swarm | WP00 | `task ci` (format, lint, headers, no-sentry, shellcheck, swiftlint, clang-tidy, CTest, Swift Testing 4/4), `task docs:check`, `core-asan`/`core-tsan`, macOS arm64 GDExtension headless Godot load, iOS device+sim xcodebuild, Android Gradle 8.11.1 + `godot-lib` AAR + JUnit4 |
-| WP02 API/config/lifecycle | in progress | wp02-godot-api + coordinator | WP01 | Core config/lifecycle/CSPRNG/atomic-FS verified (`doctest` + ASan + TSan, 776 assertions); Godot `Observe*` API bindings in progress |
-| WP03 records/scope/hooks | in progress | wp02-godot-api + coordinator | WP02 | Core IDs/validation/scopes/hooks/sampler verified (`doctest` + ASan + TSan, 13,507 assertions); Godot API wiring in progress |
+| WP02 API/config/lifecycle | verified | wp02-core-config + wp02-godot-api + coordinator | WP01 | 16 `Observe*` classes, Project Settings, XML docs zero drift (`task docs:check`), 2,202 headless Godot assertions with real HTTP delivery (`scripts/test-godot-api.sh`), 2,106 C++ `doctest` assertions (debug/ASan/TSan) |
+| WP03 records/scope/hooks | verified | wp03-records-scope + wp02-godot-api + coordinator | WP02 | 13,507 C++ `doctest` assertions (debug/ASan/TSan) + headless Godot copy/cycle/hook/scope/span conformance |
 | WP04 wire/fixtures | verified | wp04-wire-fixtures + coordinator | WP01 + WP03 interfaces | `observe_test_wire_encoder` (125 assertions, debug/ASan/TSan), 7 golden envelopes, and live Observe `v0.11.1` Query API round-trip (`scripts/test-wire-blackbox.sh`) verifying all 8 item types |
-| WP05 delivery/spool | in progress | wp05-delivery-spool | WP02–WP04 | Implementing bounded queue, FIFO batching, priority atomic spool, native HTTP adapters, retries/rate-limits, watermarks, stats, client reports, and full failure matrix |
-| WP06 Godot diagnostics | not started | — | WP03 + WP05 | — |
-| WP07 attachments/feedback | not started | — | WP03 + WP05 | — |
-| WP08 metrics | not started | — | WP03 + WP05 | — |
-| WP09 tracing/sessions | not started | — | WP03 + WP05 | — |
+| WP05 delivery/spool | verified | wp05-delivery-spool + coordinator | WP02–WP04 | `observe_test_delivery_engine` (12 cases, 609 assertions across full failure matrix, debug/ASan/TSan, live macOS `NSURLSession` loopback) + wired into `ObserveRuntimeHub` with headless Godot delivery verified |
+| WP06 Godot diagnostics | in progress | wp06-godot-logger | WP03 + WP05 | Implementing Godot logger integration, masks, source context/vars, recursion guard, throttling, and tests |
+| WP07 attachments/feedback | in progress | wp07-attachments-ui | WP03 + WP05 | Implementing screenshot, scene-tree, recent-log attachments, reusable feedback UI, and live Observe tests |
+| WP08 metrics | in progress | wp08-auto-metrics | WP03 + WP05 | Implementing opt-in frame/FPS, rendering, memory, network collectors, scheduler, and live Observe tests |
+| WP09 tracing/sessions | in progress | wp09-tracing-sessions | WP03 + WP05 | Implementing W3C traceparent allowlist, session lifecycle/background timeout, lifecycle spans, and live Observe tests |
 | WP10 Linux | not started | — | WP05–WP09 | — |
 | WP11 Android | not started | — | stable platform seam + WP10 reference | — |
 | WP12 Apple | not started | — | stable platform seam + WP10 reference | — |

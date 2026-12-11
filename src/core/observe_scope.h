@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/observe_config.h"
 #include "core/observe_records.h"
 
 #include <cstddef>
@@ -20,8 +21,6 @@
 #include <vector>
 
 namespace observe::core {
-
-inline constexpr std::size_t kDefaultMaxBreadcrumbs = 100U;
 
 struct ScopeSnapshot {
 	std::map<std::string, std::string> tags;

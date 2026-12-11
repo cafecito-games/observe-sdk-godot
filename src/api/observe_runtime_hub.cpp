@@ -5,6 +5,7 @@
 
 #include "core/observe_ids.h"
 #include "core/observe_sampler.h"
+#include "transport/observe_delivery_engine.h"
 
 #include <chrono>
 #include <utility>
@@ -14,16 +15,7 @@ namespace observe::api {
 
 namespace {
 
-struct QueuedEnvelopeItem {
-	using Payload =
-		std::variant<core::EventRecord, core::LogRecord, core::MetricRecord,
-					 core::TransactionRecord, core::FeedbackRecord, core::SessionRecord>;
-
-	std::string event_id;
-	Payload payload;
-};
-
-class InMemoryBoundedSink final : public TelemetryBackendSink {
+class DeliveryEngineBackendSink final : public TelemetryBackendSink {
 public:
 	void set_delivery_callback(DeliveryOutcomeCallback callback) override {
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -31,105 +23,196 @@ public:
 	}
 
 	core::Status start(const core::ObserveConfig &config) override {
+		std::shared_ptr<transport::DeliveryEngine> old_engine;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			old_engine = std::move(engine_);
+		}
+		if (old_engine) {
+			(void)old_engine->shutdown(0U);
+		}
+
+		auto new_engine = std::make_shared<transport::DeliveryEngine>(config);
+		const core::Status start_status = new_engine->start();
+		if (!start_status.ok()) {
+			return start_status;
+		}
 		std::lock_guard<std::mutex> lock(mutex_);
-		max_capacity_ = config.max_queue_capacity;
-		running_ = true;
+		engine_ = std::move(new_engine);
 		return core::Status::success();
 	}
 
 	core::Status enqueue_event(core::EventRecord record) override {
-		std::string id = record.event_id;
-		return enqueue_item(std::move(id), std::move(record));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!engine_) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery engine is not running.");
+		}
+		return engine_->enqueue_event(std::move(record)).status;
 	}
 
 	core::Status enqueue_log(core::LogRecord record) override {
-		return enqueue_item({}, std::move(record));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!engine_) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery engine is not running.");
+		}
+		return engine_->enqueue_log(std::move(record)).status;
 	}
 
 	core::Status enqueue_metric(core::MetricRecord record) override {
-		return enqueue_item({}, std::move(record));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!engine_) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery engine is not running.");
+		}
+		return engine_->enqueue_metric(std::move(record)).status;
 	}
 
 	core::Status enqueue_transaction(core::TransactionRecord record) override {
-		std::string id = record.event_id;
-		return enqueue_item(std::move(id), std::move(record));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!engine_) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery engine is not running.");
+		}
+		return engine_->enqueue_transaction(std::move(record)).status;
 	}
 
 	core::Status enqueue_feedback(core::FeedbackRecord record) override {
-		std::string id = record.event_id;
-		return enqueue_item(std::move(id), std::move(record));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!engine_) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery engine is not running.");
+		}
+		return engine_->enqueue_feedback(std::move(record)).status;
 	}
 
 	core::Status enqueue_session(core::SessionRecord record) override {
-		return enqueue_item({}, std::move(record));
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (!engine_) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery engine is not running.");
+		}
+		return engine_->enqueue_session(std::move(record)).status;
 	}
 
-	core::Status flush(uint32_t /*timeout_ms*/) override {
-		std::vector<std::string> delivered_ids;
-		DeliveryOutcomeCallback callback_copy;
+	core::Status flush(uint32_t timeout_ms) override {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			delivered_ids.reserve(queue_.size());
-			while (!queue_.empty()) {
-				QueuedEnvelopeItem item = std::move(queue_.front());
-				queue_.pop_front();
-				++stats_.sent;
-				++stats_.acknowledged;
-				if (!item.event_id.empty()) {
-					delivered_ids.push_back(std::move(item.event_id));
-				}
-			}
-			callback_copy = callback_;
+			engine_copy = engine_;
 		}
-		if (callback_copy) {
-			for (const std::string &id : delivered_ids) {
-				callback_copy(id, core::ErrorCode::Ok, {});
-			}
+		if (!engine_copy) {
+			return core::Status::failure(core::ErrorCode::NotInitialized,
+										 "Delivery engine is not initialized.");
 		}
-		return core::Status::success();
+		const transport::FlushResult result = engine_copy->flush(timeout_ms);
+		poll_outcomes();
+		return result.status;
 	}
 
 	core::Status shutdown(uint32_t timeout_ms) override {
-		const core::Status flush_status = flush(timeout_ms);
+		std::shared_ptr<transport::DeliveryEngine> old_engine;
+		DeliveryOutcomeCallback callback_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			running_ = false;
-			queue_.clear();
+			old_engine = std::move(engine_);
+			callback_copy = callback_;
 		}
-		return flush_status;
+		if (!old_engine) {
+			return core::Status::success();
+		}
+		const core::Status shutdown_status = old_engine->shutdown(timeout_ms);
+		dispatch_outcomes(old_engine->drain_outcomes(), callback_copy);
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			last_stats_ = to_snapshot(old_engine->stats());
+		}
+		return shutdown_status;
+	}
+
+	void notify_background() override {
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (engine_) {
+			engine_->notify_background();
+		}
+	}
+
+	void poll_outcomes() override {
+		std::vector<transport::DeliveryOutcome> outcomes;
+		DeliveryOutcomeCallback callback_copy;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (!engine_) {
+				return;
+			}
+			outcomes = engine_->drain_outcomes();
+			callback_copy = callback_;
+		}
+		dispatch_outcomes(outcomes, callback_copy);
 	}
 
 	DeliveryStatsSnapshot stats() const override {
 		std::lock_guard<std::mutex> lock(mutex_);
-		return stats_;
+		if (engine_) {
+			return to_snapshot(engine_->stats());
+		}
+		return last_stats_;
 	}
 
 private:
-	core::Status enqueue_item(std::string event_id, QueuedEnvelopeItem::Payload payload) {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!running_) {
-			return core::Status::failure(core::ErrorCode::ShuttingDown,
-										 "Delivery sink is not running.");
+	static DeliveryStatsSnapshot to_snapshot(const transport::DeliveryStats &source) noexcept {
+		DeliveryStatsSnapshot out;
+		out.accepted = source.accepted;
+		out.sent = source.sent;
+		out.acknowledged = source.acknowledged;
+		out.retried = source.retried;
+		out.rejected_invalid = source.rejected_invalid;
+		out.rejected_queue_full = source.rejected_queue_full;
+		out.rejected_disabled = source.rejected_disabled;
+		out.rejected_shutting_down = source.rejected_shutting_down;
+		out.filtered_out = source.filtered_out;
+		out.sampled_out = source.sampled_out;
+		out.spooled = source.spooled;
+		out.evicted_spool = source.evicted_spool;
+		out.quarantined = source.quarantined;
+		out.recovered = source.recovered;
+		out.permanent_failures = source.permanent_failures;
+		out.client_reports_sent = source.client_reports_sent;
+		return out;
+	}
+
+	static void dispatch_outcomes(const std::vector<transport::DeliveryOutcome> &outcomes,
+								  const DeliveryOutcomeCallback &callback) {
+		if (!callback) {
+			return;
 		}
-		if (queue_.size() >= max_capacity_) {
-			return core::Status::failure(core::ErrorCode::QueueFull,
-										 "Bounded telemetry queue is full.");
+		for (const transport::DeliveryOutcome &outcome : outcomes) {
+			if (outcome.kind == transport::DeliveryOutcome::Kind::Acknowledged) {
+				for (const std::string &event_id : outcome.event_ids) {
+					callback(event_id, core::ErrorCode::Ok, {});
+				}
+			} else if (outcome.kind == transport::DeliveryOutcome::Kind::PermanentFailure) {
+				if (outcome.event_ids.empty()) {
+					callback({}, outcome.error_code, outcome.message);
+				} else {
+					for (const std::string &event_id : outcome.event_ids) {
+						callback(event_id, outcome.error_code, outcome.message);
+					}
+				}
+			}
 		}
-		queue_.push_back(QueuedEnvelopeItem{std::move(event_id), std::move(payload)});
-		return core::Status::success();
 	}
 
 	mutable std::mutex mutex_;
-	std::size_t max_capacity_ = core::kDefaultMaxQueueCapacity;
-	bool running_ = false;
-	std::deque<QueuedEnvelopeItem> queue_;
-	DeliveryStatsSnapshot stats_;
+	std::shared_ptr<transport::DeliveryEngine> engine_;
+	DeliveryStatsSnapshot last_stats_;
 	DeliveryOutcomeCallback callback_;
 };
 
 } // namespace
 
-ObserveRuntimeHub::ObserveRuntimeHub() : sink_(std::make_unique<InMemoryBoundedSink>()) {
+ObserveRuntimeHub::ObserveRuntimeHub() : sink_(std::make_unique<DeliveryEngineBackendSink>()) {
 	sink_->set_delivery_callback(
 		[this](const std::string &event_id, core::ErrorCode code, const std::string &message) {
 			on_delivery_outcome(event_id, code, message);
@@ -248,6 +331,13 @@ core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 
 	(void)lifecycle_.complete_shutdown();
 	return sink_status;
+}
+
+void ObserveRuntimeHub::notify_background() {
+	std::lock_guard<std::mutex> lock(sink_mutex_);
+	if (sink_) {
+		sink_->notify_background();
+	}
 }
 
 bool ObserveRuntimeHub::is_initialized() const {
@@ -853,6 +943,12 @@ void ObserveRuntimeHub::record_invalid_rejection(core::TelemetryCategory categor
 }
 
 std::vector<MainThreadEvent> ObserveRuntimeHub::drain_main_thread_events() {
+	{
+		std::lock_guard<std::mutex> sink_lock(sink_mutex_);
+		if (sink_) {
+			sink_->poll_outcomes();
+		}
+	}
 	std::vector<MainThreadEvent> drained;
 	std::lock_guard<std::mutex> lock(events_mutex_);
 	drained.reserve(pending_events_.size());

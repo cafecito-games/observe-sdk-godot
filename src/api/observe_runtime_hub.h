@@ -79,6 +79,8 @@ public:
 	[[nodiscard]] virtual core::Status enqueue_session(core::SessionRecord record) = 0;
 	[[nodiscard]] virtual core::Status flush(uint32_t timeout_ms) = 0;
 	[[nodiscard]] virtual core::Status shutdown(uint32_t timeout_ms) = 0;
+	virtual void notify_background() {}
+	virtual void poll_outcomes() {}
 	[[nodiscard]] virtual DeliveryStatsSnapshot stats() const = 0;
 };
 
@@ -107,6 +109,7 @@ public:
 	[[nodiscard]] core::Status initialize(const core::ObserveConfig &config);
 	[[nodiscard]] core::Status flush(uint32_t timeout_ms);
 	[[nodiscard]] core::Status shutdown(uint32_t timeout_ms);
+	void notify_background();
 
 	[[nodiscard]] bool is_initialized() const;
 	[[nodiscard]] bool is_enabled() const;

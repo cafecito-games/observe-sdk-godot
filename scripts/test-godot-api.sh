@@ -189,13 +189,72 @@ if ! manifest_lib_rel="$(resolve_manifest_library_relpath "${host_os}")"; then
 fi
 
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/observe-godot-api-test.XXXXXX")"
+server_pid=""
 cleanup() {
+    if [[ -n "${server_pid}" ]]; then
+        kill "${server_pid}" >/dev/null 2>&1 || true
+        wait "${server_pid}" >/dev/null 2>&1 || true
+    fi
     rm -rf "${tmp_dir}"
 }
 trap cleanup EXIT
 
 stage_project="${tmp_dir}/project"
-mkdir -p "${stage_project}/addons" "${stage_project}/.godot"
+spool_dir="${tmp_dir}/spool"
+server_port_file="${tmp_dir}/receiver.port"
+server_log_file="${tmp_dir}/receiver.log"
+mkdir -p "${stage_project}/addons" "${stage_project}/.godot" "${spool_dir}"
+
+python3 - "${server_port_file}" "${server_log_file}" <<'PY' &
+import http.server
+import socketserver
+import sys
+import time
+
+port_file = sys.argv[1]
+log_file = sys.argv[2]
+
+class EnvelopeHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        auth = self.headers.get("X-Sentry-Auth", "")
+        if "/slow-queue-proj/" in self.path:
+            time.sleep(0.5)
+        with open(log_file, "a", encoding="utf-8") as handle:
+            handle.write(f"POST {self.path} len={len(body)} auth={bool(auth)}\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"id":"ok"}')
+
+    def log_message(self, format, *args):
+        return
+
+class ReusableTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+with ReusableTCPServer(("127.0.0.1", 0), EnvelopeHandler) as httpd:
+    port = httpd.server_address[1]
+    with open(port_file, "w", encoding="utf-8") as handle:
+        handle.write(str(port))
+    httpd.serve_forever()
+PY
+server_pid=$!
+
+for _ in $(seq 1 50); do
+    if [[ -s "${server_port_file}" ]]; then
+        break
+    fi
+    sleep 0.05
+done
+
+if [[ ! -s "${server_port_file}" ]]; then
+    echo "error: local HTTP test receiver failed to start" >&2
+    exit 1
+fi
+receiver_port="$(cat "${server_port_file}")"
+test_endpoint="http://127.0.0.1:${receiver_port}"
 
 cp "${FIXTURE_DIR}/project.godot" "${stage_project}/project.godot"
 cp "${FIXTURE_DIR}/run_conformance.gd" "${stage_project}/run_conformance.gd"
@@ -209,7 +268,7 @@ cp "${resolved_binary}" "${target_lib_path}"
 
 log_file="${tmp_dir}/godot_output.log"
 
-echo "[test] running headless Godot API conformance suite via ${resolved_godot}"
+echo "[test] running headless Godot API conformance suite via ${resolved_godot} (endpoint=${test_endpoint})"
 set +e
 env \
     -u OBSERVE_ENDPOINT \
@@ -222,6 +281,8 @@ env \
     -u OBSERVE_DEBUG \
     OBSERVE_ENVIRONMENT="from_env" \
     OBSERVE_SERVICE="from_env_service" \
+    OBSERVE_TEST_ENDPOINT="${test_endpoint}" \
+    OBSERVE_TEST_SPOOL_DIR="${spool_dir}" \
     "${resolved_godot}" \
     --headless \
     --path "${stage_project}" \
@@ -248,4 +309,9 @@ if ! grep -q '^\[PASS\] Observe Godot API conformance suite passed' "${log_file}
     exit 1
 fi
 
-echo "[ok] headless Godot API conformance suite passed cleanly with zero errors"
+if [[ ! -s "${server_log_file}" ]] || ! grep -q 'POST /api/ps-project/envelope/.*auth=True' "${server_log_file}"; then
+    echo "error: local HTTP receiver did not observe real delivered envelopes from Godot" >&2
+    exit 1
+fi
+
+echo "[ok] headless Godot API conformance suite passed cleanly with real HTTP delivery verified"
