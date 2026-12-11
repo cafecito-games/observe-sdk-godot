@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ObserveAttachment" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="from_bytes" qualifiers="static">
+			<return type="ObserveAttachment" />
+			<param index="0" name="bytes" type="PackedByteArray" />
+			<param index="1" name="filename" type="String" />
+			<param index="2" name="content_type" type="String" default="&quot;application/octet-stream&quot;" />
+			<param index="3" name="attachment_type" type="String" default="&quot;event.attachment&quot;" />
+			<description>
+			</description>
+		</method>
+		<method name="from_file" qualifiers="static">
+			<return type="ObserveAttachment" />
+			<param index="0" name="path" type="String" />
+			<param index="1" name="filename" type="String" default="&quot;&quot;" />
+			<param index="2" name="content_type" type="String" default="&quot;application/octet-stream&quot;" />
+			<param index="3" name="attachment_type" type="String" default="&quot;event.attachment&quot;" />
+			<description>
+			</description>
+		</method>
+		<method name="get_bytes" qualifiers="const">
+			<return type="PackedByteArray" />
+			<description>
+			</description>
+		</method>
+		<method name="get_size" qualifiers="const">
+			<return type="int" />
+			<description>
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="attachment_type" type="String" setter="set_attachment_type" getter="get_attachment_type" default="&quot;event.attachment&quot;">
+		</member>
+		<member name="content_type" type="String" setter="set_content_type" getter="get_content_type" default="&quot;application/octet-stream&quot;">
+		</member>
+		<member name="file_path" type="String" setter="set_file_path" getter="get_file_path" default="&quot;&quot;">
+		</member>
+		<member name="filename" type="String" setter="set_filename" getter="get_filename" default="&quot;&quot;">
+		</member>
+	</members>
+</class>

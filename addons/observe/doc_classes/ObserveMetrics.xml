@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ObserveMetrics" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="count">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="value" type="float" default="1.0" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="distribution">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="value" type="float" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="gauge">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="value" type="float" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+	</methods>
+</class>

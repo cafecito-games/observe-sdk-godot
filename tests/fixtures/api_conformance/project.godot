@@ -1,0 +1,18 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="ObserveAPIConformance"
+config/features=PackedStringArray("4.7")
+
+[observe]
+
+config/enabled=true
+config/auto_init=false
+config/endpoint="https://ps.observe.invalid"
+config/project_id="ps-project"
+config/project_key="ps-secret-key-do-not-leak"
+common/service="from_project_settings_service"
+common/environment="from_project_settings"
+common/release="1.2.3-ps"

@@ -4,10 +4,119 @@
 @tool
 extends EditorPlugin
 
+const _LOGGER_MASK_HINT := "Error:1,Warning:2,Script:4,Shader:8,Message:128"
+const _LEVEL_HINT := "Trace:0,Debug:1,Info:2,Warning:3,Error:4,Fatal:5"
+
+var _registered_keys: PackedStringArray = PackedStringArray()
+
 
 func _enter_tree() -> void:
-	pass
+	_register_project_settings()
 
 
 func _exit_tree() -> void:
-	pass
+	_registered_keys.clear()
+
+
+func _define_setting(
+	setting_name: String,
+	default_value: Variant,
+	value_type: int,
+	hint: int = PROPERTY_HINT_NONE,
+	hint_string: String = ""
+) -> void:
+	if not ProjectSettings.has_setting(setting_name):
+		ProjectSettings.set_setting(setting_name, default_value)
+	ProjectSettings.set_initial_value(setting_name, default_value)
+	ProjectSettings.add_property_info({
+		"name": setting_name,
+		"type": value_type,
+		"hint": hint,
+		"hint_string": hint_string,
+	})
+	_registered_keys.append(setting_name)
+
+
+func _register_project_settings() -> void:
+	_registered_keys.clear()
+
+	# Core identity and lifecycle
+	_define_setting("observe/config/enabled", true, TYPE_BOOL)
+	_define_setting("observe/config/auto_init", true, TYPE_BOOL)
+	_define_setting("observe/config/endpoint", "", TYPE_STRING)
+	_define_setting("observe/config/project_id", "", TYPE_STRING)
+	_define_setting("observe/config/project_key", "", TYPE_STRING)
+	_define_setting("observe/config/debug", false, TYPE_BOOL)
+	_define_setting("observe/config/init_in_editor", false, TYPE_BOOL)
+
+	# Common semantic fields
+	_define_setting("observe/common/service", "", TYPE_STRING)
+	_define_setting("observe/common/server_id", "", TYPE_STRING)
+	_define_setting("observe/common/environment", "", TYPE_STRING)
+	_define_setting("observe/common/release", "", TYPE_STRING)
+	_define_setting("observe/common/distribution", "", TYPE_STRING)
+
+	# Limits and durability
+	_define_setting("observe/limits/max_queue_capacity", 1024, TYPE_INT, PROPERTY_HINT_RANGE, "1,1048576,1")
+	_define_setting("observe/limits/batch_size", 100, TYPE_INT, PROPERTY_HINT_RANGE, "1,1048576,1")
+	_define_setting("observe/limits/flush_interval_ms", 1000, TYPE_INT, PROPERTY_HINT_RANGE, "1,3600000,1")
+	_define_setting("observe/limits/attempt_timeout_ms", 10000, TYPE_INT, PROPERTY_HINT_RANGE, "1,3600000,1")
+	_define_setting("observe/limits/max_attempts", 3, TYPE_INT, PROPERTY_HINT_RANGE, "1,100,1")
+	_define_setting("observe/limits/max_spool_bytes", 33554432, TYPE_INT, PROPERTY_HINT_RANGE, "1,1073741824,1")
+	_define_setting("observe/limits/max_envelope_bytes", 20971520, TYPE_INT, PROPERTY_HINT_RANGE, "1,104857600,1")
+	_define_setting("observe/limits/max_attachment_bytes", 10485760, TYPE_INT, PROPERTY_HINT_RANGE, "1,104857600,1")
+	_define_setting("observe/limits/max_error_response_bytes", 65536, TYPE_INT, PROPERTY_HINT_RANGE, "1,4194304,1")
+	_define_setting("observe/limits/max_breadcrumbs", 100, TYPE_INT, PROPERTY_HINT_RANGE, "1,10000,1")
+	_define_setting("observe/limits/spool_directory", "", TYPE_STRING)
+
+	# Sampling and tracing
+	_define_setting("observe/tracing/error_sample_rate", 1.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0.0,1.0,0.01")
+	_define_setting("observe/tracing/trace_sample_rate", 0.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0.0,1.0,0.01")
+	_define_setting("observe/tracing/trace_propagation_targets", PackedStringArray(), TYPE_PACKED_STRING_ARRAY)
+	_define_setting("observe/tracing/trace_lifecycle_spans", false, TYPE_BOOL)
+
+	# Sessions
+	_define_setting("observe/sessions/auto_session_tracking", true, TYPE_BOOL)
+	_define_setting("observe/sessions/session_background_timeout_ms", 30000, TYPE_INT, PROPERTY_HINT_RANGE, "1,86400000,1")
+
+	# Logger integration
+	_define_setting("observe/logger/enabled", true, TYPE_BOOL)
+	_define_setting("observe/logger/event_mask", 1 | 4 | 8, TYPE_INT, PROPERTY_HINT_FLAGS, _LOGGER_MASK_HINT)
+	_define_setting("observe/logger/log_mask", 2, TYPE_INT, PROPERTY_HINT_FLAGS, _LOGGER_MASK_HINT)
+	_define_setting("observe/logger/breadcrumb_mask", 1 | 2 | 4 | 8, TYPE_INT, PROPERTY_HINT_FLAGS, _LOGGER_MASK_HINT)
+	_define_setting("observe/logger/include_source_context", true, TYPE_BOOL)
+	_define_setting("observe/logger/include_local_variables", false, TYPE_BOOL)
+	_define_setting("observe/logger/events_per_frame", 5, TYPE_INT, PROPERTY_HINT_RANGE, "1,10000,1")
+	_define_setting("observe/logger/repeated_error_window_ms", 1000, TYPE_INT, PROPERTY_HINT_RANGE, "1,3600000,1")
+	_define_setting("observe/logger/throttle_events", 20, TYPE_INT, PROPERTY_HINT_RANGE, "1,100000,1")
+	_define_setting("observe/logger/throttle_window_ms", 10000, TYPE_INT, PROPERTY_HINT_RANGE, "1,3600000,1")
+
+	# Privacy and attachments
+	_define_setting("observe/privacy/send_default_pii", false, TYPE_BOOL)
+	_define_setting("observe/attachments/attach_log", true, TYPE_BOOL)
+	_define_setting("observe/attachments/attach_screenshot", false, TYPE_BOOL)
+	_define_setting("observe/attachments/screenshot_level", 5, TYPE_INT, PROPERTY_HINT_ENUM, _LEVEL_HINT)
+	_define_setting("observe/attachments/attach_scene_tree", false, TYPE_BOOL)
+	_define_setting("observe/attachments/max_scene_tree_nodes", 2000, TYPE_INT, PROPERTY_HINT_RANGE, "1,100000,1")
+	_define_setting("observe/attachments/max_scene_tree_depth", 64, TYPE_INT, PROPERTY_HINT_RANGE, "1,512,1")
+	_define_setting("observe/attachments/allowed_attachment_roots", PackedStringArray(), TYPE_PACKED_STRING_ARRAY)
+
+	# Automatic metrics
+	_define_setting("observe/metrics/auto_frame_enabled", false, TYPE_BOOL)
+	_define_setting("observe/metrics/auto_frame_interval_seconds", 1.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1.0,86400.0,0.5")
+	_define_setting("observe/metrics/auto_rendering_enabled", false, TYPE_BOOL)
+	_define_setting("observe/metrics/auto_rendering_interval_seconds", 1.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1.0,86400.0,0.5")
+	_define_setting("observe/metrics/auto_memory_enabled", false, TYPE_BOOL)
+	_define_setting("observe/metrics/auto_memory_interval_seconds", 60.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1.0,86400.0,0.5")
+	_define_setting("observe/metrics/auto_network_enabled", false, TYPE_BOOL)
+	_define_setting("observe/metrics/auto_network_interval_seconds", 10.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1.0,86400.0,0.5")
+
+	# Platform crash, hang, and ANR options
+	_define_setting("observe/platform/native_crash_capture_enabled", true, TYPE_BOOL)
+	_define_setting("observe/platform/crash_capture_in_editor", false, TYPE_BOOL)
+	_define_setting("observe/platform/apple_app_hang_tracking_enabled", true, TYPE_BOOL)
+	_define_setting("observe/platform/apple_app_hang_timeout_ms", 5000, TYPE_INT, PROPERTY_HINT_RANGE, "100,300000,100")
+	_define_setting("observe/platform/apple_metrickit_enabled", false, TYPE_BOOL)
+	_define_setting("observe/platform/android_anr_detection_enabled", true, TYPE_BOOL)
+	_define_setting("observe/platform/android_anr_timeout_ms", 5000, TYPE_INT, PROPERTY_HINT_RANGE, "100,300000,100")
+	_define_setting("observe/platform/android_attach_anr_thread_dump", false, TYPE_BOOL)

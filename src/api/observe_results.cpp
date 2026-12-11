@@ -1,0 +1,294 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+#include "api/observe_results.h"
+
+#include "api/observe_variant_convert.h"
+
+#include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/core/class_db.hpp>
+
+#include <utility>
+
+namespace observe::api {
+
+void ObserveCaptureResult::_bind_methods() {
+	godot::ClassDB::bind_method(godot::D_METHOD("get_error_code"),
+								&ObserveCaptureResult::get_error_code);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_error_name"),
+								&ObserveCaptureResult::get_error_name);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_event_id"),
+								&ObserveCaptureResult::get_event_id);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_message"), &ObserveCaptureResult::get_message);
+	godot::ClassDB::bind_method(godot::D_METHOD("is_accepted"), &ObserveCaptureResult::is_accepted);
+}
+
+godot::Ref<ObserveCaptureResult>
+ObserveCaptureResult::from_core(const core::CaptureResult &result) {
+	godot::Ref<ObserveCaptureResult> wrapped;
+	wrapped.instantiate();
+	wrapped->result_ = result;
+	return wrapped;
+}
+
+int32_t ObserveCaptureResult::get_error_code() const {
+	return static_cast<int32_t>(result_.code);
+}
+
+godot::String ObserveCaptureResult::get_error_name() const {
+	return to_godot_string(core::error_code_name(result_.code));
+}
+
+godot::String ObserveCaptureResult::get_event_id() const {
+	return to_godot_string(result_.event_id);
+}
+
+godot::String ObserveCaptureResult::get_message() const {
+	return to_godot_string(result_.message);
+}
+
+bool ObserveCaptureResult::is_accepted() const {
+	return result_.accepted();
+}
+
+void ObserveVersionInfo::_bind_methods() {
+	godot::ClassDB::bind_method(godot::D_METHOD("get_version"), &ObserveVersionInfo::get_version);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_commit"), &ObserveVersionInfo::get_commit);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_build_variant"),
+								&ObserveVersionInfo::get_build_variant);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_platform_bridge"),
+								&ObserveVersionInfo::get_platform_bridge);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_crash_backend"),
+								&ObserveVersionInfo::get_crash_backend);
+}
+
+godot::Ref<ObserveVersionInfo> ObserveVersionInfo::from_core(const core::VersionInfo &info) {
+	godot::Ref<ObserveVersionInfo> wrapped;
+	wrapped.instantiate();
+	wrapped->info_ = info;
+	return wrapped;
+}
+
+godot::String ObserveVersionInfo::get_version() const {
+	return to_godot_string(info_.version);
+}
+
+godot::String ObserveVersionInfo::get_commit() const {
+	return to_godot_string(info_.commit);
+}
+
+godot::String ObserveVersionInfo::get_build_variant() const {
+	return to_godot_string(info_.build_variant);
+}
+
+godot::String ObserveVersionInfo::get_platform_bridge() const {
+	return to_godot_string(info_.platform_bridge);
+}
+
+godot::String ObserveVersionInfo::get_crash_backend() const {
+	return to_godot_string(info_.crash_backend);
+}
+
+void ObserveDeliveryStats::_bind_methods() {
+	godot::ClassDB::bind_method(godot::D_METHOD("get_accepted"),
+								&ObserveDeliveryStats::get_accepted);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_sent"), &ObserveDeliveryStats::get_sent);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_acknowledged"),
+								&ObserveDeliveryStats::get_acknowledged);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_retried"), &ObserveDeliveryStats::get_retried);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_rejected_invalid"),
+								&ObserveDeliveryStats::get_rejected_invalid);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_rejected_queue_full"),
+								&ObserveDeliveryStats::get_rejected_queue_full);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_rejected_disabled"),
+								&ObserveDeliveryStats::get_rejected_disabled);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_rejected_shutting_down"),
+								&ObserveDeliveryStats::get_rejected_shutting_down);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_filtered_out"),
+								&ObserveDeliveryStats::get_filtered_out);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_sampled_out"),
+								&ObserveDeliveryStats::get_sampled_out);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_spooled"), &ObserveDeliveryStats::get_spooled);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_evicted_spool"),
+								&ObserveDeliveryStats::get_evicted_spool);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_quarantined"),
+								&ObserveDeliveryStats::get_quarantined);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_recovered"),
+								&ObserveDeliveryStats::get_recovered);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_permanent_failures"),
+								&ObserveDeliveryStats::get_permanent_failures);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_client_reports_sent"),
+								&ObserveDeliveryStats::get_client_reports_sent);
+	godot::ClassDB::bind_method(godot::D_METHOD("to_dictionary"),
+								&ObserveDeliveryStats::to_dictionary);
+}
+
+godot::Ref<ObserveDeliveryStats>
+ObserveDeliveryStats::from_snapshot(const DeliveryStatsSnapshot &snapshot) {
+	godot::Ref<ObserveDeliveryStats> wrapped;
+	wrapped.instantiate();
+	wrapped->snapshot_ = snapshot;
+	return wrapped;
+}
+
+int64_t ObserveDeliveryStats::get_accepted() const {
+	return static_cast<int64_t>(snapshot_.accepted);
+}
+
+int64_t ObserveDeliveryStats::get_sent() const {
+	return static_cast<int64_t>(snapshot_.sent);
+}
+
+int64_t ObserveDeliveryStats::get_acknowledged() const {
+	return static_cast<int64_t>(snapshot_.acknowledged);
+}
+
+int64_t ObserveDeliveryStats::get_retried() const {
+	return static_cast<int64_t>(snapshot_.retried);
+}
+
+int64_t ObserveDeliveryStats::get_rejected_invalid() const {
+	return static_cast<int64_t>(snapshot_.rejected_invalid);
+}
+
+int64_t ObserveDeliveryStats::get_rejected_queue_full() const {
+	return static_cast<int64_t>(snapshot_.rejected_queue_full);
+}
+
+int64_t ObserveDeliveryStats::get_rejected_disabled() const {
+	return static_cast<int64_t>(snapshot_.rejected_disabled);
+}
+
+int64_t ObserveDeliveryStats::get_rejected_shutting_down() const {
+	return static_cast<int64_t>(snapshot_.rejected_shutting_down);
+}
+
+int64_t ObserveDeliveryStats::get_filtered_out() const {
+	return static_cast<int64_t>(snapshot_.filtered_out);
+}
+
+int64_t ObserveDeliveryStats::get_sampled_out() const {
+	return static_cast<int64_t>(snapshot_.sampled_out);
+}
+
+int64_t ObserveDeliveryStats::get_spooled() const {
+	return static_cast<int64_t>(snapshot_.spooled);
+}
+
+int64_t ObserveDeliveryStats::get_evicted_spool() const {
+	return static_cast<int64_t>(snapshot_.evicted_spool);
+}
+
+int64_t ObserveDeliveryStats::get_quarantined() const {
+	return static_cast<int64_t>(snapshot_.quarantined);
+}
+
+int64_t ObserveDeliveryStats::get_recovered() const {
+	return static_cast<int64_t>(snapshot_.recovered);
+}
+
+int64_t ObserveDeliveryStats::get_permanent_failures() const {
+	return static_cast<int64_t>(snapshot_.permanent_failures);
+}
+
+int64_t ObserveDeliveryStats::get_client_reports_sent() const {
+	return static_cast<int64_t>(snapshot_.client_reports_sent);
+}
+
+godot::Dictionary ObserveDeliveryStats::to_dictionary() const {
+	godot::Dictionary dict;
+	dict["accepted"] = get_accepted();
+	dict["sent"] = get_sent();
+	dict["acknowledged"] = get_acknowledged();
+	dict["retried"] = get_retried();
+	dict["rejected_invalid"] = get_rejected_invalid();
+	dict["rejected_queue_full"] = get_rejected_queue_full();
+	dict["rejected_disabled"] = get_rejected_disabled();
+	dict["rejected_shutting_down"] = get_rejected_shutting_down();
+	dict["filtered_out"] = get_filtered_out();
+	dict["sampled_out"] = get_sampled_out();
+	dict["spooled"] = get_spooled();
+	dict["evicted_spool"] = get_evicted_spool();
+	dict["quarantined"] = get_quarantined();
+	dict["recovered"] = get_recovered();
+	dict["permanent_failures"] = get_permanent_failures();
+	dict["client_reports_sent"] = get_client_reports_sent();
+	return dict;
+}
+
+void ObserveOperation::_bind_methods() {
+	godot::ClassDB::bind_method(godot::D_METHOD("is_done"), &ObserveOperation::is_done);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_error_code"),
+								&ObserveOperation::get_error_code);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_error_name"),
+								&ObserveOperation::get_error_name);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_error_message"),
+								&ObserveOperation::get_error_message);
+	godot::ClassDB::bind_method(godot::D_METHOD("cancel"), &ObserveOperation::cancel);
+
+	ADD_SIGNAL(godot::MethodInfo("completed",
+								 godot::PropertyInfo(godot::Variant::INT, "error_code"),
+								 godot::PropertyInfo(godot::Variant::STRING, "message")));
+}
+
+godot::Ref<ObserveOperation> ObserveOperation::create_completed(const core::Status &status) {
+	godot::Ref<ObserveOperation> operation;
+	operation.instantiate();
+	operation->complete(status.code, status.message, /*emit_immediately=*/false);
+	return operation;
+}
+
+bool ObserveOperation::is_done() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return done_;
+}
+
+int32_t ObserveOperation::get_error_code() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return static_cast<int32_t>(error_code_);
+}
+
+godot::String ObserveOperation::get_error_name() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return to_godot_string(core::error_code_name(error_code_));
+}
+
+godot::String ObserveOperation::get_error_message() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return to_godot_string(error_message_);
+}
+
+void ObserveOperation::cancel() {
+	complete(core::ErrorCode::Cancelled, "Operation cancelled by caller.",
+			 /*emit_immediately=*/true);
+}
+
+void ObserveOperation::complete(core::ErrorCode code, std::string message, bool emit_immediately) {
+	godot::String message_copy;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (done_) {
+			return;
+		}
+		done_ = true;
+		error_code_ = code;
+		error_message_ = std::move(message);
+		message_copy = to_godot_string(error_message_);
+	}
+
+	if (!emit_immediately) {
+		return;
+	}
+
+	try {
+		godot::OS *os = godot::OS::get_singleton();
+		if (os != nullptr && os->get_thread_caller_id() == os->get_main_thread_id()) {
+			emit_signal("completed", static_cast<int64_t>(code), message_copy);
+		} else {
+			call_deferred("emit_signal", "completed", static_cast<int64_t>(code), message_copy);
+		}
+	} catch (...) {
+	}
+}
+
+} // namespace observe::api

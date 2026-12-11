@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ObserveFeedback" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="add_attachment">
+			<return type="void" />
+			<param index="0" name="attachment" type="ObserveAttachment" />
+			<description>
+			</description>
+		</method>
+		<method name="create" qualifiers="static">
+			<return type="ObserveFeedback" />
+			<param index="0" name="message" type="String" />
+			<param index="1" name="associated_event_id" type="String" default="&quot;&quot;" />
+			<param index="2" name="name" type="String" default="&quot;&quot;" />
+			<param index="3" name="contact_email" type="String" default="&quot;&quot;" />
+			<description>
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="associated_event_id" type="String" setter="set_associated_event_id" getter="get_associated_event_id" default="&quot;&quot;">
+		</member>
+		<member name="attachments" type="Array" setter="set_attachments" getter="get_attachments" default="[]">
+		</member>
+		<member name="contact_email" type="String" setter="set_contact_email" getter="get_contact_email" default="&quot;&quot;">
+		</member>
+		<member name="message" type="String" setter="set_message" getter="get_message" default="&quot;&quot;">
+		</member>
+		<member name="name" type="String" setter="set_name" getter="get_name" default="&quot;&quot;">
+		</member>
+	</members>
+</class>

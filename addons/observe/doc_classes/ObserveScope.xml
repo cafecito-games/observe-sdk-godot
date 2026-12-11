@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ObserveScope" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="add_attachment">
+			<return type="void" />
+			<param index="0" name="attachment" type="ObserveAttachment" />
+			<description>
+			</description>
+		</method>
+		<method name="add_breadcrumb">
+			<return type="void" />
+			<param index="0" name="breadcrumb" type="ObserveBreadcrumb" />
+			<description>
+			</description>
+		</method>
+		<method name="clear">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="clear_attachments">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="clear_breadcrumbs">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="clear_fingerprint">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="clear_level">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="clear_user">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="remove_attribute">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="remove_context">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="remove_tag">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="set_attribute">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<param index="1" name="value" type="Variant" />
+			<description>
+			</description>
+		</method>
+		<method name="set_context">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<param index="1" name="value" type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="set_fingerprint">
+			<return type="void" />
+			<param index="0" name="fingerprint" type="PackedStringArray" />
+			<description>
+			</description>
+		</method>
+		<method name="set_level">
+			<return type="void" />
+			<param index="0" name="level" type="int" />
+			<description>
+			</description>
+		</method>
+		<method name="set_tag">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<param index="1" name="value" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="set_user">
+			<return type="void" />
+			<param index="0" name="user" type="Dictionary" />
+			<description>
+			</description>
+		</method>
+	</methods>
+</class>

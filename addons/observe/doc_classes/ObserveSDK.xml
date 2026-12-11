@@ -7,15 +7,511 @@
 	<tutorials>
 	</tutorials>
 	<methods>
-		<method name="get_sdk_name" qualifiers="static">
+		<method name="add_breadcrumb">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="breadcrumb" type="ObserveBreadcrumb" />
+			<description>
+			</description>
+		</method>
+		<method name="capture_event">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="event" type="ObserveEvent" />
+			<description>
+			</description>
+		</method>
+		<method name="capture_feedback">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="feedback" type="ObserveFeedback" />
+			<description>
+			</description>
+		</method>
+		<method name="capture_message">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="message" type="String" />
+			<param index="1" name="level" type="int" enum="ObserveSDK.SeverityLevel" default="4" />
+			<description>
+			</description>
+		</method>
+		<method name="clear_user">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="count">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="value" type="float" default="1.0" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="distribution">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="value" type="float" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="end_session">
+			<return type="int" enum="ObserveSDK.ErrorCode" />
+			<description>
+			</description>
+		</method>
+		<method name="flush">
+			<return type="ObserveOperation" />
+			<param index="0" name="timeout_ms" type="int" default="2000" />
+			<description>
+			</description>
+		</method>
+		<method name="gauge">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="value" type="float" />
+			<param index="2" name="unit" type="String" default="&quot;&quot;" />
+			<param index="3" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="get_current_scope" qualifiers="const">
+			<return type="ObserveScope" />
+			<description>
+			</description>
+		</method>
+		<method name="get_delivery_stats" qualifiers="const">
+			<return type="ObserveDeliveryStats" />
+			<description>
+			</description>
+		</method>
+		<method name="get_global_scope" qualifiers="const">
+			<return type="ObserveScope" />
+			<description>
+			</description>
+		</method>
+		<method name="get_lifecycle_state" qualifiers="const">
+			<return type="int" enum="ObserveSDK.LifecycleState" />
+			<description>
+			</description>
+		</method>
+		<method name="get_logger" qualifiers="const">
+			<return type="ObserveLogger" />
+			<description>
+			</description>
+		</method>
+		<method name="get_metrics" qualifiers="const">
+			<return type="ObserveMetrics" />
+			<description>
+			</description>
+		</method>
+		<method name="get_platform_capabilities" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="get_redacted_config_summary" qualifiers="const">
 			<return type="String" />
 			<description>
 			</description>
 		</method>
-		<method name="get_sdk_version" qualifiers="static">
+		<method name="get_sdk_name" qualifiers="const">
 			<return type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="get_sdk_version" qualifiers="const">
+			<return type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="get_version_info" qualifiers="const">
+			<return type="ObserveVersionInfo" />
+			<description>
+			</description>
+		</method>
+		<method name="initialize">
+			<return type="int" enum="ObserveSDK.ErrorCode" />
+			<param index="0" name="options" type="ObserveOptions" default="null" />
+			<description>
+			</description>
+		</method>
+		<method name="initialize_from_project_settings">
+			<return type="int" enum="ObserveSDK.ErrorCode" />
+			<description>
+			</description>
+		</method>
+		<method name="initialize_with_callable">
+			<return type="int" enum="ObserveSDK.ErrorCode" />
+			<param index="0" name="configure_callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="is_enabled" qualifiers="const">
+			<return type="bool" />
+			<description>
+			</description>
+		</method>
+		<method name="is_initialized" qualifiers="const">
+			<return type="bool" />
+			<description>
+			</description>
+		</method>
+		<method name="log_debug">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="body" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="log_error">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="body" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="log_fatal">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="body" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="log_info">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="body" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="log_trace">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="body" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="log_warn">
+			<return type="ObserveCaptureResult" />
+			<param index="0" name="body" type="String" />
+			<param index="1" name="attributes" type="Dictionary" default="{}" />
+			<description>
+			</description>
+		</method>
+		<method name="poll_main_thread">
+			<return type="void" />
+			<description>
+			</description>
+		</method>
+		<method name="remove_attribute">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="remove_context">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="remove_tag">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="set_attribute">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<param index="1" name="value" type="Variant" />
+			<description>
+			</description>
+		</method>
+		<method name="set_before_breadcrumb">
+			<return type="void" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="set_before_send_event">
+			<return type="void" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="set_before_send_feedback">
+			<return type="void" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="set_before_send_log">
+			<return type="void" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="set_before_send_metric">
+			<return type="void" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="set_before_send_transaction">
+			<return type="void" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="set_context">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<param index="1" name="value" type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="set_tag">
+			<return type="void" />
+			<param index="0" name="key" type="String" />
+			<param index="1" name="value" type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="set_user">
+			<return type="void" />
+			<param index="0" name="user" type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="shutdown">
+			<return type="ObserveOperation" />
+			<param index="0" name="timeout_ms" type="int" default="2000" />
+			<description>
+			</description>
+		</method>
+		<method name="start_session">
+			<return type="int" enum="ObserveSDK.ErrorCode" />
+			<description>
+			</description>
+		</method>
+		<method name="start_span">
+			<return type="ObserveSpan" />
+			<param index="0" name="name" type="String" />
+			<param index="1" name="operation" type="String" default="&quot;default&quot;" />
+			<description>
+			</description>
+		</method>
+		<method name="with_scope">
+			<return type="Variant" />
+			<param index="0" name="callable" type="Callable" />
+			<description>
+			</description>
+		</method>
+		<method name="with_span">
+			<return type="Variant" />
+			<param index="0" name="span" type="ObserveSpan" />
+			<param index="1" name="callable" type="Callable" />
 			<description>
 			</description>
 		</method>
 	</methods>
+	<signals>
+		<signal name="delivery_failed">
+			<param index="0" name="event_id" type="String" />
+			<param index="1" name="error_code" type="int" />
+			<param index="2" name="message" type="String" />
+			<description>
+			</description>
+		</signal>
+		<signal name="delivery_succeeded">
+			<param index="0" name="event_id" type="String" />
+			<description>
+			</description>
+		</signal>
+		<signal name="sdk_diagnostic">
+			<param index="0" name="level" type="int" />
+			<param index="1" name="message" type="String" />
+			<description>
+			</description>
+		</signal>
+		<signal name="telemetry_dropped">
+			<param index="0" name="reason" type="int" />
+			<param index="1" name="category" type="int" />
+			<param index="2" name="count" type="int" />
+			<description>
+			</description>
+		</signal>
+	</signals>
+	<constants>
+		<constant name="ERROR_OK" value="0" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INVALID_ARGUMENT" value="1" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INVALID_CONFIGURATION" value="2" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INVALID_ENDPOINT" value="3" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INVALID_PROJECT_ID" value="4" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INVALID_PROJECT_KEY" value="5" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INVALID_VALUE_TYPE" value="6" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_NON_FINITE_NUMBER" value="7" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_CYCLE_DETECTED" value="8" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_SIZE_LIMIT_EXCEEDED" value="9" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_DEPTH_LIMIT_EXCEEDED" value="10" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_DISABLED" value="11" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_NOT_INITIALIZED" value="12" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_ALREADY_INITIALIZED" value="13" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_SHUTTING_DOWN" value="14" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_QUEUE_FULL" value="15" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_SAMPLED_OUT" value="16" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_FILTERED_OUT" value="17" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_HOOK_ERROR" value="18" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_UNAVAILABLE" value="19" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_PATH_REJECTED" value="20" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_IO_ERROR" value="21" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_ENCODING_ERROR" value="22" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_TRANSPORT_ERROR" value="23" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_RATE_LIMITED" value="24" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_TIMED_OUT" value="25" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_CANCELLED" value="26" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_PERMANENT_FAILURE" value="27" enum="ErrorCode">
+		</constant>
+		<constant name="ERROR_INTERNAL_ERROR" value="28" enum="ErrorCode">
+		</constant>
+		<constant name="LEVEL_TRACE" value="0" enum="SeverityLevel">
+		</constant>
+		<constant name="LEVEL_DEBUG" value="1" enum="SeverityLevel">
+		</constant>
+		<constant name="LEVEL_INFO" value="2" enum="SeverityLevel">
+		</constant>
+		<constant name="LEVEL_WARNING" value="3" enum="SeverityLevel">
+		</constant>
+		<constant name="LEVEL_ERROR" value="4" enum="SeverityLevel">
+		</constant>
+		<constant name="LEVEL_FATAL" value="5" enum="SeverityLevel">
+		</constant>
+		<constant name="METRIC_COUNTER" value="0" enum="MetricKind">
+		</constant>
+		<constant name="METRIC_GAUGE" value="1" enum="MetricKind">
+		</constant>
+		<constant name="METRIC_DISTRIBUTION" value="2" enum="MetricKind">
+		</constant>
+		<constant name="SPAN_STATUS_UNSET" value="0" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_OK" value="1" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_ERROR" value="2" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_CANCELLED" value="3" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_DEADLINE_EXCEEDED" value="4" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_INVALID_ARGUMENT" value="5" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_NOT_FOUND" value="6" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_PERMISSION_DENIED" value="7" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_RESOURCE_EXHAUSTED" value="8" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_UNAUTHENTICATED" value="9" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_UNAVAILABLE" value="10" enum="SpanStatus">
+		</constant>
+		<constant name="SPAN_STATUS_INTERNAL_ERROR" value="11" enum="SpanStatus">
+		</constant>
+		<constant name="SESSION_OK" value="0" enum="SessionStatus">
+		</constant>
+		<constant name="SESSION_EXITED" value="1" enum="SessionStatus">
+		</constant>
+		<constant name="SESSION_ERRORED" value="2" enum="SessionStatus">
+		</constant>
+		<constant name="SESSION_CRASHED" value="3" enum="SessionStatus">
+		</constant>
+		<constant name="SESSION_ABNORMAL" value="4" enum="SessionStatus">
+		</constant>
+		<constant name="LOGGER_MASK_NONE" value="0" enum="LoggerMask" is_bitfield="true">
+		</constant>
+		<constant name="LOGGER_MASK_ERROR" value="1" enum="LoggerMask" is_bitfield="true">
+		</constant>
+		<constant name="LOGGER_MASK_WARNING" value="2" enum="LoggerMask" is_bitfield="true">
+		</constant>
+		<constant name="LOGGER_MASK_SCRIPT" value="4" enum="LoggerMask" is_bitfield="true">
+		</constant>
+		<constant name="LOGGER_MASK_SHADER" value="8" enum="LoggerMask" is_bitfield="true">
+		</constant>
+		<constant name="LOGGER_MASK_MESSAGE" value="128" enum="LoggerMask" is_bitfield="true">
+		</constant>
+		<constant name="STATE_UNINITIALIZED" value="0" enum="LifecycleState">
+		</constant>
+		<constant name="STATE_DISABLED" value="1" enum="LifecycleState">
+		</constant>
+		<constant name="STATE_INITIALIZING" value="2" enum="LifecycleState">
+		</constant>
+		<constant name="STATE_RUNNING" value="3" enum="LifecycleState">
+		</constant>
+		<constant name="STATE_SHUTTING_DOWN" value="4" enum="LifecycleState">
+		</constant>
+		<constant name="STATE_STOPPED" value="5" enum="LifecycleState">
+		</constant>
+		<constant name="DISCARD_QUEUE_OVERFLOW" value="0" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_SPOOL_OVERFLOW" value="1" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_RATE_LIMIT_BACKOFF" value="2" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_SAMPLE_RATE" value="3" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_BEFORE_SEND" value="4" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_NETWORK_ERROR" value="5" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_PERMANENT_HTTP_ERROR" value="6" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_SIZE_LIMIT" value="7" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_THROTTLED" value="8" enum="DiscardReason">
+		</constant>
+		<constant name="DISCARD_INVALID_RECORD" value="9" enum="DiscardReason">
+		</constant>
+		<constant name="CATEGORY_ERROR" value="0" enum="TelemetryCategory">
+		</constant>
+		<constant name="CATEGORY_LOG_ITEM" value="1" enum="TelemetryCategory">
+		</constant>
+		<constant name="CATEGORY_METRIC_BUCKET" value="2" enum="TelemetryCategory">
+		</constant>
+		<constant name="CATEGORY_TRANSACTION" value="3" enum="TelemetryCategory">
+		</constant>
+		<constant name="CATEGORY_ATTACHMENT" value="4" enum="TelemetryCategory">
+		</constant>
+		<constant name="CATEGORY_FEEDBACK" value="5" enum="TelemetryCategory">
+		</constant>
+		<constant name="CATEGORY_SESSION" value="6" enum="TelemetryCategory">
+		</constant>
+	</constants>
 </class>

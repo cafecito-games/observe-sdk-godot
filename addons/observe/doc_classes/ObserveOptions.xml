@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ObserveOptions" inherits="RefCounted" api_type="extension" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+	</brief_description>
+	<description>
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="from_project_settings" qualifiers="static">
+			<return type="ObserveOptions" />
+			<description>
+			</description>
+		</method>
+		<method name="get_redacted_summary" qualifiers="const">
+			<return type="String" />
+			<description>
+			</description>
+		</method>
+		<method name="validate" qualifiers="const">
+			<return type="Dictionary" />
+			<description>
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="allowed_attachment_roots" type="PackedStringArray" setter="set_allowed_attachment_roots" getter="get_allowed_attachment_roots" default="PackedStringArray()">
+		</member>
+		<member name="android_anr_detection_enabled" type="bool" setter="set_android_anr_detection_enabled" getter="get_android_anr_detection_enabled" default="true">
+		</member>
+		<member name="android_anr_timeout_ms" type="int" setter="set_android_anr_timeout_ms" getter="get_android_anr_timeout_ms" default="5000">
+		</member>
+		<member name="android_attach_anr_thread_dump" type="bool" setter="set_android_attach_anr_thread_dump" getter="get_android_attach_anr_thread_dump" default="false">
+		</member>
+		<member name="apple_app_hang_timeout_ms" type="int" setter="set_apple_app_hang_timeout_ms" getter="get_apple_app_hang_timeout_ms" default="5000">
+		</member>
+		<member name="apple_app_hang_tracking_enabled" type="bool" setter="set_apple_app_hang_tracking_enabled" getter="get_apple_app_hang_tracking_enabled" default="true">
+		</member>
+		<member name="apple_metrickit_enabled" type="bool" setter="set_apple_metrickit_enabled" getter="get_apple_metrickit_enabled" default="false">
+		</member>
+		<member name="attach_log" type="bool" setter="set_attach_log" getter="get_attach_log" default="true">
+		</member>
+		<member name="attach_scene_tree" type="bool" setter="set_attach_scene_tree" getter="get_attach_scene_tree" default="false">
+		</member>
+		<member name="attach_screenshot" type="bool" setter="set_attach_screenshot" getter="get_attach_screenshot" default="false">
+		</member>
+		<member name="attempt_timeout_ms" type="int" setter="set_attempt_timeout_ms" getter="get_attempt_timeout_ms" default="10000">
+		</member>
+		<member name="auto_metrics_frame_enabled" type="bool" setter="set_auto_metrics_frame_enabled" getter="get_auto_metrics_frame_enabled" default="false">
+		</member>
+		<member name="auto_metrics_frame_interval_seconds" type="float" setter="set_auto_metrics_frame_interval_seconds" getter="get_auto_metrics_frame_interval_seconds" default="1.0">
+		</member>
+		<member name="auto_metrics_memory_enabled" type="bool" setter="set_auto_metrics_memory_enabled" getter="get_auto_metrics_memory_enabled" default="false">
+		</member>
+		<member name="auto_metrics_memory_interval_seconds" type="float" setter="set_auto_metrics_memory_interval_seconds" getter="get_auto_metrics_memory_interval_seconds" default="60.0">
+		</member>
+		<member name="auto_metrics_network_enabled" type="bool" setter="set_auto_metrics_network_enabled" getter="get_auto_metrics_network_enabled" default="false">
+		</member>
+		<member name="auto_metrics_network_interval_seconds" type="float" setter="set_auto_metrics_network_interval_seconds" getter="get_auto_metrics_network_interval_seconds" default="10.0">
+		</member>
+		<member name="auto_metrics_rendering_enabled" type="bool" setter="set_auto_metrics_rendering_enabled" getter="get_auto_metrics_rendering_enabled" default="false">
+		</member>
+		<member name="auto_metrics_rendering_interval_seconds" type="float" setter="set_auto_metrics_rendering_interval_seconds" getter="get_auto_metrics_rendering_interval_seconds" default="1.0">
+		</member>
+		<member name="auto_session_tracking" type="bool" setter="set_auto_session_tracking" getter="get_auto_session_tracking" default="true">
+		</member>
+		<member name="batch_size" type="int" setter="set_batch_size" getter="get_batch_size" default="100">
+		</member>
+		<member name="crash_capture_in_editor" type="bool" setter="set_crash_capture_in_editor" getter="get_crash_capture_in_editor" default="false">
+		</member>
+		<member name="debug" type="bool" setter="set_debug" getter="get_debug" default="false">
+		</member>
+		<member name="distribution" type="String" setter="set_distribution" getter="get_distribution" default="&quot;&quot;">
+		</member>
+		<member name="enabled" type="bool" setter="set_enabled" getter="get_enabled" default="true">
+		</member>
+		<member name="endpoint" type="String" setter="set_endpoint" getter="get_endpoint" default="&quot;&quot;">
+		</member>
+		<member name="environment" type="String" setter="set_environment" getter="get_environment" default="&quot;&quot;">
+		</member>
+		<member name="error_sample_rate" type="float" setter="set_error_sample_rate" getter="get_error_sample_rate" default="1.0">
+		</member>
+		<member name="flush_interval_ms" type="int" setter="set_flush_interval_ms" getter="get_flush_interval_ms" default="1000">
+		</member>
+		<member name="init_in_editor" type="bool" setter="set_init_in_editor" getter="get_init_in_editor" default="false">
+		</member>
+		<member name="logger_breadcrumb_mask" type="int" setter="set_logger_breadcrumb_mask" getter="get_logger_breadcrumb_mask" default="15">
+		</member>
+		<member name="logger_enabled" type="bool" setter="set_logger_enabled" getter="get_logger_enabled" default="true">
+		</member>
+		<member name="logger_event_mask" type="int" setter="set_logger_event_mask" getter="get_logger_event_mask" default="13">
+		</member>
+		<member name="logger_events_per_frame" type="int" setter="set_logger_events_per_frame" getter="get_logger_events_per_frame" default="5">
+		</member>
+		<member name="logger_include_local_variables" type="bool" setter="set_logger_include_local_variables" getter="get_logger_include_local_variables" default="false">
+		</member>
+		<member name="logger_include_source_context" type="bool" setter="set_logger_include_source_context" getter="get_logger_include_source_context" default="true">
+		</member>
+		<member name="logger_log_mask" type="int" setter="set_logger_log_mask" getter="get_logger_log_mask" default="2">
+		</member>
+		<member name="logger_repeated_error_window_ms" type="int" setter="set_logger_repeated_error_window_ms" getter="get_logger_repeated_error_window_ms" default="1000">
+		</member>
+		<member name="logger_throttle_events" type="int" setter="set_logger_throttle_events" getter="get_logger_throttle_events" default="20">
+		</member>
+		<member name="logger_throttle_window_ms" type="int" setter="set_logger_throttle_window_ms" getter="get_logger_throttle_window_ms" default="10000">
+		</member>
+		<member name="max_attachment_bytes" type="int" setter="set_max_attachment_bytes" getter="get_max_attachment_bytes" default="10485760">
+		</member>
+		<member name="max_attempts" type="int" setter="set_max_attempts" getter="get_max_attempts" default="3">
+		</member>
+		<member name="max_breadcrumbs" type="int" setter="set_max_breadcrumbs" getter="get_max_breadcrumbs" default="100">
+		</member>
+		<member name="max_envelope_bytes" type="int" setter="set_max_envelope_bytes" getter="get_max_envelope_bytes" default="20971520">
+		</member>
+		<member name="max_error_response_bytes" type="int" setter="set_max_error_response_bytes" getter="get_max_error_response_bytes" default="65536">
+		</member>
+		<member name="max_queue_capacity" type="int" setter="set_max_queue_capacity" getter="get_max_queue_capacity" default="1024">
+		</member>
+		<member name="max_scene_tree_depth" type="int" setter="set_max_scene_tree_depth" getter="get_max_scene_tree_depth" default="64">
+		</member>
+		<member name="max_scene_tree_nodes" type="int" setter="set_max_scene_tree_nodes" getter="get_max_scene_tree_nodes" default="2000">
+		</member>
+		<member name="max_spool_bytes" type="int" setter="set_max_spool_bytes" getter="get_max_spool_bytes" default="33554432">
+		</member>
+		<member name="native_crash_capture_enabled" type="bool" setter="set_native_crash_capture_enabled" getter="get_native_crash_capture_enabled" default="true">
+		</member>
+		<member name="project_id" type="String" setter="set_project_id" getter="get_project_id" default="&quot;&quot;">
+		</member>
+		<member name="project_key" type="String" setter="set_project_key" getter="get_project_key" default="&quot;&quot;">
+		</member>
+		<member name="release" type="String" setter="set_release" getter="get_release" default="&quot;&quot;">
+		</member>
+		<member name="screenshot_level" type="int" setter="set_screenshot_level" getter="get_screenshot_level" default="5">
+		</member>
+		<member name="send_default_pii" type="bool" setter="set_send_default_pii" getter="get_send_default_pii" default="false">
+		</member>
+		<member name="server_id" type="String" setter="set_server_id" getter="get_server_id" default="&quot;&quot;">
+		</member>
+		<member name="service" type="String" setter="set_service" getter="get_service" default="&quot;&quot;">
+		</member>
+		<member name="session_background_timeout_ms" type="int" setter="set_session_background_timeout_ms" getter="get_session_background_timeout_ms" default="30000">
+		</member>
+		<member name="spool_directory" type="String" setter="set_spool_directory" getter="get_spool_directory" default="&quot;&quot;">
+		</member>
+		<member name="trace_lifecycle_spans" type="bool" setter="set_trace_lifecycle_spans" getter="get_trace_lifecycle_spans" default="false">
+		</member>
+		<member name="trace_propagation_targets" type="PackedStringArray" setter="set_trace_propagation_targets" getter="get_trace_propagation_targets" default="PackedStringArray()">
+		</member>
+		<member name="trace_sample_rate" type="float" setter="set_trace_sample_rate" getter="get_trace_sample_rate" default="0.0">
+		</member>
+	</members>
+</class>
