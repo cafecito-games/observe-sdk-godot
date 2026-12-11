@@ -147,3 +147,7 @@ Fast checks run on every change. Platform jobs use path filtering only when the 
 required-check configuration still reports a conclusive status. Release candidates run the full
 matrix regardless of changed paths.
 
+Apple native CI parallelizes by platform class, not by reducing coverage: macOS arm64, iOS arm64
+device, and iOS arm64 simulator each build both debug and release variants. A final Apple gate
+reassembles and inspects the combined release payload before package reproducibility may run.
+

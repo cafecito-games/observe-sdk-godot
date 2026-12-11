@@ -16,14 +16,24 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/build/apple"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 SKIP_BUILD=0
+BUILD_ONLY=0
+BUILD_TARGET="all"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/build-apple-xcframework.sh [--out-dir <dir>] [--jobs <n>] [--skip-build]
+Usage: scripts/build-apple-xcframework.sh [options]
 
 Builds macOS arm64 dylibs and iOS arm64 device + simulator static libraries via
 SCons, assembles build/apple/observe.ios.template_{debug,release}.xcframework,
 and inspects every Mach-O slice with lipo -info and otool -l.
+
+Options:
+  --out-dir <dir>       XCFramework output directory (default: build/apple)
+  --jobs <n>            SCons parallelism for each build
+  --build-target <name> Build all, macos, ios-device, or ios-simulator
+  --build-only          Build and inspect raw artifacts without assembly
+  --skip-build          Assemble and inspect previously built artifacts
+  -h, --help            Show this help message
 EOF
 }
 
@@ -45,6 +55,18 @@ while [[ $# -gt 0 ]]; do
             JOBS="$2"
             shift 2
             ;;
+        --build-target)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --build-target requires an argument" >&2
+                exit 2
+            fi
+            BUILD_TARGET="$2"
+            shift 2
+            ;;
+        --build-only)
+            BUILD_ONLY=1
+            shift
+            ;;
         --skip-build)
             SKIP_BUILD=1
             shift
@@ -61,12 +83,40 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: --jobs requires a positive integer" >&2
+    exit 2
+fi
+
+case "${BUILD_TARGET}" in
+    all|macos|ios-device|ios-simulator)
+        ;;
+    *)
+        echo "error: invalid --build-target '${BUILD_TARGET}'" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
+if [[ "${SKIP_BUILD}" -eq 1 && "${BUILD_ONLY}" -eq 1 ]]; then
+    echo "error: --skip-build and --build-only cannot be combined" >&2
+    exit 2
+fi
+if [[ "${BUILD_TARGET}" != "all" && "${BUILD_ONLY}" -eq 0 ]]; then
+    echo "error: a selected --build-target requires --build-only" >&2
+    exit 2
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "error: Apple XCFramework build requires macOS with Xcode" >&2
     exit 1
 fi
 
-for tool in scons xcodebuild lipo otool; do
+required_tools=(xcodebuild lipo otool)
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    required_tools+=(scons)
+fi
+for tool in "${required_tools[@]}"; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "error: required tool '${tool}' not found in PATH" >&2
         exit 1
@@ -272,16 +322,72 @@ run_scons_target() {
     )
 }
 
-build_target() {
+build_one_target() {
+    local build_target="$1"
+    local variant="$2"
+
+    case "${build_target}" in
+        macos)
+            echo "==> Building macOS arm64 (${variant})"
+            run_scons_target platform=macos arch=arm64 target="${variant}" macos_deployment_target=14.0
+            ;;
+        ios-device)
+            echo "==> Building iOS arm64 device (${variant})"
+            run_scons_target platform=ios arch=arm64 ios_simulator=no target="${variant}" ios_min_version=17.0
+            ;;
+        ios-simulator)
+            echo "==> Building iOS arm64 simulator (${variant})"
+            run_scons_target platform=ios arch=arm64 ios_simulator=yes target="${variant}" ios_min_version=17.0
+            ;;
+    esac
+}
+
+build_variant() {
     local variant="$1"
-    echo "==> Building macOS arm64 (${variant})"
-    run_scons_target platform=macos arch=arm64 target="${variant}" macos_deployment_target=14.0
+    if [[ "${BUILD_TARGET}" == "all" ]]; then
+        for build_target in macos ios-device ios-simulator; do
+            build_one_target "${build_target}" "${variant}"
+        done
+    else
+        build_one_target "${BUILD_TARGET}" "${variant}"
+    fi
+}
 
-    echo "==> Building iOS arm64 device (${variant})"
-    run_scons_target platform=ios arch=arm64 ios_simulator=no target="${variant}" ios_min_version=17.0
+inspect_built_target() {
+    local build_target="$1"
+    local variant="$2"
+    local binary_path=""
 
-    echo "==> Building iOS arm64 simulator (${variant})"
-    run_scons_target platform=ios arch=arm64 ios_simulator=yes target="${variant}" ios_min_version=17.0
+    case "${build_target}" in
+        macos)
+            binary_path="$(find_single_artifact "${REPO_ROOT}/build/macos-arm64-${variant}/bin" "libobserve*.dylib")"
+            inspect_lipo_arm64_only "${binary_path}"
+            inspect_macho_minos_and_platform "${binary_path}" "1" "MACOS" "14.0"
+            inspect_macos_dylib_dependencies "${binary_path}"
+            ;;
+        ios-device)
+            binary_path="$(find_single_artifact "${REPO_ROOT}/build/ios-arm64-${variant}/bin" "libobserve*.a")"
+            inspect_lipo_arm64_only "${binary_path}"
+            inspect_macho_minos_and_platform "${binary_path}" "2" "IOS" "17.0"
+            ;;
+        ios-simulator)
+            binary_path="$(find_single_artifact "${REPO_ROOT}/build/ios-arm64-simulator-${variant}/bin" "libobserve*.a")"
+            inspect_lipo_arm64_only "${binary_path}"
+            inspect_macho_minos_and_platform "${binary_path}" "7" "IOSSIMULATOR" "17.0"
+            ;;
+    esac
+    echo "[ok] verified ${build_target} ${variant} artifact"
+}
+
+inspect_built_variant() {
+    local variant="$1"
+    if [[ "${BUILD_TARGET}" == "all" ]]; then
+        for build_target in macos ios-device ios-simulator; do
+            inspect_built_target "${build_target}" "${variant}"
+        done
+    else
+        inspect_built_target "${BUILD_TARGET}" "${variant}"
+    fi
 }
 
 assemble_and_verify_variant() {
@@ -318,18 +424,28 @@ assemble_and_verify_variant() {
 }
 
 main() {
-    ensure_dependencies
+    if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+        ensure_dependencies
+    fi
     inspect_apple_package_pins
     mkdir -p "${OUT_DIR}"
 
     for variant in template_debug template_release; do
         if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-            build_target "${variant}"
+            build_variant "${variant}"
         fi
-        assemble_and_verify_variant "${variant}"
+        if [[ "${BUILD_ONLY}" -eq 1 ]]; then
+            inspect_built_variant "${variant}"
+        else
+            assemble_and_verify_variant "${variant}"
+        fi
     done
 
-    echo "[ok] Apple macOS arm64 dylibs and iOS arm64 device+simulator XCFrameworks built and verified in ${OUT_DIR}"
+    if [[ "${BUILD_ONLY}" -eq 1 ]]; then
+        echo "[ok] Apple ${BUILD_TARGET} debug and release artifacts built and verified"
+    else
+        echo "[ok] Apple macOS arm64 dylibs and iOS arm64 device+simulator XCFrameworks built and verified in ${OUT_DIR}"
+    fi
 }
 
 main "$@"

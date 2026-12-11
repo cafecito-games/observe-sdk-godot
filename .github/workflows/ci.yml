@@ -80,10 +80,56 @@ jobs:
           scons tests_only=yes use_tsan=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-tsan/bin
 
+  extension-api:
+    name: Verified Godot Extension API
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install extension API dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-extension-api-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned Linux Godot editor
+        run: ./scripts/fetch-deps.sh godot-linux-editor
+
+      - name: Dump and verify Godot extension_api.json
+        run: |
+          ./scripts/dump-extension-api.sh \
+            --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+
+      - name: Upload verified Godot extension API
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api/extension_api.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   linux-build-headless:
     name: Linux x86_64 Build & Headless
     runs-on: ubuntu-24.04
+    needs:
+      - extension-api
+    if: ${{ !cancelled() }}
     steps:
+      - name: Require verified Godot extension API
+        run: |
+          if [ "${{ needs.extension-api.result }}" != "success" ]; then
+            echo "error: verified extension API job did not succeed" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -114,10 +160,11 @@ jobs:
             godot-linux-editor \
             libunwind
 
-      - name: Dump and verify Godot extension_api.json
-        run: |
-          ./scripts/dump-extension-api.sh \
-            --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api
 
       - name: Build linux-x86_64 template_debug
         run: |
@@ -217,7 +264,17 @@ jobs:
   android-build-inspect:
     name: Android Build & Inspect
     runs-on: ubuntu-24.04
+    needs:
+      - extension-api
+    if: ${{ !cancelled() }}
     steps:
+      - name: Require verified Godot extension API
+        run: |
+          if [ "${{ needs.extension-api.result }}" != "success" ]; then
+            echo "error: verified extension API job did not succeed" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -253,12 +310,13 @@ jobs:
           key: deps-android-${{ hashFiles('scripts/deps-manifest.json') }}
 
       - name: Fetch pinned Android native build dependencies
-        run: |
-          ./scripts/fetch-deps.sh \
-            godot-cpp \
-            godot-linux-editor
-          ./scripts/dump-extension-api.sh \
-            --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+        run: ./scripts/fetch-deps.sh godot-cpp
+
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api
 
       - name: Build and inspect all Android artifacts
         run: ./scripts/build-android-all.sh --jobs "$(nproc)"
@@ -294,11 +352,9 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  apple-build-inspect:
-    name: Apple Build & Inspect
+  apple-tests:
+    name: Apple Core & Swift Tests
     runs-on: macos-26
-    needs:
-      - linux-build-headless
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -311,23 +367,8 @@ jobs:
       - name: Ensure SCons is installed
         run: command -v scons >/dev/null 2>&1 || brew install scons
 
-      - name: Cache verified dependency downloads
-        uses: actions/cache@v4
-        with:
-          path: .cache/deps
-          key: deps-apple-${{ hashFiles('scripts/deps-manifest.json') }}
-
-      - name: Fetch pinned godot-cpp
-        run: ./scripts/fetch-deps.sh godot-cpp
-
       - name: Fetch pinned doctest
         run: ./scripts/fetch-deps.sh doctest
-
-      - name: Download verified Godot extension API
-        uses: actions/download-artifact@v4
-        with:
-          name: observe-linux-build
-          path: .
 
       - name: Build and test core-debug on macOS arm64
         run: |
@@ -354,8 +395,105 @@ jobs:
             -derivedDataPath "${tmp_dd}/simulator" \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Build and inspect macOS and iOS GDExtension artifacts
-        run: ./scripts/build-apple-xcframework.sh --jobs "$(sysctl -n hw.ncpu)"
+  apple-native-build:
+    name: Apple Native (${{ matrix.build_target }})
+    runs-on: macos-26
+    needs:
+      - extension-api
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - build_target: macos
+            artifact_name: observe-apple-native-macos
+            artifact_path: |
+              build/macos-arm64-template_debug/bin/*.dylib
+              build/macos-arm64-template_release/bin/*.dylib
+          - build_target: ios-device
+            artifact_name: observe-apple-native-ios-device
+            artifact_path: |
+              build/ios-arm64-template_debug/bin/*.a
+              build/ios-arm64-template_release/bin/*.a
+          - build_target: ios-simulator
+            artifact_name: observe-apple-native-ios-simulator
+            artifact_path: |
+              build/ios-arm64-simulator-template_debug/bin/*.a
+              build/ios-arm64-simulator-template_release/bin/*.a
+    steps:
+      - name: Require verified Godot extension API
+        run: |
+          if [ "${{ needs.extension-api.result }}" != "success" ]; then
+            echo "error: verified extension API job did not succeed" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure SCons is installed
+        run: command -v scons >/dev/null 2>&1 || brew install scons
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-apple-native-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned godot-cpp
+        run: ./scripts/fetch-deps.sh godot-cpp
+
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api
+
+      - name: Build and inspect ${{ matrix.build_target }} artifacts
+        run: |
+          ./scripts/build-apple-xcframework.sh \
+            --build-target "${{ matrix.build_target }}" \
+            --build-only \
+            --jobs "$(sysctl -n hw.ncpu)"
+
+      - name: Upload ${{ matrix.build_target }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  apple-build-inspect:
+    name: Apple Build & Inspect
+    runs-on: macos-26
+    needs:
+      - apple-tests
+      - apple-native-build
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Require Apple test and native build lanes
+        run: |
+          if [ "${{ needs.apple-tests.result }}" != "success" ] \
+            || [ "${{ needs.apple-native-build.result }}" != "success" ]; then
+            echo "error: one or more Apple prerequisite jobs did not succeed" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Apple native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: observe-apple-native-*
+          path: build
+          merge-multiple: true
+
+      - name: Assemble and inspect Apple release artifacts
+        run: ./scripts/build-apple-xcframework.sh --skip-build
 
       - name: Verify SwiftGodot single-embedding rule in observe.gdextension
         run: |
