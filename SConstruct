@@ -82,6 +82,21 @@ def apply_sanitizers(env):
         env.AppendUnique(LINKFLAGS=["-fsanitize=thread"])
 
 
+def configure_linux_libunwind(env):
+    libunwind_prefix = os.path.join(DEPS_CACHE, "build", "libunwind-linux-x86_64")
+    libunwind_inc = os.path.join(libunwind_prefix, "include")
+    libunwind_a = os.path.join(libunwind_prefix, "lib", "libunwind.a")
+    libunwind_arch_a = os.path.join(libunwind_prefix, "lib", "libunwind-x86_64.a")
+    if (
+        os.path.isdir(libunwind_inc)
+        and os.path.isfile(libunwind_a)
+        and os.path.isfile(libunwind_arch_a)
+    ):
+        env.AppendUnique(CCFLAGS=[f"-isystem{libunwind_inc}"])
+        env.AppendUnique(CPPDEFINES=["OBSERVE_HAS_LIBUNWIND=1"])
+        env.Append(LIBS=[File(libunwind_a), File(libunwind_arch_a)])
+
+
 def configure_host_platform_flags(env):
     host_sys = sys.platform
     if host_sys == "darwin":
@@ -94,6 +109,7 @@ def configure_host_platform_flags(env):
     elif host_sys.startswith("linux"):
         env.AppendUnique(LINKFLAGS=["-pthread"])
         env.AppendUnique(CCFLAGS=["-pthread"])
+        configure_linux_libunwind(env)
         env.AppendUnique(LIBS=["dl"])
         env.AppendUnique(CPPDEFINES=["LINUX_ENABLED", "UNIX_ENABLED"])
 
@@ -354,6 +370,7 @@ else:
     elif plat == "linux":
         observe_env.AppendUnique(CCFLAGS=["-pthread"])
         observe_env.AppendUnique(LINKFLAGS=["-pthread"])
+        configure_linux_libunwind(observe_env)
         observe_env.AppendUnique(LIBS=["dl"])
 
     libs = build_core_libraries(
@@ -373,6 +390,12 @@ else:
     api_objs = make_variant_objs(
         api_env, collect_sources("src/api"), obj_root, shared=(plat != "ios")
     )
+    if plat == "linux":
+        godot_cpp_nodes = [lib for lib in env.get("LIBS", []) if isinstance(lib, SCons.Node.Node)]
+        if godot_cpp_nodes:
+            observe_env.Depends(api_objs, godot_cpp_nodes)
+            if libs["integrations"] is not None:
+                observe_env.Depends(list(libs["integrations"][0].sources), godot_cpp_nodes)
 
     lib_name = "libobserve{}{}".format(env["suffix"], env["SHLIBSUFFIX"])
     bin_path = os.path.join(build_root, "bin", lib_name)
@@ -408,6 +431,8 @@ else:
         )
     else:
         api_env.Prepend(LIBS=static_libs)
+        if plat == "linux":
+            api_env.AppendUnique(LINKFLAGS=["-Wl,--exclude-libs,ALL"])
         ext_lib = api_env.SharedLibrary(
             target=bin_path,
             source=api_objs,
