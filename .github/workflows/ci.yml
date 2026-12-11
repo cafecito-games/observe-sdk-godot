@@ -1,0 +1,402 @@
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GODOT_VERSION: v4.7.2-20261128.1
+  OBSERVE_VERSION: v0.11.1
+  GPM_VERSION: 0.6.1
+  ANDROID_COMPILE_SDK: "36"
+  ANDROID_BUILD_TOOLS_VERSION: 36.1.0
+  ANDROID_NDK_VERSION: 29.0.14206865
+  JAVA_VERSION: "17"
+
+jobs:
+  host-format-lint:
+    name: Host Format & Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host lint and format tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-format \
+            shellcheck
+
+      - name: Verify formatting
+        run: ./scripts/check-format.sh --require-clang-format
+
+      - name: Run repository lint checks
+        run: ./scripts/lint.sh
+
+  core-unit-sanitizers:
+    name: Core Unit & Sanitizers
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install C++ build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build
+
+      - name: Build and test core-debug
+        run: |
+          cmake --preset core-debug
+          cmake --build --preset core-debug
+          ctest --test-dir build/core-debug --output-on-failure
+
+      - name: Build and test core-asan
+        run: |
+          cmake --preset core-asan
+          cmake --build --preset core-asan
+          ctest --test-dir build/core-asan --output-on-failure
+
+      - name: Build and test core-tsan
+        run: |
+          cmake --preset core-tsan
+          cmake --build --preset core-tsan
+          ctest --test-dir build/core-tsan --output-on-failure
+
+  linux-build-headless:
+    name: Linux x86_64 Build & Headless
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            build-essential \
+            cmake \
+            file \
+            libcurl4-openssl-dev \
+            ninja-build \
+            pkg-config \
+            python3 \
+            unzip
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-linux-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned Linux dependencies
+        run: |
+          ./scripts/fetch-deps.sh \
+            godot-cpp \
+            godot-linux-editor \
+            libunwind
+
+      - name: Dump and verify Godot extension_api.json
+        run: |
+          ./scripts/dump-extension-api.sh \
+            --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+
+      - name: Build linux-x86_64-debug
+        run: |
+          cmake --preset linux-x86_64-debug
+          cmake --build --preset linux-x86_64-debug
+          if [ -f build/linux-x86_64-debug/CTestTestfile.cmake ]; then
+            ctest --test-dir build/linux-x86_64-debug --output-on-failure
+          fi
+
+      - name: Build linux-x86_64-relwithdebinfo
+        run: |
+          cmake --preset linux-x86_64-relwithdebinfo
+          cmake --build --preset linux-x86_64-relwithdebinfo
+
+      - name: Inspect built Linux x86_64 ELF libraries
+        run: |
+          set -euo pipefail
+          for preset in linux-x86_64-debug linux-x86_64-relwithdebinfo; do
+            so_file="$(find "build/${preset}" -maxdepth 4 -type f -name '*observe*.so' | head -n 1 || true)"
+            if [ -z "${so_file}" ]; then
+              echo "error: no Observe shared library found in build/${preset}" >&2
+              exit 1
+            fi
+            echo "[inspect] ${so_file}"
+            file "${so_file}"
+            readelf -h "${so_file}" | grep -Eq 'Class:[[:space:]]+ELF64'
+            readelf -h "${so_file}" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
+          done
+
+      - name: Check generated Godot XML docs drift
+        run: |
+          if find addons/observe/doc_classes -maxdepth 1 -type f -name 'Observe*.xml' 2>/dev/null | grep -q .; then
+            ./scripts/check-docs-drift.sh \
+              --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+          else
+            echo "[skip] no checked-in Observe*.xml docs to diff yet"
+          fi
+
+  observe-black-box:
+    name: Observe Black-Box Integration
+    runs-on: ubuntu-24.04
+    needs:
+      - linux-build-headless
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-observe-linux-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned Observe server, CLI, and Linux Godot editor
+        run: |
+          ./scripts/fetch-deps.sh \
+            observe-server-linux-amd64 \
+            observe-cli-linux-amd64 \
+            godot-linux-editor
+
+      - name: Verify pinned Observe binaries
+        run: |
+          ls -la .cache/deps/src/tools/observe
+          test -x .cache/deps/src/tools/observe/observe-server
+          test -x .cache/deps/src/tools/observe/observe
+
+      - name: Run live Observe black-box integration suite
+        run: |
+          if [ -x scripts/test-integration.sh ]; then
+            ./scripts/test-integration.sh
+          else
+            echo "[pending] live Observe integration suite (scripts/test-integration.sh) is not yet installed"
+          fi
+
+  android-build-inspect:
+    name: Android Build & Inspect
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install pinned Android SDK and NDK components
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-android-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Extract pinned Cafecito godot-lib AAR
+        run: ./scripts/extract-godot-lib.sh
+
+      - name: Build Android release AAR and run unit tests
+        working-directory: android
+        run: ./gradlew :assembleRelease :testReleaseUnitTest
+
+      - name: Inspect Android release AAR contents
+        run: |
+          set -euo pipefail
+          aar_path="$(find android/build/outputs/aar -maxdepth 2 -type f -name '*-release.aar' | head -n 1 || true)"
+          if [ -z "${aar_path}" ]; then
+            echo "error: release AAR not found under android/build/outputs/aar" >&2
+            exit 1
+          fi
+          listing="$(unzip -l "${aar_path}")"
+          echo "${listing}"
+          echo "${listing}" | grep -q 'AndroidManifest.xml'
+          echo "${listing}" | grep -q 'classes.jar'
+          if echo "${listing}" | grep -Eiq 'godot-lib|sentry'; then
+            echo "error: forbidden bundled godot-lib or Sentry artifact found in ${aar_path}" >&2
+            exit 1
+          fi
+
+  apple-build-inspect:
+    name: Apple Build & Inspect
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Apple toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Ensure CMake and Ninja are installed
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-apple-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned godot-cpp
+        run: ./scripts/fetch-deps.sh godot-cpp
+
+      - name: Build and test core-debug on macOS arm64
+        run: |
+          cmake --preset core-debug
+          cmake --build --preset core-debug
+          ctest --test-dir build/core-debug --output-on-failure
+
+      - name: Run Apple Swift tests on macOS arm64
+        run: swift test --package-path apple
+
+      - name: Build ObserveApple for iOS arm64 device and simulator
+        run: |
+          set -euo pipefail
+          tmp_dd="$(mktemp -d "${TMPDIR:-/tmp}/observe-ci-ios.XXXXXX")"
+          trap 'rm -rf "${tmp_dd}"' EXIT
+          cd apple
+          xcodebuild build \
+            -scheme ObserveApple \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${tmp_dd}/device" \
+            CODE_SIGNING_ALLOWED=NO
+          xcodebuild build \
+            -scheme ObserveApple \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "${tmp_dd}/simulator" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify SwiftGodot single-embedding rule in observe.gdextension
+        run: |
+          if [ -f addons/observe/observe.gdextension ]; then
+            if grep -Eiq 'SwiftGodot' addons/observe/observe.gdextension; then
+              echo "error: addons/observe/observe.gdextension must not declare SwiftGodot" >&2
+              exit 1
+            fi
+          fi
+
+  package-reproducibility:
+    name: Package Reproducibility
+    runs-on: ubuntu-24.04
+    needs:
+      - linux-build-headless
+      - android-build-inspect
+      - apple-build-inspect
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-gpm-linux-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned gpm binary
+        run: ./scripts/fetch-deps.sh gpm-linux-amd64
+
+      - name: Verify pinned gpm version
+        run: |
+          gpm_bin=".cache/deps/src/tools/gpm/gpm"
+          test -x "${gpm_bin}"
+          "${gpm_bin}" --version
+
+      - name: Run package reproducibility verification
+        run: |
+          if [ -x scripts/test-package-addon ]; then
+            PATH="${PWD}/.cache/deps/src/tools/gpm:${PATH}" ./scripts/test-package-addon "0.1.0-ci"
+          else
+            echo "[pending] package verification suite (scripts/test-package-addon) is not yet installed"
+          fi
+
+  dependency-license-security:
+    name: Dependency, License & Security
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify license headers
+        run: ./scripts/check-headers.sh
+
+      - name: Verify Sentry product boundary
+        run: ./scripts/check-no-sentry.sh
+
+      - name: Audit pinned dependency manifest integrity
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          approved_licenses = {"MIT", "BSD-3-Clause", "Apache-2.0"}
+          with open("scripts/deps-manifest.json", "r", encoding="utf-8") as handle:
+              manifest = json.load(handle)
+
+          deps = manifest.get("dependencies", {})
+          if not deps:
+              sys.stderr.write("error: scripts/deps-manifest.json has no dependencies\n")
+              sys.exit(1)
+
+          errors = []
+          for name, entry in sorted(deps.items()):
+              version = entry.get("version", "")
+              commit = entry.get("commit", "")
+              url = entry.get("url", "")
+              sha256 = entry.get("sha256", "")
+              lic = entry.get("license", "")
+
+              if not version:
+                  errors.append(f"{name}: missing version")
+              if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                  errors.append(f"{name}: commit is not a 40-char lowercase hex SHA: {commit!r}")
+              if not url.startswith("https://"):
+                  errors.append(f"{name}: URL must use https://: {url!r}")
+              if any(token in url for token in ("/refs/heads/", "/main.tar.gz", "/master.tar.gz")):
+                  errors.append(f"{name}: floating branch URL is forbidden: {url!r}")
+              if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                  errors.append(f"{name}: sha256 is not a 64-char lowercase hex digest: {sha256!r}")
+              if lic not in approved_licenses:
+                  errors.append(f"{name}: unapproved SPDX license: {lic!r}")
+
+          if errors:
+              for err in errors:
+                  sys.stderr.write(f"error: {err}\n")
+              sys.exit(1)
+
+          print(f"[ok] audited {len(deps)} pinned dependencies in scripts/deps-manifest.json")
+          PY
+
+      - name: Verify THIRD_PARTY_NOTICES.txt presence when addon exists
+        run: |
+          if [ -d addons/observe ]; then
+            test -s addons/observe/THIRD_PARTY_NOTICES.txt
+          fi

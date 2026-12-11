@@ -1,0 +1,168 @@
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+
+version: '3'
+
+silent: false
+
+tasks:
+  deps:fetch:
+    desc: Fetch and SHA-256 verify pinned host dependencies
+    cmds:
+      - |
+        if [ -n "{{.CLI_ARGS}}" ]; then
+            ./scripts/fetch-deps.sh {{.CLI_ARGS}}
+        elif [ "$(uname -s)" = "Darwin" ]; then
+            ./scripts/fetch-deps.sh \
+                godot-cpp \
+                gpm-darwin-arm64 \
+                observe-server-darwin-arm64 \
+                observe-cli-darwin-arm64
+        else
+            ./scripts/fetch-deps.sh \
+                godot-cpp \
+                libunwind \
+                gpm-linux-amd64 \
+                observe-server-linux-amd64 \
+                observe-cli-linux-amd64
+        fi
+
+  format:
+    desc: Apply code and script formatting fixes in place
+    cmds:
+      - ./scripts/check-format.sh --fix
+
+  format:check:
+    desc: Check C++, Swift, and shell script formatting without modifying files
+    cmds:
+      - ./scripts/check-format.sh
+
+  lint:
+    desc: Run license header, Sentry boundary, shellcheck, SwiftLint, and clang-tidy checks
+    cmds:
+      - ./scripts/lint.sh
+
+  test:
+    desc: Build and run core C++ unit tests (and Apple Swift tests on macOS)
+    cmds:
+      - cmake --preset core-debug
+      - cmake --build --preset core-debug
+      - ctest --test-dir build/core-debug --output-on-failure
+      - |
+        if [ "$(uname -s)" = "Darwin" ] && [ -f apple/Package.swift ]; then
+            swift test --package-path apple
+        fi
+
+  test:sanitizers:
+    desc: Build and run core C++ unit tests under AddressSanitizer and ThreadSanitizer
+    cmds:
+      - cmake --preset core-asan
+      - cmake --build --preset core-asan
+      - ctest --test-dir build/core-asan --output-on-failure
+      - cmake --preset core-tsan
+      - cmake --build --preset core-tsan
+      - ctest --test-dir build/core-tsan --output-on-failure
+
+  build:macos:
+    desc: Dump verified Godot extension API and build the macOS arm64 GDExtension
+    platforms: [darwin]
+    cmds:
+      - ./scripts/fetch-deps.sh godot-cpp
+      - ./scripts/dump-extension-api.sh
+      - cmake --preset macos-arm64-debug
+      - cmake --build --preset macos-arm64-debug
+
+  build:linux:
+    desc: Build the Linux x86_64 GDExtension natively on Linux or via Docker on macOS
+    cmds:
+      - |
+        if [ "$(uname -s)" = "Linux" ]; then
+            ./scripts/fetch-deps.sh godot-cpp
+            if [ ! -f .cache/deps/src/godot-api/extension_api.json ]; then
+                if command -v godot >/dev/null 2>&1; then
+                    ./scripts/dump-extension-api.sh
+                else
+                    ./scripts/fetch-deps.sh godot-linux-editor
+                    ./scripts/dump-extension-api.sh --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+                fi
+            fi
+            cmake --preset linux-x86_64-debug
+            cmake --build --preset linux-x86_64-debug
+            if [ -f build/linux-x86_64-debug/CTestTestfile.cmake ]; then
+                ctest --test-dir build/linux-x86_64-debug --output-on-failure
+            fi
+        else
+            ./scripts/build-linux-docker.sh --preset linux-x86_64-debug
+        fi
+
+  build:android:
+    desc: Extract pinned godot-lib AAR and build/test the Android Godot v2 plugin
+    cmds:
+      - ./scripts/extract-godot-lib.sh
+      - |
+        export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+        cd android
+        ./gradlew :assembleRelease :testReleaseUnitTest
+
+  build:ios:
+    desc: Build the Apple Swift package for iOS arm64 device and simulator
+    platforms: [darwin]
+    cmds:
+      - |
+        set -euo pipefail
+        tmp_dd="$(mktemp -d "${TMPDIR:-/tmp}/observe-ios-dd.XXXXXX")"
+        trap 'rm -rf "${tmp_dd}"' EXIT
+        cd apple
+        xcodebuild build \
+            -scheme ObserveApple \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${tmp_dd}/device" \
+            CODE_SIGNING_ALLOWED=NO
+        xcodebuild build \
+            -scheme ObserveApple \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "${tmp_dd}/simulator" \
+            CODE_SIGNING_ALLOWED=NO
+
+  docs:check:
+    desc: Verify checked-in Godot XML docs match regenerated GDExtension docs
+    cmds:
+      - ./scripts/check-docs-drift.sh
+
+  docs:update:
+    desc: Regenerate and update checked-in Godot XML docs under addons/observe/doc_classes/
+    cmds:
+      - ./scripts/check-docs-drift.sh --update
+
+  integration:
+    desc: Run live Observe black-box integration tests when available
+    cmds:
+      - |
+        if [ -x scripts/test-integration.sh ]; then
+            ./scripts/test-integration.sh {{.CLI_ARGS}}
+        elif [ "${OBSERVE_REQUIRE_INTEGRATION:-0}" = "1" ]; then
+            echo "error: scripts/test-integration.sh is required but not yet present" >&2
+            exit 1
+        else
+            echo "[pending] live Observe integration suite (scripts/test-integration.sh) is not yet installed"
+        fi
+
+  package:test:
+    desc: Run gpm package reproducibility and scratch-install verification when available
+    cmds:
+      - |
+        if [ -x scripts/test-package-addon ]; then
+            ./scripts/test-package-addon "${VERSION:-0.1.0-dev}"
+        elif [ "${OBSERVE_REQUIRE_PACKAGE_TEST:-0}" = "1" ]; then
+            echo "error: scripts/test-package-addon is required but not yet present" >&2
+            exit 1
+        else
+            echo "[pending] package verification suite (scripts/test-package-addon) is not yet installed"
+        fi
+
+  ci:
+    desc: Run fast host CI checks (format:check, lint, test)
+    cmds:
+      - task: format:check
+      - task: lint
+      - task: test

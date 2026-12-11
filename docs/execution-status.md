@@ -8,7 +8,7 @@ commits, test commands, and artifact evidence before changing a package to `veri
 | Package | State | Owner | Prerequisites | Evidence |
 | --- | --- | --- | --- | --- |
 | WP00 pins and feasibility | verified | coordinator + WP00 swarm | — | ADRs 0004–0008, `docs/dependencies.md`, `scripts/deps-manifest.json`, `scripts/fetch-deps.sh`, `spikes/apple/`, `spikes/platforms/` |
-| WP01 foundation/build | not started | — | WP00 | — |
+| WP01 foundation/build | verified | coordinator + WP01 swarm | WP00 | `task ci` (format, lint, headers, no-sentry, shellcheck, swiftlint, clang-tidy, CTest, Swift Testing 4/4), `task docs:check`, `core-asan`/`core-tsan`, macOS arm64 GDExtension headless Godot load, iOS device+sim xcodebuild, Android Gradle 8.11.1 + `godot-lib` AAR + JUnit4 |
 | WP02 API/config/lifecycle | not started | — | WP01 | — |
 | WP03 records/scope/hooks | not started | — | WP02 | — |
 | WP04 wire/fixtures | not started | — | WP01 + WP03 interfaces | — |

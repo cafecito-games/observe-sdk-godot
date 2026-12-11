@@ -1,0 +1,69 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+plugins {
+    id "com.android.library" version "8.6.1"
+}
+
+def depsCacheRoot = System.getenv("OBSERVE_DEPS_CACHE")
+    ? file(System.getenv("OBSERVE_DEPS_CACHE"))
+    : new File(rootProject.projectDir.parentFile, ".cache/deps")
+
+def godotReleaseAar = new File(
+    depsCacheRoot,
+    "src/godot-android/libs/release/godot-lib.template_release.aar"
+)
+
+if (!godotReleaseAar.isFile()) {
+    throw new GradleException(
+        "Missing pinned Cafecito Godot Android library: ${godotReleaseAar.absolutePath}. " +
+        "Run scripts/extract-godot-lib.sh from the repository root before building."
+    )
+}
+
+android {
+    namespace = "games.cafecito.observe"
+    compileSdk = 36
+    buildToolsVersion = "36.1.0"
+    ndkVersion = "29.0.14206865"
+
+    defaultConfig {
+        minSdk = 24
+        targetSdk = 36
+        consumerProguardFiles("consumer-rules.pro")
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError = true
+        warningsAsErrors = false
+    }
+
+    testOptions {
+        unitTests.all {
+            testLogging {
+                events "passed", "skipped", "failed"
+            }
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = "UTF-8"
+    options.compilerArgs += ["-Xlint:deprecation", "-Xlint:unchecked"]
+}
+
+dependencies {
+    compileOnly files(godotReleaseAar)
+    testImplementation "junit:junit:4.13.2"
+}

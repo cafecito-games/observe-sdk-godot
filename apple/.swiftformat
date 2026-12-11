@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+
+--swiftversion 6.0
+--indent 4
+--indentcase false
+--maxwidth 100
+--wraparguments before-first
+--wrapparameters before-first
+--wrapcollections before-first
+--semicolons never
+--commas always
+--trimwhitespace always
+--ifdef no-indent
+--stripunusedargs closure-only
+--self remove
+--importgrouping alpha

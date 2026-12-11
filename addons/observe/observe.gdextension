@@ -1,0 +1,20 @@
+[configuration]
+
+entry_symbol = "observe_library_init"
+compatibility_minimum = "4.7"
+reloadable = true
+
+[libraries]
+
+linux.debug.x86_64 = "res://addons/observe/bin/linux/x86_64/libobserve.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://addons/observe/bin/linux/x86_64/libobserve.linux.template_release.x86_64.so"
+macos.debug.arm64 = "res://addons/observe/bin/macos/arm64/libobserve.macos.template_debug.arm64.dylib"
+macos.release.arm64 = "res://addons/observe/bin/macos/arm64/libobserve.macos.template_release.arm64.dylib"
+android.debug.arm64 = "res://addons/observe/bin/android/arm64/libobserve.android.template_debug.arm64.so"
+android.release.arm64 = "res://addons/observe/bin/android/arm64/libobserve.android.template_release.arm64.so"
+android.debug.x86_64 = "res://addons/observe/bin/android/x86_64/libobserve.android.template_debug.x86_64.so"
+android.release.x86_64 = "res://addons/observe/bin/android/x86_64/libobserve.android.template_release.x86_64.so"
+ios.debug.arm64 = "res://addons/observe/bin/ios/libobserve.ios.template_debug.xcframework"
+ios.release.arm64 = "res://addons/observe/bin/ios/libobserve.ios.template_release.xcframework"
+ios.simulator.debug.arm64 = "res://addons/observe/bin/ios/libobserve.ios.template_debug.xcframework"
+ios.simulator.release.arm64 = "res://addons/observe/bin/ios/libobserve.ios.template_release.xcframework"

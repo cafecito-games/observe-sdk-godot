@@ -1,0 +1,37 @@
+Observe SDK for Godot — Third-Party Software Notices
+Copyright (c) 2026 Cafecito Games LLC
+SPDX-License-Identifier: MIT
+
+This distribution incorporates or links against the following third-party open-source
+components. Each component below is licensed under the MIT License (SPDX: MIT), whose
+terms match the MIT license included in this project's LICENSE file.
+
+1. godot-cpp
+   Version: 10.0.0-stable (commit 507ed9d840c01a3c5b2a39af8bb4000bfac30bf5)
+   Source:  https://github.com/godotengine/godot-cpp
+   License: MIT (Copyright (c) 2014-present Godot Engine contributors;
+            Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur)
+   Notes:   Static C++ GDExtension bindings. Build-only cmake/ios.toolchain.cmake
+            is licensed under BSD-3-Clause and is not redistributed.
+
+2. libunwind
+   Version: v1.8.3 (commit 7bda80a564cddc5b215a84509026030cf16dfd94)
+   Source:  https://github.com/libunwind/libunwind
+   License: MIT (Copyright (c) 2002 Hewlett-Packard Co. and libunwind contributors)
+   Notes:   Statically linked into the Linux x86_64 native library for local stack
+            unwinding.
+
+3. KSCrash
+   Version: 2.6.1 (commit c3882b4db5e810a8ed4148b79cab29a173d4c5c5)
+   Source:  https://github.com/kstenerud/KSCrash
+   License: MIT (Copyright (c) 2012 Karl Stenerud)
+   Notes:   Statically linked into the Apple platform bridge (macOS arm64 and iOS
+            arm64 device/simulator); upstream PrivacyInfo.xcprivacy is preserved.
+
+4. SwiftGodot
+   Version: v0.6.0 (commit 94da07633998a2f571ffeac0a60ac0cfec5c6837)
+   Source:  https://github.com/cafecito-games/SwiftGodot
+   License: MIT (Copyright (c) 2023-present Miguel de Icaza and SwiftGodot contributors)
+   Notes:   Linked dynamically at build time on Apple targets only. SwiftGodot.framework
+            is not bundled or redistributed by this addon; embedding is owned exclusively
+            by the consumer's SwiftGodot installation.

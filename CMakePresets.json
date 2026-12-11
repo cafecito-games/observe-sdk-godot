@@ -1,0 +1,148 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 28,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "cacheVariables": {
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "OBSERVE_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "core-debug",
+            "displayName": "Core Unit Tests (Debug, Godot-free)",
+            "inherits": "base",
+            "binaryDir": "${sourceDir}/build/core-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "OBSERVE_BUILD_GDEXTENSION": "OFF"
+            }
+        },
+        {
+            "name": "core-asan",
+            "displayName": "Core Unit Tests (ASan + UBSan, Godot-free)",
+            "inherits": "core-debug",
+            "binaryDir": "${sourceDir}/build/core-asan",
+            "cacheVariables": {
+                "OBSERVE_ENABLE_ASAN": "ON"
+            }
+        },
+        {
+            "name": "core-tsan",
+            "displayName": "Core Unit Tests (TSan, Godot-free)",
+            "inherits": "core-debug",
+            "binaryDir": "${sourceDir}/build/core-tsan",
+            "cacheVariables": {
+                "OBSERVE_ENABLE_TSAN": "ON"
+            }
+        },
+        {
+            "name": "macos-arm64-debug",
+            "displayName": "macOS arm64 GDExtension (Debug)",
+            "inherits": "base",
+            "binaryDir": "${sourceDir}/build/macos-arm64-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "OBSERVE_BUILD_GDEXTENSION": "ON",
+                "GODOTCPP_TARGET": "template_debug",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0"
+            }
+        },
+        {
+            "name": "macos-arm64-relwithdebinfo",
+            "displayName": "macOS arm64 GDExtension (RelWithDebInfo)",
+            "inherits": "base",
+            "binaryDir": "${sourceDir}/build/macos-arm64-relwithdebinfo",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "OBSERVE_BUILD_GDEXTENSION": "ON",
+                "GODOTCPP_TARGET": "template_release",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0"
+            }
+        },
+        {
+            "name": "linux-x86_64-debug",
+            "displayName": "Linux x86_64 GDExtension (Debug)",
+            "inherits": "base",
+            "binaryDir": "${sourceDir}/build/linux-x86_64-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "OBSERVE_BUILD_GDEXTENSION": "ON",
+                "GODOTCPP_TARGET": "template_debug"
+            }
+        },
+        {
+            "name": "linux-x86_64-relwithdebinfo",
+            "displayName": "Linux x86_64 GDExtension (RelWithDebInfo)",
+            "inherits": "base",
+            "binaryDir": "${sourceDir}/build/linux-x86_64-relwithdebinfo",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "OBSERVE_BUILD_GDEXTENSION": "ON",
+                "GODOTCPP_TARGET": "template_release"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "core-debug",
+            "configurePreset": "core-debug"
+        },
+        {
+            "name": "core-asan",
+            "configurePreset": "core-asan"
+        },
+        {
+            "name": "core-tsan",
+            "configurePreset": "core-tsan"
+        },
+        {
+            "name": "macos-arm64-debug",
+            "configurePreset": "macos-arm64-debug"
+        },
+        {
+            "name": "macos-arm64-relwithdebinfo",
+            "configurePreset": "macos-arm64-relwithdebinfo"
+        },
+        {
+            "name": "linux-x86_64-debug",
+            "configurePreset": "linux-x86_64-debug"
+        },
+        {
+            "name": "linux-x86_64-relwithdebinfo",
+            "configurePreset": "linux-x86_64-relwithdebinfo"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "core-debug",
+            "configurePreset": "core-debug",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "core-asan",
+            "configurePreset": "core-asan",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "core-tsan",
+            "configurePreset": "core-tsan",
+            "output": {
+                "outputOnFailure": true
+            }
+        }
+    ]
+}

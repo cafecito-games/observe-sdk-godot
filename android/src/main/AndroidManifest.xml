@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (c) 2026 Cafecito Games LLC
+  SPDX-License-Identifier: MIT
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <meta-data
+            android:name="org.godotengine.plugin.v2.ObserveAndroidPlugin"
+            android:value="games.cafecito.observe.ObserveGodotPlugin" />
+    </application>
+</manifest>
