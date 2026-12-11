@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "dependencies": {
+    "godot-cpp": {
+      "version": "10.0.0-stable",
+      "commit": "507ed9d840c01a3c5b2a39af8bb4000bfac30bf5",
+      "url": "https://github.com/godotengine/godot-cpp/archive/refs/tags/10.0.0-stable.tar.gz",
+      "filename": "godot-cpp-10.0.0-stable.tar.gz",
+      "sha256": "ebbf64f0f8f8b8b66bc4bc4d3797db97f95b19cf0dfb5b3f8cf56683d9df7db4",
+      "license": "MIT",
+      "extract_dir": "godot-cpp",
+      "strip_components": 1
+    },
+    "libunwind": {
+      "version": "v1.8.3",
+      "commit": "7bda80a564cddc5b215a84509026030cf16dfd94",
+      "url": "https://github.com/libunwind/libunwind/releases/download/v1.8.3/libunwind-1.8.3.tar.gz",
+      "filename": "libunwind-1.8.3.tar.gz",
+      "sha256": "be30d910e67f58d82e753231f1357f326a1a088acf126b21ff77e60aab19b90b",
+      "license": "MIT",
+      "extract_dir": "libunwind",
+      "strip_components": 1
+    },
+    "kscrash": {
+      "version": "2.6.1",
+      "commit": "c3882b4db5e810a8ed4148b79cab29a173d4c5c5",
+      "url": "https://github.com/kstenerud/KSCrash/archive/refs/tags/2.6.1.tar.gz",
+      "filename": "KSCrash-2.6.1.tar.gz",
+      "sha256": "088d489de7b586d060185581dc1f9f83ac89b30410bc63e28da47e6322495656",
+      "license": "MIT",
+      "extract_dir": "kscrash",
+      "strip_components": 1
+    },
+    "swiftgodot-xcframework": {
+      "version": "v0.6.0",
+      "commit": "94da07633998a2f571ffeac0a60ac0cfec5c6837",
+      "url": "https://github.com/cafecito-games/SwiftGodot/releases/download/v0.6.0/SwiftGodot.xcframework.zip",
+      "filename": "SwiftGodot-0.6.0.xcframework.zip",
+      "sha256": "cc079759b2e95346cbfd4310f92edba0a70d4bbe2f08c02afa3b119cdcfdce7a",
+      "license": "MIT",
+      "extract_dir": "swiftgodot",
+      "strip_components": 0
+    },
+    "swiftgodot-gdextensionc": {
+      "version": "v0.6.0",
+      "commit": "94da07633998a2f571ffeac0a60ac0cfec5c6837",
+      "url": "https://github.com/cafecito-games/SwiftGodot/releases/download/v0.6.0/GDExtensionC.xcframework.zip",
+      "filename": "GDExtensionC-0.6.0.xcframework.zip",
+      "sha256": "dc991c87a30fde508d13b684f4a9a4221ef4875d1f1222fdeb632966e83d1972",
+      "license": "MIT",
+      "extract_dir": "swiftgodot",
+      "strip_components": 0
+    },
+    "godot-android-templates": {
+      "version": "v4.7.2-20261128.1",
+      "commit": "8e8fad14275f4b24ef61bdcae72e0df2b371ac92",
+      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261128.1/android.zip",
+      "filename": "godot-4.7.2-20261128.1-android.zip",
+      "sha256": "39fbb07324ca9e107e1fca3dce8b709b64ce6d3a135e3e7ffcc61df78c4a176a",
+      "license": "MIT",
+      "extract_dir": "godot-android",
+      "strip_components": 0
+    },
+    "godot-linux-editor": {
+      "version": "v4.7.2-20261128.1",
+      "commit": "8e8fad14275f4b24ef61bdcae72e0df2b371ac92",
+      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261128.1/godot_linux_editor.x86_64.tar.gz",
+      "filename": "godot_linux_editor.x86_64.tar.gz",
+      "sha256": "2f487865dc837319ba7a493c6fc096f5c259d29812a3fc1aa1fa46703a3b7283",
+      "license": "MIT",
+      "extract_dir": "godot-linux-editor",
+      "strip_components": 0
+    },
+    "gpm-darwin-arm64": {
+      "version": "v0.6.1",
+      "commit": "4648c73bdf33d3d99997e6b598499a62df825474",
+      "url": "https://github.com/cafecito-games/godot-package-manager/releases/download/v0.6.1/gpm_0.6.1_darwin_arm64.tar.gz",
+      "filename": "gpm_0.6.1_darwin_arm64.tar.gz",
+      "sha256": "4389adc93b69bfa6389d477a854b99bcaf80a2993521a59a667c2b31fb984ce2",
+      "license": "MIT",
+      "extract_dir": "tools/gpm",
+      "strip_components": 0
+    },
+    "gpm-linux-amd64": {
+      "version": "v0.6.1",
+      "commit": "4648c73bdf33d3d99997e6b598499a62df825474",
+      "url": "https://github.com/cafecito-games/godot-package-manager/releases/download/v0.6.1/gpm_0.6.1_linux_amd64.tar.gz",
+      "filename": "gpm_0.6.1_linux_amd64.tar.gz",
+      "sha256": "215cfc86a6978bdd12165b1912f099a90a769bf8aceabb79acf4c88b07181c76",
+      "license": "MIT",
+      "extract_dir": "tools/gpm",
+      "strip_components": 0
+    },
+    "observe-server-darwin-arm64": {
+      "version": "v0.11.1",
+      "commit": "5a3a871ae42642f238ea63f1ed8945b573b9ecf3",
+      "url": "https://github.com/cafecito-games/observe/releases/download/v0.11.1/observe-server_0.11.1_darwin_arm64.tar.gz",
+      "filename": "observe-server_0.11.1_darwin_arm64.tar.gz",
+      "sha256": "7170f554c0a0f45dc723dfcc4f2b26ebefe8e5a15e2a3117d16ac594e1228e14",
+      "license": "MIT",
+      "extract_dir": "tools/observe",
+      "strip_components": 0
+    },
+    "observe-cli-darwin-arm64": {
+      "version": "v0.11.1",
+      "commit": "5a3a871ae42642f238ea63f1ed8945b573b9ecf3",
+      "url": "https://github.com/cafecito-games/observe/releases/download/v0.11.1/observe_0.11.1_darwin_arm64.tar.gz",
+      "filename": "observe_0.11.1_darwin_arm64.tar.gz",
+      "sha256": "ec33fbd6785d3eb612484c24d7a45177f4d918f508d60348a64173ff8af2df6a",
+      "license": "MIT",
+      "extract_dir": "tools/observe",
+      "strip_components": 0
+    },
+    "observe-server-linux-amd64": {
+      "version": "v0.11.1",
+      "commit": "5a3a871ae42642f238ea63f1ed8945b573b9ecf3",
+      "url": "https://github.com/cafecito-games/observe/releases/download/v0.11.1/observe-server_0.11.1_linux_amd64.tar.gz",
+      "filename": "observe-server_0.11.1_linux_amd64.tar.gz",
+      "sha256": "db5ad2998beac4aab466067411a4431096167bff070d4742d611f6086c73c08b",
+      "license": "MIT",
+      "extract_dir": "tools/observe",
+      "strip_components": 0
+    },
+    "observe-cli-linux-amd64": {
+      "version": "v0.11.1",
+      "commit": "5a3a871ae42642f238ea63f1ed8945b573b9ecf3",
+      "url": "https://github.com/cafecito-games/observe/releases/download/v0.11.1/observe_0.11.1_linux_amd64.tar.gz",
+      "filename": "observe_0.11.1_linux_amd64.tar.gz",
+      "sha256": "727b22647069a0bd39eb83b4f247d674a13595788751dd97b360a0e5bfe48c52",
+      "license": "MIT",
+      "extract_dir": "tools/observe",
+      "strip_components": 0
+    }
+  }
+}

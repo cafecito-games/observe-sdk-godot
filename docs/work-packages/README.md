@@ -299,7 +299,7 @@ scripts that survive into WP01
 ### Acceptance
 
 - macOS artifacts contain arm64 only.
-- iOS frameworks assert deployment floor 27 and contain required device/simulator libraries.
+- iOS frameworks assert deployment floor 17.0 (ADR 0008) and contain required device/simulator libraries.
 - Exported app embeds SwiftGodot exactly once.
 - macOS and simulator prove telemetry and recovery; signed-device RC smoke procedure is executable.
 

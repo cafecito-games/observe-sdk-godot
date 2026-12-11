@@ -20,9 +20,9 @@ before production code lands.
 | sentry-godot parity reference | `2.6.0`, commit `dc25bf634b50dd52334bef3b5c761e6529aa0934` | Capability reference only; never a production dependency |
 | Cafecito Godot | `v4.7.2-20261128.1`, commit `8e8fad14275f4b24ef61bdcae72e0df2b371ac92` | Exact editor/templates and ABI authority |
 | Observe server | repository commit `5a3a871ae42642f238ea63f1ed8945b573b9ecf3` / release `v0.11.1` at planning time | Re-anchor fixtures when implementation starts |
-| SwiftGodot | tagged release containing merge `bd2eb7e918dca8a24ddc0d2626fec65715d885b9` | WP00 must select the immutable tag and checksums |
-| Xcode / Apple SDK | Xcode 27.2, iPhoneOS 27.2, iOS floor 27 | Exact release toolchain |
-| gpm | version supporting shared artifacts / index format 2 | WP00 pins a minimum version |
+| SwiftGodot | `cafecito-games/SwiftGodot` `v0.6.0` (baseline; see ADR 0008) | Immutable baseline (zero ABI delta vs `bd2eb7e9...`); link-only, never bundle |
+| Xcode / Apple SDK | Xcode 26.4.1 (`iPhoneOS 26.4`) local/dev CI; optional Xcode 27.2 release CI; iOS `minos 17.0`, macOS `minos 14.0` | See ADR 0008 separating build SDK from runtime `minos` |
+| gpm | `>= 0.6.1` (format-2 shared artifacts + framework symlinks) | Enforced by `scripts/package-addon` (ADR 0008) |
 
 New sentry-godot releases do not silently expand this project. They enter a reviewed parity-gap
 document and a later SDK milestone.
@@ -66,11 +66,9 @@ document and a later SDK milestone.
 
 ### Language-support gate
 
-WP00 must determine whether the pinned Cafecito Godot release ships supported .NET editor and
-export artifacts for any claimed platform. If it does, typed C# capture and managed exception
-integration become required for an unqualified parity claim. If it does not, v1 is explicitly
-described as GDScript/GDExtension parity, and C# is not implied by the release language. Dynamic
-access alone is not called typed C# support.
+Resolved in ADR 0004: Cafecito Godot `v4.7.2-20261128.1` builds with `module_mono_enabled=no` and
+ships zero `.NET` editor or export artifacts. v1 is explicitly described as GDScript/GDExtension
+parity, `WP03-CSharp` is not inserted, and typed C# support is not implied by release language.
 
 ## 4. Release levels
 

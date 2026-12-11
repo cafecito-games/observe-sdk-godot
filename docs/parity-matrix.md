@@ -39,7 +39,7 @@ Every `required` row eventually links to implementation and test evidence.
 | Automatic frame/FPS metrics | Opt-in, configurable interval and attributes | B | required |
 | Automatic rendering metrics | Draw calls/primitives/video/texture/buffer memory | B | required |
 | Automatic memory metrics | Resident memory, object count, node count | B | required |
-| Automatic network metrics | Supported Godot/network counters with bounded cardinality | B | required; exact upstream semantics verified in WP00 |
+| Automatic network metrics | `game.perf.net.*` via `SceneTree.get_multiplayer()` & `ENetMultiplayerPeer` (peers, ping, packet loss, traffic rates) | B | required; exact 2.6.0 semantics verified |
 | Root/child spans | Status, attributes, active span, explicit end | A | required |
 | Trace sampling | Root sampling and inherited decision | B | required |
 | Trace propagation | Target allowlist and strict W3C headers | B | intentional wire difference from Sentry-specific baggage |
@@ -91,18 +91,15 @@ The implementation must not miss capabilities added just before planning:
 - event extras;
 - a player-facing desktop crash review/comment/send dialog on supported desktop platforms.
 
-The Linux crash dialog is a product decision gate: either build an Observe-branded equivalent for
-GA or record it as an intentional difference and avoid claiming UI parity. It must not disappear
-from the matrix accidentally.
+The Linux desktop crash review dialog (`SentryCrashReporterOptions`) is resolved in ADR 0007 as an
+**intentional difference** for v1: Observe does not ship a separate external Linux GUI companion
+binary, and instead provides `ObserveFeedbackForm` plus next-launch recovery hooks.
 
 ## Language parity gate
 
-sentry-godot 2.x advertises typed C# support. WP00 must inspect the Cafecito engine artifacts:
-
-- If supported .NET editor/export artifacts exist for a claimed platform, add a typed Observe .NET
-  package, managed exception integration, source-generation/delegation strategy, packaging rules,
-  and tests before unqualified parity.
-- If they do not exist, document `GDScript/GDExtension API` prominently and do not imply C# support.
+Resolved in ADR 0004: Cafecito Godot `v4.7.2-20261128.1` disables Mono (`module_mono_enabled=no`)
+and ships zero `.NET` editor or export artifacts. v1 is documented prominently as
+`GDScript/GDExtension API` parity and does not claim or imply typed C# support.
 
 ## Intentional differences
 
@@ -111,6 +108,10 @@ sentry-godot 2.x advertises typed C# support. WP00 must inspect the Cafecito eng
 - W3C `traceparent` is the required propagation contract; Sentry organization baggage is not.
 - Delivery exposes stronger admission, spool, failure, and statistics guarantees.
 - Supported platforms are the Cafecito artifact matrix, not all sentry-godot platforms.
+- v1 targets GDScript/GDExtension parity only (ADR 0004).
+- External Linux desktop crash-review GUI companion binary is omitted in favor of in-game
+  `ObserveFeedbackForm` and recovery hooks (ADR 0007).
+- Web-only `trace_lifecycle` streaming is excluded (Web is not a supported target).
 - Hosted Sentry features such as AI analysis are not SDK capabilities and are irrelevant to parity.
 
 ## Evidence rule

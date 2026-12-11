@@ -7,6 +7,7 @@
 
 # Build and packaging output.
 .build/
+.cache/
 build/
 dist/
 stage/

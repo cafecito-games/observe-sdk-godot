@@ -7,7 +7,7 @@ commits, test commands, and artifact evidence before changing a package to `veri
 
 | Package | State | Owner | Prerequisites | Evidence |
 | --- | --- | --- | --- | --- |
-| WP00 pins and feasibility | not started | — | — | — |
+| WP00 pins and feasibility | verified | coordinator + WP00 swarm | — | ADRs 0004–0008, `docs/dependencies.md`, `scripts/deps-manifest.json`, `scripts/fetch-deps.sh`, `spikes/apple/`, `spikes/platforms/` |
 | WP01 foundation/build | not started | — | WP00 | — |
 | WP02 API/config/lifecycle | not started | — | WP01 | — |
 | WP03 records/scope/hooks | not started | — | WP02 | — |
@@ -29,7 +29,7 @@ commits, test commands, and artifact evidence before changing a package to `veri
 
 | Date | Package | Blocker or decision | Owner | Resolution/evidence |
 | --- | --- | --- | --- | --- |
-| — | WP00 | Resolve all dependency and language gates | — | `docs/dependencies.md` |
+| 2026-12-11 | WP00 | Resolve all dependency and language gates | coordinator + WP00 swarm | Resolved in ADRs 0004–0008 and `docs/dependencies.md` (GDScript/GDExtension v1; native HTTP adapter; local unwinding crash backends; CMake + iOS `minos 17.0` vs Xcode SDK; `gpm >= 0.6.1`; `SwiftGodot v0.6.0` immutable baseline) |
 
 ## Agent handoff template
 
