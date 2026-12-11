@@ -17,7 +17,7 @@ public enum ObserveAppleBridgeError: Error, Sendable, Equatable {
 }
 
 /// Immutable capability snapshot exposed by the Apple platform bridge.
-public struct ObserveAppleCapabilities: Sendable, Equatable {
+public struct ObserveAppleCapabilities: Codable, Sendable, Equatable {
     /// Semantic version of the Apple platform bridge module.
     public let bridgeVersion: String
     /// Operating system target (`macOS` or `iOS`).
@@ -36,7 +36,12 @@ public struct ObserveAppleCapabilities: Sendable, Equatable {
     public let isBinaryImageEnumerationAvailable: Bool
     /// Whether MetricKit monitoring support is available on the current Apple platform.
     public let isMetricKitAvailable: Bool
+    /// Sole owner permitted to embed `SwiftGodot.framework`.
+    public let swiftGodotEmbeddingOwner: String
+    /// Always `false`; ObserveApple never bundles `SwiftGodot.framework`.
+    public let bundlesSwiftGodotFramework: Bool
 
+    /// Creates an immutable capability snapshot.
     public init(
         bridgeVersion: String,
         platformName: String,
@@ -46,7 +51,10 @@ public struct ObserveAppleCapabilities: Sendable, Equatable {
         isKSCrashAvailable: Bool,
         isSecureRandomAvailable: Bool,
         isBinaryImageEnumerationAvailable: Bool,
-        isMetricKitAvailable: Bool
+        isMetricKitAvailable: Bool,
+        swiftGodotEmbeddingOwner: String = ObserveSwiftGodotEmbeddingContract.soleEmbeddingOwner,
+        bundlesSwiftGodotFramework: Bool = ObserveSwiftGodotEmbeddingContract
+            .bundlesSwiftGodotFramework
     ) {
         self.bridgeVersion = bridgeVersion
         self.platformName = platformName
@@ -57,25 +65,64 @@ public struct ObserveAppleCapabilities: Sendable, Equatable {
         self.isSecureRandomAvailable = isSecureRandomAvailable
         self.isBinaryImageEnumerationAvailable = isBinaryImageEnumerationAvailable
         self.isMetricKitAvailable = isMetricKitAvailable
+        self.swiftGodotEmbeddingOwner = swiftGodotEmbeddingOwner
+        self.bundlesSwiftGodotFramework = bundlesSwiftGodotFramework
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case bridgeVersion = "bridge_version"
+        case platformName = "platform_name"
+        case architecture
+        case crashBackend = "crash_backend"
+        case crashBackendVersion = "crash_backend_version"
+        case isKSCrashAvailable = "is_kscrash_available"
+        case isSecureRandomAvailable = "is_secure_random_available"
+        case isBinaryImageEnumerationAvailable = "is_binary_image_enumeration_available"
+        case isMetricKitAvailable = "is_metrickit_available"
+        case swiftGodotEmbeddingOwner = "swiftgodot_embedding_owner"
+        case bundlesSwiftGodotFramework = "bundles_swiftgodot_framework"
     }
 }
 
 /// Immutable snapshot of a loaded Mach-O binary image in the current process.
-public struct ObserveMachOBinaryImage: Sendable, Equatable {
+public struct ObserveMachOBinaryImage: Codable, Sendable, Equatable {
     /// Image path reported by dyld.
     public let path: String
     /// Runtime load address of the Mach-O header.
     public let loadAddress: UInt64
+    /// Size of the `__TEXT` segment in bytes when present.
+    public let imageSize: UInt64
+    /// Static virtual memory base address of the `__TEXT` segment when present.
+    public let vmAddress: UInt64
     /// Virtual memory slide applied by dyld.
     public let vmAddressSlide: Int64
     /// Lowercase hyphenated 36-character UUID from `LC_UUID`, when present.
     public let uuid: String?
 
-    public init(path: String, loadAddress: UInt64, vmAddressSlide: Int64, uuid: String?) {
+    /// Creates an immutable Mach-O binary image snapshot.
+    public init(
+        path: String,
+        loadAddress: UInt64,
+        vmAddressSlide: Int64,
+        uuid: String?,
+        imageSize: UInt64 = 0,
+        vmAddress: UInt64 = 0
+    ) {
         self.path = path
         self.loadAddress = loadAddress
+        self.imageSize = imageSize
+        self.vmAddress = vmAddress
         self.vmAddressSlide = vmAddressSlide
         self.uuid = uuid
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case loadAddress = "load_address"
+        case imageSize = "image_size"
+        case vmAddress = "vm_address"
+        case vmAddressSlide = "vm_address_slide"
+        case uuid
     }
 }
 
@@ -186,14 +233,16 @@ public enum ObserveAppleBridge {
 
             let slide = Int64(_dyld_get_image_vmaddr_slide(index))
             let loadAddress = UInt64(bitPattern: Int64(Int(bitPattern: headerPointer)))
-            let uuid = extractMachOUUID(from: headerPointer)
+            let details = inspectMachOHeader(headerPointer)
 
             images.append(
                 ObserveMachOBinaryImage(
                     path: imageName,
                     loadAddress: loadAddress,
                     vmAddressSlide: slide,
-                    uuid: uuid
+                    uuid: details.uuid,
+                    imageSize: details.textSegmentSize,
+                    vmAddress: details.textSegmentVmAddress
                 )
             )
         }
@@ -201,12 +250,18 @@ public enum ObserveAppleBridge {
         return images
     }
 
-    private static func extractMachOUUID(
-        from headerPointer: UnsafePointer<mach_header>
-    ) -> String? {
+    private struct MachOHeaderDetails {
+        var uuid: String?
+        var textSegmentSize: UInt64 = 0
+        var textSegmentVmAddress: UInt64 = 0
+    }
+
+    private static func inspectMachOHeader(
+        _ headerPointer: UnsafePointer<mach_header>
+    ) -> MachOHeaderDetails {
         let magic = headerPointer.pointee.magic
         guard magic == MH_MAGIC_64 || magic == MH_CIGAM_64 else {
-            return nil
+            return MachOHeaderDetails()
         }
 
         let header64 = UnsafeRawPointer(headerPointer)
@@ -215,12 +270,13 @@ public enum ObserveAppleBridge {
         var commandPointer = UnsafeRawPointer(header64)
             .advanced(by: MemoryLayout<mach_header_64>.size)
 
+        var details = MachOHeaderDetails()
         for _ in 0..<commandCount {
             let loadCommand = commandPointer
                 .assumingMemoryBound(to: load_command.self)
                 .pointee
             guard loadCommand.cmdsize >= UInt32(MemoryLayout<load_command>.size) else {
-                return nil
+                break
             }
 
             if loadCommand.cmd == LC_UUID,
@@ -228,14 +284,26 @@ public enum ObserveAppleBridge {
                 let uuidCommand = commandPointer
                     .assumingMemoryBound(to: uuid_command.self)
                     .pointee
-                let rawUUID = uuidCommand.uuid
-                let uuid = UUID(uuid: rawUUID)
-                return uuid.uuidString.lowercased()
+                let uuid = UUID(uuid: uuidCommand.uuid)
+                details.uuid = uuid.uuidString.lowercased()
+            } else if loadCommand.cmd == UInt32(LC_SEGMENT_64),
+                      loadCommand.cmdsize >= UInt32(MemoryLayout<segment_command_64>.size) {
+                let segment = commandPointer
+                    .assumingMemoryBound(to: segment_command_64.self)
+                    .pointee
+                let segName = withUnsafeBytes(of: segment.segname) { rawBuffer -> String in
+                    let bytes = Array(rawBuffer.prefix { $0 != 0 })
+                    return String(bytes: bytes, encoding: .utf8) ?? ""
+                }
+                if segName == "__TEXT" {
+                    details.textSegmentSize = segment.vmsize
+                    details.textSegmentVmAddress = segment.vmaddr
+                }
             }
 
             commandPointer = commandPointer.advanced(by: Int(loadCommand.cmdsize))
         }
 
-        return nil
+        return details
     }
 }
