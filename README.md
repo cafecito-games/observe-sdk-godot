@@ -285,9 +285,9 @@ task integration      # Live Observe v0.11.1 black-box conformance and demo suit
 task package:test     # gpm packaging reproducibility and scratch-install verification
 ```
 
-Before changing code, read [PLAN.md](PLAN.md), the relevant document under
-[docs/](docs/), and [AGENTS.md](AGENTS.md) — the plans are the current product contract.
-Compilation is not completion: run each work package's contract and negative-path tests.
+Before changing code, read the relevant document under [docs/](docs/) and
+[AGENTS.md](AGENTS.md) — those documents define the product contract.
+Compilation is not completion: run the relevant contract and negative-path tests.
 
 ## Documentation
 

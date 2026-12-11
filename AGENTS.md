@@ -3,10 +3,9 @@
 ## Mission and authority
 
 This repository owns the first-party Observe SDK for Godot. Before changing code, read
-`PLAN.md`, the relevant document under `docs/`, and the assigned work package. The plans are
-the current product contract. If implementation evidence contradicts a plan, document the
-conflict and update the decision record deliberately; do not silently weaken acceptance
-criteria.
+the relevant documents under `docs/`. Those documents are the current product contract.
+If implementation evidence contradicts a contract document, document the conflict and
+update the decision record deliberately; do not silently weaken acceptance criteria.
 
 The SDK is independently released from `cafecito-games/observe`, but its black-box contract is
 the Observe ingest and Query APIs. Production code must not import server internals or copy Go
@@ -46,7 +45,7 @@ demo/                 Standalone consumer/demo project
 tests/                Unit, fixture, integration, and external-project tests
 packaging/            gpm-package.toml; never place it at repository root
 scripts/              Build, staging, packaging, and verification entry points
-docs/                 Architecture, contracts, decisions, and work packages
+docs/                 Architecture, contracts, guides, and decision records
 ```
 
 Build-time source and vendored dependencies do not belong in `addons/observe`. Release
@@ -54,16 +53,14 @@ packaging always operates on a staged shippable tree.
 
 ## Working with other agents
 
-- Work only on an assigned work package or explicitly agreed set of files.
+- Work only on an explicitly agreed scope or set of files.
 - You are not alone in the repository. Preserve other agents' edits, do not reset shared work,
   and adapt to concurrent changes.
-- Confirm prerequisite work packages are complete before depending on their APIs.
 - Prefer small commits whose message names the completed behavior.
-- Update work-package status and evidence when finishing a package.
-- Do not mark a package complete based only on compilation. Run its specified contract and
+- Do not mark work complete based only on compilation. Run the relevant contract and
   negative-path tests.
 - If a platform toolchain is unavailable, finish host-testable work, record exact missing
-  verification, and leave the package blocked rather than claiming success.
+  verification, and leave that verification explicitly pending rather than claiming success.
 
 ## Coding standards
 
