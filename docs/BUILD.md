@@ -157,6 +157,11 @@ task build:android
 ./scripts/build-android-all.sh
 ```
 
+Pull-request CI builds `template_debug` for `arm64-v8a` and `x86_64` in parallel with the Java
+plugin build, unit tests, and lint. A final Ubuntu job downloads and re-inspects the combined
+debug payload. Pushes to `main` and manual qualification runs add `template_release` for both
+ABIs and publish the full Android payload for package reproducibility.
+
 ## 5. Generated Godot XML documentation
 
 Godot class documentation lives under `addons/observe/doc_classes/Observe*.xml` and is verified

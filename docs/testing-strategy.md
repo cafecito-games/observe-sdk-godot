@@ -147,6 +147,11 @@ Fast checks run on every change. Platform jobs use path filtering only when the 
 required-check configuration still reports a conclusive status. Release candidates run the full
 matrix regardless of changed paths.
 
+Pull-request Android CI builds and inspects the debug variant for arm64-v8a and x86_64 in
+parallel with the Java plugin tests and lint. Pushes to `main`, manual qualification, and release
+workflows add every release variant. A final Android gate always reassembles and inspects the
+selected native and plugin payload.
+
 Pull-request Apple CI builds and inspects the debug variant for macOS arm64, iOS arm64 device,
 and iOS arm64 simulator. Pushes to `main`, manual qualification, and release workflows add every
 release variant and full package reproducibility. A final Apple gate always reassembles and
