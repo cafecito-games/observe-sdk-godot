@@ -14,12 +14,14 @@ tasks:
             ./scripts/fetch-deps.sh {{.CLI_ARGS}}
         elif [ "$(uname -s)" = "Darwin" ]; then
             ./scripts/fetch-deps.sh \
+                doctest \
                 godot-cpp \
                 gpm-darwin-arm64 \
                 observe-server-darwin-arm64 \
                 observe-cli-darwin-arm64
         else
             ./scripts/fetch-deps.sh \
+                doctest \
                 godot-cpp \
                 libunwind \
                 gpm-linux-amd64 \
@@ -45,6 +47,7 @@ tasks:
   test:
     desc: Build and run core C++ unit tests (and Apple Swift tests on macOS)
     cmds:
+      - ./scripts/fetch-deps.sh doctest
       - cmake --preset core-debug
       - cmake --build --preset core-debug
       - ctest --test-dir build/core-debug --output-on-failure
@@ -56,6 +59,7 @@ tasks:
   test:sanitizers:
     desc: Build and run core C++ unit tests under AddressSanitizer and ThreadSanitizer
     cmds:
+      - ./scripts/fetch-deps.sh doctest
       - cmake --preset core-asan
       - cmake --build --preset core-asan
       - ctest --test-dir build/core-asan --output-on-failure

@@ -62,6 +62,9 @@ jobs:
             cmake \
             ninja-build
 
+      - name: Fetch pinned doctest
+        run: ./scripts/fetch-deps.sh doctest
+
       - name: Build and test core-debug
         run: |
           cmake --preset core-debug
@@ -110,6 +113,7 @@ jobs:
       - name: Fetch pinned Linux dependencies
         run: |
           ./scripts/fetch-deps.sh \
+            doctest \
             godot-cpp \
             godot-linux-editor \
             libunwind
@@ -267,6 +271,9 @@ jobs:
 
       - name: Fetch pinned godot-cpp
         run: ./scripts/fetch-deps.sh godot-cpp
+
+      - name: Fetch pinned doctest
+        run: ./scripts/fetch-deps.sh doctest
 
       - name: Build and test core-debug on macOS arm64
         run: |

@@ -38,6 +38,11 @@ set(OBSERVE_EXTENSION_API_FILE
     CACHE FILEPATH
     "Path to verified Cafecito Godot extension_api.json"
 )
+set(OBSERVE_DOCTEST_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/.cache/deps/src/doctest"
+    CACHE PATH
+    "Path to pinned doctest source tree"
+)
 
 if(OBSERVE_ENABLE_ASAN AND OBSERVE_ENABLE_TSAN)
     message(FATAL_ERROR "OBSERVE_ENABLE_ASAN and OBSERVE_ENABLE_TSAN cannot be enabled simultaneously.")
@@ -198,6 +203,16 @@ endif()
 if(OBSERVE_BUILD_TESTS)
     include(CTest)
     if(BUILD_TESTING)
+        if(NOT EXISTS "${OBSERVE_DOCTEST_DIR}/doctest/doctest.h")
+            message(FATAL_ERROR
+                "Pinned doctest not found at '${OBSERVE_DOCTEST_DIR}'. "
+                "Run 'scripts/fetch-deps.sh doctest' first."
+            )
+        endif()
+
+        add_library(observe_doctest INTERFACE)
+        target_include_directories(observe_doctest SYSTEM INTERFACE "${OBSERVE_DOCTEST_DIR}/doctest")
+
         add_executable(observe_core_tests
             tests/core/test_foundation.cpp
         )
@@ -205,6 +220,7 @@ if(OBSERVE_BUILD_TESTS)
             PRIVATE
                 observe_transport
                 observe_platform
+                observe_doctest
                 observe_compile_options
         )
         set_target_properties(observe_core_tests PROPERTIES

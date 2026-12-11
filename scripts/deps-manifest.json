@@ -1,6 +1,16 @@
 {
   "schema_version": 1,
   "dependencies": {
+    "doctest": {
+      "version": "v2.5.3",
+      "commit": "2d0a9359a60c51affe2a9bebb1be1dca47868151",
+      "url": "https://github.com/doctest/doctest/archive/refs/tags/v2.5.3.tar.gz",
+      "filename": "doctest-v2.5.3.tar.gz",
+      "sha256": "174ebc4e769928959614789c5b4e9c3d0a0f81a62bb608756b127bfebfb21331",
+      "license": "MIT",
+      "extract_dir": "doctest",
+      "strip_components": 1
+    },
     "godot-cpp": {
       "version": "10.0.0-stable",
       "commit": "507ed9d840c01a3c5b2a39af8bb4000bfac30bf5",
