@@ -1,0 +1,216 @@
+# Build and Developer Guide
+
+This guide covers pinned prerequisites, dependency acquisition, SCons/Swift/Gradle/Docker builds,
+debug symbol extraction and Observe DIF uploads, `gpm` packaging, and common troubleshooting.
+
+All production dependency versions, commits, URLs, and SHA-256 digests are authoritative in
+[`docs/dependencies.md`](dependencies.md) and [`scripts/deps-manifest.json`](../scripts/deps-manifest.json).
+
+## 1. Toolchain prerequisites
+
+### Common host tools (macOS arm64 & Linux x86_64)
+
+- **Python:** `>= 3.8`
+- **SCons:** `>= 4.0` (primary C++ build system per [ADR 0009](decisions/0009-scons-primary-build-system.md))
+- **Task:** `go-task/task >= 3.40` (optional convenience runner for `Taskfile.yml`)
+- **Format & lint:** `clang-format`, `clang-tidy`, `shellcheck`
+- **Cafecito Godot:** `v4.7.2-20261128.1` (`godot` on `PATH` or `GODOT_BIN=/path/to/godot`; Linux CI fetches `godot-linux-editor` automatically)
+
+### Apple targets (macOS arm64 & iOS arm64 device/simulator)
+
+- **Xcode:** `26.4.1` (`macosx26.4`, `iphoneos26.4`, `iphonesimulator26.4`, Swift `6.3.x`); optional
+  `Xcode 27.2` on release CI while preserving runtime deployment floors **macOS `14.0`** and
+  **iOS `17.0`** ([ADR 0008](decisions/0008-cmake-build-and-platform-floors.md)).
+- **Optional Swift linters:** `swiftformat`, `swiftlint`
+
+### Linux `x86_64`
+
+- **Native Ubuntu 24.04:** `build-essential`, `libcurl4-openssl-dev`, `binutils`, `pkg-config`,
+  `file`, `unzip`, `scons`, `python3`
+- **From macOS:** Docker with `--platform linux/amd64` support (`scripts/build-linux-docker.sh`)
+
+### Android (`arm64-v8a` & `x86_64`)
+
+- **JDK:** Temurin Java `17`
+- **Gradle:** pinned Gradle Wrapper `8.11.1` (`android/gradlew`), AGP `8.6.1`
+- **Android SDK:** `compileSdk 36`, `targetSdk 36`, `minSdk 24`, `buildTools 36.1.0`
+- **Android NDK:** `29.0.14206865` (under `$ANDROID_HOME/ndk/29.0.14206865`)
+
+## 2. Fetching SHA-256 verified dependencies
+
+Never download unverified dependencies manually. `scripts/fetch-deps.sh` downloads, verifies
+SHA-256 digests against `scripts/deps-manifest.json`, and extracts into `.cache/deps` (override
+with `OBSERVE_DEPS_CACHE`):
+
+```bash
+# Fetch default host dependencies (doctest, godot-cpp, gpm, observe-server, observe CLI)
+task deps:fetch
+
+# Or fetch specific entries explicitly
+./scripts/fetch-deps.sh doctest godot-cpp libunwind
+./scripts/fetch-deps.sh godot-linux-editor
+./scripts/fetch-deps.sh observe-server-darwin-arm64 observe-cli-darwin-arm64
+```
+
+## 3. Fast host checks, unit tests, and sanitizers
+
+The C++20 core (`src/core`, `src/wire`, `src/transport`, `src/platform`) builds and tests without
+Godot or `godot-cpp`:
+
+```bash
+# Fast host CI gate: format:check, lint (headers, Sentry boundary, shellcheck, SwiftLint, clang-tidy), unit tests
+task ci
+
+# Build and run pure C++20 doctest unit suites directly with SCons
+./scripts/fetch-deps.sh doctest
+scons tests_only=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+./scripts/run-cpp-tests.sh build/core-debug/bin
+
+# Run all pure C++20 suites under AddressSanitizer + UBSan and ThreadSanitizer
+task test:sanitizers
+```
+
+Individual SCons sanitizer invocations:
+
+```bash
+scons tests_only=yes use_asan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+./scripts/run-cpp-tests.sh build/core-asan/bin
+
+scons tests_only=yes use_tsan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+./scripts/run-cpp-tests.sh build/core-tsan/bin
+```
+
+SCons automatically emits `compile_commands.json` into `build/core-debug/` for `clang-tidy`.
+
+## 4. Platform builds
+
+### macOS `arm64` GDExtension
+
+```bash
+# Dump verified Cafecito extension_api.json and build template_debug dylib
+task build:macos
+
+# Build template_release with DWARF debug info preserved for DIF extraction before stripping
+scons platform=macos arch=arm64 target=template_release \
+    debug_symbols=yes optimize=speed_trace \
+    -j"$(sysctl -n hw.ncpu)"
+```
+
+### Apple Swift 6 bridge & iOS `arm64` XCFramework
+
+```bash
+# Run Swift Testing suite on macOS arm64 (Swift 6 strict concurrency)
+xcrun swift test --package-path apple
+
+# Compile ObserveApple Swift package for iOS arm64 device and simulator
+task build:ios
+
+# Build macOS arm64 dylibs + iOS arm64 device/simulator static libs, assemble XCFrameworks,
+# and verify lipo -info / otool -l (arm64 only, minos 14.0/17.0, zero SwiftGodot.framework)
+./scripts/build-apple-xcframework.sh
+```
+
+### Linux `x86_64` (native and Docker)
+
+Native Ubuntu 24.04 x86_64:
+
+```bash
+./scripts/fetch-deps.sh godot-cpp libunwind
+./scripts/build-libunwind-linux.sh
+./scripts/dump-extension-api.sh
+scons platform=linux arch=x86_64 target=template_debug -j"$(nproc)"
+scons platform=linux arch=x86_64 target=template_release \
+    debug_symbols=yes optimize=speed_trace -j"$(nproc)"
+```
+
+From macOS (or any Docker host) via reproducible `ubuntu:24.04` `--platform linux/amd64`:
+
+```bash
+# Supported presets: core-debug, core-asan, core-tsan, linux-x86_64-debug, linux-x86_64-release
+./scripts/build-linux-docker.sh --preset linux-x86_64-debug
+./scripts/build-linux-docker.sh --preset linux-x86_64-release
+
+# Full Linux platform verification (static libunwind, 10/10 doctest incl. SIGSEGV subprocess,
+# ELF64 inspection, and Cafecito Linux headless editor conformance)
+./scripts/test-linux-platform.sh
+```
+
+### Android (`arm64-v8a`, `x86_64`, and Java 17 Godot v2 plugin AAR)
+
+`scripts/extract-godot-lib.sh` extracts `godot-lib.template_{debug,release}.aar` directly from the
+SHA-256 verified Cafecito `android.zip` (zero Maven fallback):
+
+```bash
+# Build/test the Java 17 Godot v2 plugin AAR only
+task build:android
+
+# Full Android build + inspection: extracts godot-lib, builds arm64-v8a & x86_64 debug/release
+# .so libraries via SCons + NDK 29, inspects ELFs with llvm-readelf, runs JUnit4 + Android Lint,
+# and inspects the shared AAR
+./scripts/build-android-all.sh
+```
+
+## 5. Generated Godot XML documentation
+
+Godot class documentation lives under `addons/observe/doc_classes/Observe*.xml` and is verified
+against regenerated `--doctool` output from the compiled GDExtension:
+
+```bash
+task docs:check   # Fail if checked-in XML docs drift from registered C++ API
+task docs:update  # Regenerate addons/observe/doc_classes/Observe*.xml
+```
+
+## 6. Debug symbol extraction and Observe DIF upload
+
+Release builds keep DWARF debug info (`debug_symbols=yes optimize=speed_trace`) so split symbols
+can be extracted before stripping the shipped binary:
+
+```bash
+# Extract .dSYM (Mach-O) or .debug + .gnu_debuglink (ELF) and strip the binary in place
+./scripts/extract-debug-symbols.sh \
+    build/macos-arm64-template_release/libobserve.macos.template_release.arm64.dylib \
+    build/symbols
+
+./scripts/extract-debug-symbols.sh \
+    build/linux-x86_64-template_release/libobserve.linux.template_release.x86_64.so \
+    build/symbols
+```
+
+Pass `--no-strip` if you want to keep the input binary unstripped.
+
+Upload extracted symbols to Observe `v0.11.1+` via the SHA-256 verified `observe` CLI. Always pass
+the upload token via `OBSERVE_DIF_UPLOAD_TOKEN` so it never appears in process arguments or logs:
+
+```bash
+OBSERVE_DIF_UPLOAD_TOKEN="<project-upload-token>" \
+    ./scripts/upload-difs.sh \
+        --url https://observe.example.com \
+        --project my-game \
+        --release my-game@0.1.0 \
+        build/symbols
+```
+
+## 7. Live Observe black-box conformance and `gpm` packaging
+
+```bash
+# Run all 8 live Observe v0.11.1 black-box conformance suites + standalone demo/ smoke test
+task build:macos   # or task build:linux on Linux
+task integration   # invokes ./scripts/test-integration.sh
+
+# Stage, package with gpm >= 0.6.1, and verify byte-identical reproducibility + scratch installs
+./scripts/stage-addon-tree stage/0.1.0-dev 0.1.0-dev
+./scripts/package-addon 0.1.0-dev dist/
+task package:test  # invokes ./scripts/test-package-addon
+```
+
+## 8. Troubleshooting
+
+| Symptom | Cause & fix |
+| --- | --- |
+| `extension_api.json` checksum mismatch in `scripts/dump-extension-api.sh` | `godot` on `PATH` is not Cafecito Godot `v4.7.2-20261128.1`. Point `GODOT_BIN` (or `--godot`) at the pinned Cafecito editor binary. |
+| `pinned Android NDK 29.0.14206865 not found` | Install NDK `29.0.14206865` via `sdkmanager "ndk;29.0.14206865"` and export `ANDROID_HOME`. |
+| `gpm` fails with exit code 3 on macOS `.framework` symlinks | Upgrade `gpm` to `>= 0.6.1` (`./scripts/fetch-deps.sh gpm-darwin-arm64` or `gpm-linux-amd64`). |
+| `observe.gdextension` check fails mentioning `SwiftGodot` | Remove any `SwiftGodot` entry from `addons/observe/observe.gdextension`; `SwiftGodotEmbed` is the sole embedding owner ([ADR 0008](decisions/0008-cmake-build-and-platform-floors.md)). |
+| Docker Linux build fails with exec format error on Apple Silicon | Enable Rosetta/QEMU `linux/amd64` emulation in Docker Desktop or Colima before running `./scripts/build-linux-docker.sh`. |
+| Live metric Query API returns empty series right after `flush()` | Observe `v0.11.1` flushes metric rollup buckets on a 10-second cadence; integration tests poll `/v1/metrics/query` up to 30 seconds for bucket closure. |
+| `clang-tidy` skipped in `task lint` | Build `scons tests_only=yes` first to generate `build/core-debug/compile_commands.json`. |
