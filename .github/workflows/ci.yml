@@ -396,7 +396,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
 
   apple-native-build:
-    name: Apple Native (${{ matrix.build_target }})
+    name: Apple Native (${{ matrix.build_target }}, ${{ matrix.build_variant }})
     runs-on: macos-26
     needs:
       - extension-api
@@ -405,22 +405,18 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
+        build_target:
+          - macos
+          - ios-device
+          - ios-simulator
+        build_variant: ${{ fromJSON(github.event_name == 'pull_request' && '["template_debug"]' || '["template_debug", "template_release"]') }}
         include:
           - build_target: macos
-            artifact_name: observe-apple-native-macos
-            artifact_path: |
-              build/macos-arm64-template_debug/bin/*.dylib
-              build/macos-arm64-template_release/bin/*.dylib
+            artifact_root: build/macos-arm64
           - build_target: ios-device
-            artifact_name: observe-apple-native-ios-device
-            artifact_path: |
-              build/ios-arm64-template_debug/bin/*.a
-              build/ios-arm64-template_release/bin/*.a
+            artifact_root: build/ios-arm64
           - build_target: ios-simulator
-            artifact_name: observe-apple-native-ios-simulator
-            artifact_path: |
-              build/ios-arm64-simulator-template_debug/bin/*.a
-              build/ios-arm64-simulator-template_release/bin/*.a
+            artifact_root: build/ios-arm64-simulator
     steps:
       - name: Require verified Godot extension API
         run: |
@@ -450,18 +446,26 @@ jobs:
           name: observe-extension-api
           path: .cache/deps/src/godot-api
 
-      - name: Build and inspect ${{ matrix.build_target }} artifacts
+      - name: Build ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
         run: |
           ./scripts/build-apple-xcframework.sh \
             --build-target "${{ matrix.build_target }}" \
             --build-only \
+            --variant "${{ matrix.build_variant }}" \
             --jobs "$(sysctl -n hw.ncpu)"
 
-      - name: Upload ${{ matrix.build_target }} artifacts
+      - name: Stage ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
+        run: |
+          source_dir="${{ matrix.artifact_root }}-${{ matrix.build_variant }}/bin"
+          payload_dir="apple-artifact-payload/${source_dir}"
+          mkdir -p "${payload_dir}"
+          cp "${source_dir}"/* "${payload_dir}/"
+
+      - name: Upload ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_path }}
+          name: observe-apple-native-${{ matrix.build_target }}-${{ matrix.build_variant }}
+          path: apple-artifact-payload
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -489,11 +493,16 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: observe-apple-native-*
-          path: build
+          path: .
           merge-multiple: true
 
-      - name: Assemble and inspect Apple release artifacts
-        run: ./scripts/build-apple-xcframework.sh --skip-build
+      - name: Assemble and inspect selected Apple artifacts
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./scripts/build-apple-xcframework.sh --skip-build --variant template_debug
+          else
+            ./scripts/build-apple-xcframework.sh --skip-build
+          fi
 
       - name: Verify SwiftGodot single-embedding rule in observe.gdextension
         run: |
@@ -504,7 +513,20 @@ jobs:
             fi
           fi
 
-      - name: Upload Apple build artifacts
+      - name: Upload Apple PR debug artifacts
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-apple-build
+          path: |
+            build/macos-arm64-template_debug/bin/*.dylib
+            build/apple/observe.ios.template_debug.xcframework
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload full Apple build artifacts
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v4
         with:
           name: observe-apple-build
@@ -524,6 +546,7 @@ jobs:
       - linux-build-headless
       - android-build-inspect
       - apple-build-inspect
+    if: ${{ github.event_name != 'pull_request' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

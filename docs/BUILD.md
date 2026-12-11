@@ -110,12 +110,12 @@ task build:ios
 ./scripts/build-apple-xcframework.sh
 ```
 
-Pull-request CI runs the same Apple coverage as three parallel native lanes (`macos`,
-`ios-device`, and `ios-simulator`). Each lane builds both `template_debug` and
-`template_release`; a final macOS job downloads those raw artifacts, assembles both iOS
-XCFrameworks with `--skip-build`, and repeats the complete Mach-O/package inspection. The Apple
-core, Swift tests, and direct iOS Swift builds run independently so they do not extend the native
-build critical path.
+Pull-request CI runs `template_debug` in three parallel native lanes (`macos`, `ios-device`, and
+`ios-simulator`). A final macOS job downloads those raw artifacts, assembles the debug iOS
+XCFramework with `--skip-build`, and performs the complete Mach-O inspection. The Apple core,
+Swift tests, and direct iOS Swift builds run independently so they do not extend the native build
+critical path. Pushes to `main` and manual qualification runs add `template_release` for every
+Apple lane, assemble both XCFramework variants, and enable full package reproducibility.
 
 ### Linux `x86_64` (native and Docker)
 

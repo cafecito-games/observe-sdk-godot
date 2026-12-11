@@ -18,6 +18,7 @@ JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 SKIP_BUILD=0
 BUILD_ONLY=0
 BUILD_TARGET="all"
+BUILD_VARIANT="all"
 
 usage() {
     cat <<'EOF'
@@ -31,7 +32,8 @@ Options:
   --out-dir <dir>       XCFramework output directory (default: build/apple)
   --jobs <n>            SCons parallelism for each build
   --build-target <name> Build all, macos, ios-device, or ios-simulator
-  --build-only          Build and inspect raw artifacts without assembly
+  --variant <name>      Build all, template_debug, or template_release
+  --build-only          Build raw artifacts without XCFramework assembly
   --skip-build          Assemble and inspect previously built artifacts
   -h, --help            Show this help message
 EOF
@@ -67,6 +69,14 @@ while [[ $# -gt 0 ]]; do
             BUILD_ONLY=1
             shift
             ;;
+        --variant)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --variant requires an argument" >&2
+                exit 2
+            fi
+            BUILD_VARIANT="$2"
+            shift 2
+            ;;
         --skip-build)
             SKIP_BUILD=1
             shift
@@ -93,6 +103,16 @@ case "${BUILD_TARGET}" in
         ;;
     *)
         echo "error: invalid --build-target '${BUILD_TARGET}'" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
+case "${BUILD_VARIANT}" in
+    all|template_debug|template_release)
+        ;;
+    *)
+        echo "error: invalid --variant '${BUILD_VARIANT}'" >&2
         usage >&2
         exit 2
         ;;
@@ -353,43 +373,6 @@ build_variant() {
     fi
 }
 
-inspect_built_target() {
-    local build_target="$1"
-    local variant="$2"
-    local binary_path=""
-
-    case "${build_target}" in
-        macos)
-            binary_path="$(find_single_artifact "${REPO_ROOT}/build/macos-arm64-${variant}/bin" "libobserve*.dylib")"
-            inspect_lipo_arm64_only "${binary_path}"
-            inspect_macho_minos_and_platform "${binary_path}" "1" "MACOS" "14.0"
-            inspect_macos_dylib_dependencies "${binary_path}"
-            ;;
-        ios-device)
-            binary_path="$(find_single_artifact "${REPO_ROOT}/build/ios-arm64-${variant}/bin" "libobserve*.a")"
-            inspect_lipo_arm64_only "${binary_path}"
-            inspect_macho_minos_and_platform "${binary_path}" "2" "IOS" "17.0"
-            ;;
-        ios-simulator)
-            binary_path="$(find_single_artifact "${REPO_ROOT}/build/ios-arm64-simulator-${variant}/bin" "libobserve*.a")"
-            inspect_lipo_arm64_only "${binary_path}"
-            inspect_macho_minos_and_platform "${binary_path}" "7" "IOSSIMULATOR" "17.0"
-            ;;
-    esac
-    echo "[ok] verified ${build_target} ${variant} artifact"
-}
-
-inspect_built_variant() {
-    local variant="$1"
-    if [[ "${BUILD_TARGET}" == "all" ]]; then
-        for build_target in macos ios-device ios-simulator; do
-            inspect_built_target "${build_target}" "${variant}"
-        done
-    else
-        inspect_built_target "${BUILD_TARGET}" "${variant}"
-    fi
-}
-
 assemble_and_verify_variant() {
     local variant="$1"
 
@@ -430,19 +413,22 @@ main() {
     inspect_apple_package_pins
     mkdir -p "${OUT_DIR}"
 
-    for variant in template_debug template_release; do
+    local variants=(template_debug template_release)
+    if [[ "${BUILD_VARIANT}" != "all" ]]; then
+        variants=("${BUILD_VARIANT}")
+    fi
+
+    for variant in "${variants[@]}"; do
         if [[ "${SKIP_BUILD}" -eq 0 ]]; then
             build_variant "${variant}"
         fi
-        if [[ "${BUILD_ONLY}" -eq 1 ]]; then
-            inspect_built_variant "${variant}"
-        else
+        if [[ "${BUILD_ONLY}" -eq 0 ]]; then
             assemble_and_verify_variant "${variant}"
         fi
     done
 
     if [[ "${BUILD_ONLY}" -eq 1 ]]; then
-        echo "[ok] Apple ${BUILD_TARGET} debug and release artifacts built and verified"
+        echo "[ok] Apple ${BUILD_TARGET} ${BUILD_VARIANT} raw artifacts built"
     else
         echo "[ok] Apple macOS arm64 dylibs and iOS arm64 device+simulator XCFrameworks built and verified in ${OUT_DIR}"
     fi
