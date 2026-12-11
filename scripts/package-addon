@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+#
+# Packages the Observe Godot addon into reproducible sliced gpm release
+# artifacts, verifying gpm >= 0.6.1, staging cleanly via stage-addon-tree,
+# running `gpm --json package`, optionally creating a secondary monolithic
+# complete-addon zip from the identical staged payload, and writing
+# SHA256SUMS.txt and package-metadata.json.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DEPS_CACHE="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
+
+REQUIRED_GPM_VERSION="0.6.1"
+
+BUILD_DIR="${REPO_ROOT}/build"
+ANDROID_AAR=""
+SYMBOLS_DIR=""
+WITH_MONOLITHIC_ZIP=0
+DO_STRIP=1
+ALLOW_SYNTHETIC_MISSING=0
+GPM_BIN="${GPM_BIN:-}"
+POSITIONAL=()
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/package-addon <version> <output-dir> [options]
+
+Packages the Observe addon into sliced gpm release archives under <output-dir>.
+
+Options:
+  --build-dir <dir>            Root build directory (default: <repo>/build)
+  --android-aar <path>         Path to observe-android-plugin-release.aar
+  --symbols-dir <dir>          Preserve extracted .dSYM / .debug files here
+  --with-monolithic-zip        Also emit observe-<version>-complete.zip from the
+                               identical staged payload
+  --strip                      Strip staged ELF/Mach-O binaries (default)
+  --no-strip                   Skip stripping staged binaries
+  --gpm <path>                 Explicit path to gpm binary (>= 0.6.1)
+  --allow-synthetic-missing    Test-only: forward to stage-addon-tree
+  -h, --help                   Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --build-dir requires a directory argument" >&2
+                exit 2
+            fi
+            BUILD_DIR="$2"
+            shift 2
+            ;;
+        --android-aar)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --android-aar requires a file path argument" >&2
+                exit 2
+            fi
+            ANDROID_AAR="$2"
+            shift 2
+            ;;
+        --symbols-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --symbols-dir requires a directory argument" >&2
+                exit 2
+            fi
+            SYMBOLS_DIR="$2"
+            shift 2
+            ;;
+        --with-monolithic-zip)
+            WITH_MONOLITHIC_ZIP=1
+            shift
+            ;;
+        --strip)
+            DO_STRIP=1
+            shift
+            ;;
+        --no-strip)
+            DO_STRIP=0
+            shift
+            ;;
+        --gpm)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --gpm requires a binary path argument" >&2
+                exit 2
+            fi
+            GPM_BIN="$2"
+            shift 2
+            ;;
+        --allow-synthetic-missing)
+            ALLOW_SYNTHETIC_MISSING=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            while [[ $# -gt 0 ]]; do
+                POSITIONAL+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -ne 2 ]]; then
+    echo "error: expected exactly <version> and <output-dir>" >&2
+    usage >&2
+    exit 2
+fi
+
+VERSION="${POSITIONAL[0]}"
+OUTPUT_DIR="${POSITIONAL[1]}"
+
+if [[ ! "${VERSION}" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+    echo "error: invalid version string: '${VERSION}'" >&2
+    exit 2
+fi
+
+if [[ -z "${OUTPUT_DIR}" || "${OUTPUT_DIR}" == "/" || "${OUTPUT_DIR}" == "." || "${OUTPUT_DIR}" == ".." ]]; then
+    echo "error: unsafe output directory path: '${OUTPUT_DIR}'" >&2
+    exit 2
+fi
+
+extract_gpm_version() {
+    local bin_path="$1"
+    local raw_ver
+    raw_ver="$("${bin_path}" --version 2>&1 || true)"
+    python3 - "${raw_ver}" <<'PY'
+import re
+import sys
+
+m = re.search(r'(\d+\.\d+\.\d+)', sys.argv[1])
+if not m:
+    sys.exit(1)
+print(m.group(1))
+PY
+}
+
+version_gte() {
+    local actual="$1"
+    local required="$2"
+    python3 - "${actual}" "${required}" <<'PY'
+import sys
+
+def parse(v):
+    return tuple(int(part) for part in v.split("."))
+
+sys.exit(0 if parse(sys.argv[1]) >= parse(sys.argv[2]) else 1)
+PY
+}
+
+resolve_gpm_bin() {
+    if [[ -n "${GPM_BIN}" ]]; then
+        if [[ ! -x "${GPM_BIN}" ]] && ! command -v "${GPM_BIN}" >/dev/null 2>&1; then
+            echo "error: specified gpm binary is not executable: ${GPM_BIN}" >&2
+            exit 1
+        fi
+        printf '%s\n' "${GPM_BIN}"
+        return 0
+    fi
+
+    local cached_gpm="${DEPS_CACHE}/src/tools/gpm/gpm"
+    if [[ -x "${cached_gpm}" ]]; then
+        printf '%s\n' "${cached_gpm}"
+        return 0
+    fi
+
+    local path_gpm=""
+    if path_gpm="$(command -v gpm 2>/dev/null || true)" && [[ -n "${path_gpm}" ]]; then
+        local path_ver=""
+        if path_ver="$(extract_gpm_version "${path_gpm}" 2>/dev/null || true)" \
+            && [[ -n "${path_ver}" ]] \
+            && version_gte "${path_ver}" "${REQUIRED_GPM_VERSION}"; then
+            printf '%s\n' "${path_gpm}"
+            return 0
+        fi
+    fi
+
+    local dep_key=""
+    local host_os host_arch
+    host_os="$(uname -s)"
+    host_arch="$(uname -m)"
+    if [[ "${host_os}" == "Darwin" && "${host_arch}" == "arm64" ]]; then
+        dep_key="gpm-darwin-arm64"
+    elif [[ "${host_os}" == "Linux" && ( "${host_arch}" == "x86_64" || "${host_arch}" == "amd64" ) ]]; then
+        dep_key="gpm-linux-amd64"
+    fi
+
+    if [[ -n "${dep_key}" && -x "${SCRIPT_DIR}/fetch-deps.sh" ]]; then
+        echo "[package] fetching pinned ${dep_key} via scripts/fetch-deps.sh" >&2
+        "${SCRIPT_DIR}/fetch-deps.sh" --cache-dir "${DEPS_CACHE}" "${dep_key}" >&2
+        if [[ -x "${cached_gpm}" ]]; then
+            printf '%s\n' "${cached_gpm}"
+            return 0
+        fi
+    fi
+
+    if [[ -n "${path_gpm}" ]]; then
+        printf '%s\n' "${path_gpm}"
+        return 0
+    fi
+
+    echo "error: gpm (>= ${REQUIRED_GPM_VERSION}) not found in ${cached_gpm} or PATH" >&2
+    exit 1
+}
+
+GPM_BIN="$(resolve_gpm_bin)"
+GPM_VERSION="$(extract_gpm_version "${GPM_BIN}" || true)"
+if [[ -z "${GPM_VERSION}" ]]; then
+    echo "error: failed to parse gpm version from '${GPM_BIN} --version'" >&2
+    exit 1
+fi
+if ! version_gte "${GPM_VERSION}" "${REQUIRED_GPM_VERSION}"; then
+    echo "error: gpm ${GPM_VERSION} at ${GPM_BIN} is below required minimum ${REQUIRED_GPM_VERSION}" >&2
+    exit 1
+fi
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/observe-package.XXXXXX")"
+trap 'rm -rf "${TMP_ROOT}"' EXIT
+
+STAGE_DIR="${TMP_ROOT}/stage"
+mkdir -p "${STAGE_DIR}" "${OUTPUT_DIR}"
+OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
+
+STAGE_ARGS=(
+    "${STAGE_DIR}"
+    "${VERSION}"
+    --build-dir "${BUILD_DIR}"
+)
+if [[ -n "${ANDROID_AAR}" ]]; then
+    STAGE_ARGS+=(--android-aar "${ANDROID_AAR}")
+fi
+if [[ -n "${SYMBOLS_DIR}" ]]; then
+    STAGE_ARGS+=(--symbols-dir "${SYMBOLS_DIR}")
+fi
+if [[ "${DO_STRIP}" -eq 1 ]]; then
+    STAGE_ARGS+=(--strip)
+else
+    STAGE_ARGS+=(--no-strip)
+fi
+if [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+    STAGE_ARGS+=(--allow-synthetic-missing)
+fi
+
+"${SCRIPT_DIR}/stage-addon-tree" "${STAGE_ARGS[@]}"
+
+GPM_JSON_FILE="${TMP_ROOT}/gpm-package-output.json"
+"${GPM_BIN}" --json package \
+    --dir "${STAGE_DIR}" \
+    --out "${OUTPUT_DIR}" \
+    --version "${VERSION}" \
+    > "${GPM_JSON_FILE}"
+
+if [[ ! -f "${OUTPUT_DIR}/gpm-index.toml" ]]; then
+    echo "error: gpm package did not produce ${OUTPUT_DIR}/gpm-index.toml" >&2
+    exit 1
+fi
+
+MONOLITHIC_FILE=""
+if [[ "${WITH_MONOLITHIC_ZIP}" -eq 1 ]]; then
+    MONOLITHIC_FILE="observe-${VERSION}-complete.zip"
+    python3 - "${STAGE_DIR}/addons/observe" "${OUTPUT_DIR}/${MONOLITHIC_FILE}" <<'PY'
+import os
+import stat
+import sys
+import zipfile
+
+src_root = os.path.abspath(sys.argv[1])
+out_zip = os.path.abspath(sys.argv[2])
+fixed_time = (2026, 1, 1, 0, 0, 0)
+
+entries = []
+for dirpath, dirnames, filenames in os.walk(src_root):
+    dirnames.sort()
+    for fname in sorted(filenames):
+        full = os.path.join(dirpath, fname)
+        rel = os.path.relpath(full, src_root).replace(os.sep, "/")
+        entries.append((f"addons/observe/{rel}", full))
+    for dname in dirnames:
+        full_d = os.path.join(dirpath, dname)
+        if os.path.islink(full_d):
+            rel = os.path.relpath(full_d, src_root).replace(os.sep, "/")
+            entries.append((f"addons/observe/{rel}", full_d))
+
+entries.sort(key=lambda item: item[0])
+
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for arcname, full_path in entries:
+        info = zipfile.ZipInfo(arcname, date_time=fixed_time)
+        info.create_system = 3
+        if os.path.islink(full_path):
+            target = os.readlink(full_path)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            info.compress_type = zipfile.ZIP_STORED
+            zf.writestr(info, target.encode("utf-8"))
+        else:
+            st = os.stat(full_path)
+            mode = 0o755 if (st.st_mode & 0o111) else 0o644
+            info.external_attr = (stat.S_IFREG | mode) << 16
+            with open(full_path, "rb") as handle:
+                zf.writestr(info, handle.read())
+PY
+fi
+
+# Generate deterministic SHA256SUMS.txt and package-metadata.json.
+python3 - "${GPM_JSON_FILE}" "${OUTPUT_DIR}" "${GPM_VERSION}" "${MONOLITHIC_FILE}" <<'PY'
+import hashlib
+import json
+import os
+import sys
+
+gpm_json_path, out_dir, gpm_version, mono_file = sys.argv[1:5]
+
+with open(gpm_json_path, "r", encoding="utf-8") as handle:
+    gpm_data = json.load(handle)
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+index_file = "gpm-index.toml"
+index_path = os.path.join(out_dir, index_file)
+index_sha = sha256_file(index_path)
+index_size = os.path.getsize(index_path)
+
+slices = sorted(
+    [
+        {
+            "id": item["id"],
+            "file": item["file"],
+            "size": int(item["size"]),
+            "sha256": item["sha256"],
+        }
+        for item in gpm_data.get("slices", [])
+    ],
+    key=lambda x: x["id"],
+)
+
+artifacts = sorted(
+    [
+        {
+            "id": item["id"],
+            "file": item["file"],
+            "size": int(item["size"]),
+            "sha256": item["sha256"],
+        }
+        for item in gpm_data.get("artifacts", [])
+    ],
+    key=lambda x: x["id"],
+)
+
+sum_files = {index_file: index_sha}
+for item in slices + artifacts:
+    fpath = os.path.join(out_dir, item["file"])
+    actual_sha = sha256_file(fpath)
+    if actual_sha != item["sha256"]:
+        sys.exit(f"error: sha256 mismatch for {item['file']}: gpm={item['sha256']} actual={actual_sha}")
+    sum_files[item["file"]] = actual_sha
+
+metadata = {
+    "schema_version": 1,
+    "package": gpm_data["name"],
+    "version": gpm_data["version"],
+    "gpm_version": gpm_version,
+    "index": {
+        "file": index_file,
+        "size": index_size,
+        "sha256": index_sha,
+    },
+    "slices": slices,
+    "artifacts": artifacts,
+}
+
+if mono_file:
+    mono_path = os.path.join(out_dir, mono_file)
+    mono_sha = sha256_file(mono_path)
+    mono_size = os.path.getsize(mono_path)
+    sum_files[mono_file] = mono_sha
+    metadata["monolithic_archive"] = {
+        "file": mono_file,
+        "size": mono_size,
+        "sha256": mono_sha,
+    }
+
+sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+with open(sums_path, "w", encoding="utf-8", newline="\n") as handle:
+    for fname in sorted(sum_files.keys()):
+        handle.write(f"{sum_files[fname]}  {fname}\n")
+
+meta_path = os.path.join(out_dir, "package-metadata.json")
+with open(meta_path, "w", encoding="utf-8", newline="\n") as handle:
+    json.dump(metadata, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+PY
+
+echo "[ok] packaged observe ${VERSION} into ${OUTPUT_DIR} using gpm ${GPM_VERSION}"

@@ -1,0 +1,688 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+#
+# Builds a clean, reproducible, shippable staging tree for `gpm package`
+# without any network access. Copies packaging/gpm-package.toml, shippable
+# addons/observe/ assets (stamping the release version into plugin.cfg), and
+# verified native artifacts from --build-dir / --android-aar. Fails closed if
+# any required platform artifact is missing.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+BUILD_DIR="${REPO_ROOT}/build"
+ANDROID_AAR=""
+SYMBOLS_DIR=""
+DO_STRIP=1
+ALLOW_SYNTHETIC_MISSING=0
+POSITIONAL=()
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/stage-addon-tree <stage-dir> <version> [options]
+
+Stages packaging/gpm-package.toml, shippable addons/observe/ assets, and built
+platform binaries into <stage-dir> without network access.
+
+Options:
+  --build-dir <dir>            Root build directory (default: <repo>/build)
+  --android-aar <path>         Path to observe-android-plugin-release.aar
+  --symbols-dir <dir>          Preserve extracted .dSYM / .debug files here
+  --strip                      Strip staged ELF/Mach-O binaries (default)
+  --no-strip                   Skip stripping staged binaries
+  --allow-synthetic-missing    Test-only: create deterministic placeholders for
+                               missing cross-platform binaries instead of failing
+  -h, --help                   Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --build-dir requires a directory argument" >&2
+                exit 2
+            fi
+            BUILD_DIR="$2"
+            shift 2
+            ;;
+        --android-aar)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --android-aar requires a file path argument" >&2
+                exit 2
+            fi
+            ANDROID_AAR="$2"
+            shift 2
+            ;;
+        --symbols-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --symbols-dir requires a directory argument" >&2
+                exit 2
+            fi
+            SYMBOLS_DIR="$2"
+            shift 2
+            ;;
+        --strip)
+            DO_STRIP=1
+            shift
+            ;;
+        --no-strip)
+            DO_STRIP=0
+            shift
+            ;;
+        --allow-synthetic-missing)
+            ALLOW_SYNTHETIC_MISSING=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            while [[ $# -gt 0 ]]; do
+                POSITIONAL+=("$1")
+                shift
+            done
+            ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -ne 2 ]]; then
+    echo "error: expected exactly <stage-dir> and <version>" >&2
+    usage >&2
+    exit 2
+fi
+
+STAGE_DIR="${POSITIONAL[0]}"
+VERSION="${POSITIONAL[1]}"
+
+if [[ -z "${STAGE_DIR}" || "${STAGE_DIR}" == "/" || "${STAGE_DIR}" == "." || "${STAGE_DIR}" == ".." ]]; then
+    echo "error: unsafe staging directory path: '${STAGE_DIR}'" >&2
+    exit 2
+fi
+
+if [[ ! "${VERSION}" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+    echo "error: invalid version string: '${VERSION}'" >&2
+    exit 2
+fi
+
+if [[ -e "${STAGE_DIR}" ]]; then
+    if [[ ! -d "${STAGE_DIR}" ]]; then
+        echo "error: staging path exists and is not a directory: ${STAGE_DIR}" >&2
+        exit 1
+    fi
+    existing_entries="$(find "${STAGE_DIR}" -mindepth 1 -maxdepth 1 -print)"
+    if [[ -n "${existing_entries}" ]]; then
+        echo "error: staging directory must be empty or nonexistent: ${STAGE_DIR}" >&2
+        exit 1
+    fi
+else
+    mkdir -p "${STAGE_DIR}"
+fi
+
+STAGE_DIR="$(cd "${STAGE_DIR}" && pwd)"
+if [[ "${STAGE_DIR}" == "${REPO_ROOT}" ]]; then
+    echo "error: staging directory may not be the repository root" >&2
+    exit 2
+fi
+
+PACKAGE_TOML="${REPO_ROOT}/packaging/gpm-package.toml"
+ADDON_SRC="${REPO_ROOT}/addons/observe"
+ADDON_DST="${STAGE_DIR}/addons/observe"
+
+if [[ ! -f "${PACKAGE_TOML}" ]]; then
+    echo "error: missing package manifest: ${PACKAGE_TOML}" >&2
+    exit 1
+fi
+if [[ ! -d "${ADDON_SRC}" ]]; then
+    echo "error: missing addon directory: ${ADDON_SRC}" >&2
+    exit 1
+fi
+
+mkdir -p "${ADDON_DST}"
+cp -p "${PACKAGE_TOML}" "${STAGE_DIR}/gpm-package.toml"
+
+copy_clean_tree() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    if [[ ! -d "${src_dir}" ]]; then
+        return 0
+    fi
+    mkdir -p "${dst_dir}"
+    python3 - "${src_dir}" "${dst_dir}" <<'PY'
+import os
+import shutil
+import sys
+
+src_root = os.path.abspath(sys.argv[1])
+dst_root = os.path.abspath(sys.argv[2])
+
+skip_names = {".gitkeep", ".DS_Store", "__pycache__"}
+skip_suffixes = (".uid", ".import", ".dSYM", ".debug", ".o", ".pyc")
+
+for dirpath, dirnames, filenames in os.walk(src_root):
+    dirnames[:] = sorted(
+        d for d in dirnames
+        if d not in skip_names and not d.endswith(".dSYM")
+    )
+    rel_dir = os.path.relpath(dirpath, src_root)
+    target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+    os.makedirs(target_dir, exist_ok=True)
+    for fname in sorted(filenames):
+        if fname in skip_names or fname.endswith(skip_suffixes):
+            continue
+        src_path = os.path.join(dirpath, fname)
+        dst_path = os.path.join(target_dir, fname)
+        if os.path.islink(src_path):
+            link_target = os.readlink(src_path)
+            if os.path.lexists(dst_path):
+                os.unlink(dst_path)
+            os.symlink(link_target, dst_path)
+        else:
+            shutil.copy2(src_path, dst_path)
+PY
+}
+
+# Copy shippable addon metadata and assets.
+for required_core in plugin.cfg observe.gdextension THIRD_PARTY_NOTICES.txt; do
+    if [[ ! -f "${ADDON_SRC}/${required_core}" ]]; then
+        echo "error: missing required addon file: ${ADDON_SRC}/${required_core}" >&2
+        exit 1
+    fi
+    cp -p "${ADDON_SRC}/${required_core}" "${ADDON_DST}/${required_core}"
+done
+
+if [[ -f "${REPO_ROOT}/LICENSE" ]]; then
+    cp -p "${REPO_ROOT}/LICENSE" "${ADDON_DST}/LICENSE"
+fi
+
+for subdir in scripts resources doc_classes; do
+    copy_clean_tree "${ADDON_SRC}/${subdir}" "${ADDON_DST}/${subdir}"
+done
+
+# Stamp exact release version into staged plugin.cfg.
+python3 - "${ADDON_DST}/plugin.cfg" "${VERSION}" <<'PY'
+import re
+import sys
+
+cfg_path, version = sys.argv[1], sys.argv[2]
+with open(cfg_path, "r", encoding="utf-8") as handle:
+    content = handle.read()
+
+replaced, count = re.subn(
+    r'^version\s*=\s*"[^"]*"',
+    f'version="{version}"',
+    content,
+    count=1,
+    flags=re.MULTILINE,
+)
+if count != 1:
+    sys.stderr.write(f"error: failed to stamp version in {cfg_path}\n")
+    sys.exit(1)
+
+with open(cfg_path, "w", encoding="utf-8", newline="\n") as handle:
+    handle.write(replaced)
+PY
+
+MISSING_ARTIFACTS=()
+
+find_first_file() {
+    local candidate
+    for candidate in "$@"; do
+        if [[ -n "${candidate}" && -f "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_first_dir() {
+    local candidate
+    for candidate in "$@"; do
+        if [[ -n "${candidate}" && -d "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+stage_binary_file() {
+    local rel_dest="$1"
+    shift
+    local dst_path="${ADDON_DST}/${rel_dest}"
+    mkdir -p "$(dirname "${dst_path}")"
+
+    local src_path=""
+    if src_path="$(find_first_file "$@")"; then
+        cp -p "${src_path}" "${dst_path}"
+        return 0
+    fi
+
+    if [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+        echo "[warn] synthetic placeholder staged for missing ${rel_dest}" >&2
+        printf 'observe-synthetic-placeholder:%s\n' "${rel_dest}" > "${dst_path}"
+        chmod 0644 "${dst_path}"
+        return 0
+    fi
+
+    MISSING_ARTIFACTS+=("${rel_dest} (searched: $*)")
+    return 0
+}
+
+stage_android_aar() {
+    local rel_dest="bin/android/observe-android-plugin-release.aar"
+    local dst_path="${ADDON_DST}/${rel_dest}"
+    mkdir -p "$(dirname "${dst_path}")"
+
+    if [[ -n "${ANDROID_AAR}" ]]; then
+        if [[ ! -f "${ANDROID_AAR}" ]]; then
+            echo "error: explicit --android-aar not found: ${ANDROID_AAR}" >&2
+            exit 1
+        fi
+        cp -p "${ANDROID_AAR}" "${dst_path}"
+        return 0
+    fi
+
+    local src_path=""
+    if src_path="$(find_first_file \
+        "${REPO_ROOT}/android/build/outputs/aar/observe-android-plugin-release.aar" \
+        "${BUILD_DIR}/android/observe-android-plugin-release.aar")"; then
+        cp -p "${src_path}" "${dst_path}"
+        return 0
+    fi
+
+    if [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+        echo "[warn] synthetic placeholder staged for missing ${rel_dest}" >&2
+        python3 - "${dst_path}" <<'PY'
+import io
+import sys
+import zipfile
+
+dst_path = sys.argv[1]
+fixed_time = (2026, 1, 1, 0, 0, 0)
+
+jar_buf = io.BytesIO()
+with zipfile.ZipFile(jar_buf, "w", compression=zipfile.ZIP_DEFLATED) as jar:
+    info = zipfile.ZipInfo("META-INF/MANIFEST.MF", date_time=fixed_time)
+    jar.writestr(info, "Manifest-Version: 1.0\n")
+
+manifest_xml = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
+    '    package="games.cafecito.observe">\n'
+    '    <application>\n'
+    '        <meta-data\n'
+    '            android:name="org.godotengine.plugin.v2.ObserveAndroidPlugin"\n'
+    '            android:value="games.cafecito.observe.ObserveGodotPlugin" />\n'
+    '    </application>\n'
+    '</manifest>\n'
+)
+
+with zipfile.ZipFile(dst_path, "w", compression=zipfile.ZIP_DEFLATED) as aar:
+    m_info = zipfile.ZipInfo("AndroidManifest.xml", date_time=fixed_time)
+    aar.writestr(m_info, manifest_xml)
+    j_info = zipfile.ZipInfo("classes.jar", date_time=fixed_time)
+    aar.writestr(j_info, jar_buf.getvalue())
+PY
+        chmod 0644 "${dst_path}"
+        return 0
+    fi
+
+    MISSING_ARTIFACTS+=("${rel_dest} (searched: ${REPO_ROOT}/android/build/outputs/aar/observe-android-plugin-release.aar ${BUILD_DIR}/android/observe-android-plugin-release.aar)")
+    return 0
+}
+
+stage_xcframework() {
+    local variant="$1"
+    local rel_dest="bin/ios/observe.ios.${variant}.xcframework"
+    local dst_path="${ADDON_DST}/${rel_dest}"
+    mkdir -p "$(dirname "${dst_path}")"
+
+    local src_dir=""
+    if src_dir="$(find_first_dir \
+        "${BUILD_DIR}/apple/observe.ios.${variant}.xcframework" \
+        "${BUILD_DIR}/ios/observe.ios.${variant}.xcframework")"; then
+        copy_clean_tree "${src_dir}" "${dst_path}"
+        return 0
+    fi
+
+    if [[ "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+        echo "[warn] synthetic placeholder staged for missing ${rel_dest}" >&2
+        mkdir -p "${dst_path}/ios-arm64" "${dst_path}/ios-arm64-simulator"
+        cat > "${dst_path}/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>AvailableLibraries</key>
+    <array>
+        <dict>
+            <key>LibraryIdentifier</key>
+            <string>ios-arm64</string>
+            <key>LibraryPath</key>
+            <string>libobserve.ios.${variant}.arm64.a</string>
+            <key>SupportedArchitectures</key>
+            <array><string>arm64</string></array>
+            <key>SupportedPlatform</key>
+            <string>ios</string>
+        </dict>
+        <dict>
+            <key>LibraryIdentifier</key>
+            <string>ios-arm64-simulator</string>
+            <key>LibraryPath</key>
+            <string>libobserve.ios.${variant}.arm64.simulator.a</string>
+            <key>SupportedArchitectures</key>
+            <array><string>arm64</string></array>
+            <key>SupportedPlatform</key>
+            <string>ios</string>
+            <key>SupportedPlatformVariant</key>
+            <string>simulator</string>
+        </dict>
+    </array>
+    <key>CFBundlePackageType</key>
+    <string>XFWK</string>
+    <key>XCFrameworkFormatVersion</key>
+    <string>1.0</string>
+</dict>
+</plist>
+EOF
+        printf 'observe-synthetic-placeholder:%s/ios-arm64\n' "${rel_dest}" \
+            > "${dst_path}/ios-arm64/libobserve.ios.${variant}.arm64.a"
+        printf 'observe-synthetic-placeholder:%s/ios-arm64-simulator\n' "${rel_dest}" \
+            > "${dst_path}/ios-arm64-simulator/libobserve.ios.${variant}.arm64.simulator.a"
+        return 0
+    fi
+
+    MISSING_ARTIFACTS+=("${rel_dest} (searched: ${BUILD_DIR}/apple/observe.ios.${variant}.xcframework ${BUILD_DIR}/ios/observe.ios.${variant}.xcframework)")
+    return 0
+}
+
+# Stage all required platform payloads.
+stage_binary_file \
+    "bin/linux/x86_64/libobserve.linux.template_debug.x86_64.so" \
+    "${BUILD_DIR}/linux-x86_64-template_debug/bin/libobserve.linux.template_debug.x86_64.so" \
+    "${BUILD_DIR}/linux/x86_64/libobserve.linux.template_debug.x86_64.so"
+
+stage_binary_file \
+    "bin/linux/x86_64/libobserve.linux.template_release.x86_64.so" \
+    "${BUILD_DIR}/linux-x86_64-template_release/bin/libobserve.linux.template_release.x86_64.so" \
+    "${BUILD_DIR}/linux/x86_64/libobserve.linux.template_release.x86_64.so"
+
+stage_binary_file \
+    "bin/macos/arm64/libobserve.macos.template_debug.arm64.dylib" \
+    "${BUILD_DIR}/macos-arm64-template_debug/bin/libobserve.macos.template_debug.arm64.dylib" \
+    "${BUILD_DIR}/apple/macos/arm64/libobserve.macos.template_debug.arm64.dylib" \
+    "${BUILD_DIR}/macos/arm64/libobserve.macos.template_debug.arm64.dylib"
+
+stage_binary_file \
+    "bin/macos/arm64/libobserve.macos.template_release.arm64.dylib" \
+    "${BUILD_DIR}/macos-arm64-template_release/bin/libobserve.macos.template_release.arm64.dylib" \
+    "${BUILD_DIR}/apple/macos/arm64/libobserve.macos.template_release.arm64.dylib" \
+    "${BUILD_DIR}/macos/arm64/libobserve.macos.template_release.arm64.dylib"
+
+stage_binary_file \
+    "bin/android/arm64/libobserve.android.template_debug.arm64.so" \
+    "${BUILD_DIR}/android-arm64-template_debug/bin/libobserve.android.template_debug.arm64.so" \
+    "${BUILD_DIR}/android/arm64/libobserve.android.template_debug.arm64.so"
+
+stage_binary_file \
+    "bin/android/arm64/libobserve.android.template_release.arm64.so" \
+    "${BUILD_DIR}/android-arm64-template_release/bin/libobserve.android.template_release.arm64.so" \
+    "${BUILD_DIR}/android/arm64/libobserve.android.template_release.arm64.so"
+
+stage_binary_file \
+    "bin/android/x86_64/libobserve.android.template_debug.x86_64.so" \
+    "${BUILD_DIR}/android-x86_64-template_debug/bin/libobserve.android.template_debug.x86_64.so" \
+    "${BUILD_DIR}/android/x86_64/libobserve.android.template_debug.x86_64.so"
+
+stage_binary_file \
+    "bin/android/x86_64/libobserve.android.template_release.x86_64.so" \
+    "${BUILD_DIR}/android-x86_64-template_release/bin/libobserve.android.template_release.x86_64.so" \
+    "${BUILD_DIR}/android/x86_64/libobserve.android.template_release.x86_64.so"
+
+stage_android_aar
+stage_xcframework "template_debug"
+stage_xcframework "template_release"
+
+if [[ ${#MISSING_ARTIFACTS[@]} -gt 0 ]]; then
+    echo "error: staging failed; missing ${#MISSING_ARTIFACTS[@]} required platform artifact(s):" >&2
+    for missing in "${MISSING_ARTIFACTS[@]}"; do
+        echo "  - ${missing}" >&2
+    done
+    exit 1
+fi
+
+detect_binary_format() {
+    local target="$1"
+    python3 - "${target}" <<'PY'
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    magic = handle.read(4)
+
+if len(magic) < 4:
+    print("other")
+elif magic == b"\x7fELF":
+    print("elf")
+elif magic in (
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+):
+    print("macho")
+else:
+    print("other")
+PY
+}
+
+resolve_elf_tool() {
+    local tool_name="$1"
+    local llvm_name="$2"
+    if [[ "${tool_name}" == "objcopy" && -n "${OBJCOPY:-}" && -x "${OBJCOPY}" ]]; then
+        printf '%s\n' "${OBJCOPY}"
+        return 0
+    fi
+    if [[ "${tool_name}" == "strip" && -n "${STRIP:-}" && -x "${STRIP}" ]]; then
+        printf '%s\n' "${STRIP}"
+        return 0
+    fi
+    if command -v "${llvm_name}" >/dev/null 2>&1; then
+        command -v "${llvm_name}"
+        return 0
+    fi
+    if [[ "$(uname -s)" == "Linux" ]] && command -v "${tool_name}" >/dev/null 2>&1; then
+        command -v "${tool_name}"
+        return 0
+    fi
+    local sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+    local ndk_ver="${OBSERVE_ANDROID_NDK_VERSION:-29.0.14206865}"
+    local candidate=""
+    for host_tag in darwin-arm64 darwin-x86_64 linux-x86_64; do
+        candidate="${sdk_root}/ndk/${ndk_ver}/toolchains/llvm/prebuilt/${host_tag}/bin/${llvm_name}"
+        if [[ -x "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+strip_staged_binaries() {
+    local elf_strip=""
+    local elf_objcopy=""
+    elf_strip="$(resolve_elf_tool "strip" "llvm-strip" || true)"
+    elf_objcopy="$(resolve_elf_tool "objcopy" "llvm-objcopy" || true)"
+
+    if [[ -n "${SYMBOLS_DIR}" ]]; then
+        mkdir -p "${SYMBOLS_DIR}"
+    fi
+
+    while IFS= read -r -d '' bin_file; do
+        local fmt
+        fmt="$(detect_binary_format "${bin_file}")"
+        local rel_bin="${bin_file#"${ADDON_DST}/bin/"}"
+        local sym_subdir=""
+        if [[ -n "${SYMBOLS_DIR}" ]]; then
+            sym_subdir="${SYMBOLS_DIR}/$(dirname "${rel_bin}")"
+            mkdir -p "${sym_subdir}"
+        fi
+
+        case "${fmt}" in
+            macho)
+                if [[ -n "${sym_subdir}" ]]; then
+                    if [[ -x "/usr/bin/dsymutil" ]] || command -v dsymutil >/dev/null 2>&1; then
+                        local dsym_bin="/usr/bin/dsymutil"
+                        if [[ ! -x "${dsym_bin}" ]]; then
+                            dsym_bin="$(command -v dsymutil)"
+                        fi
+                        local bin_base dsym_out
+                        bin_base="$(basename "${bin_file}")"
+                        dsym_out="${sym_subdir}/${bin_base}.dSYM"
+                        rm -rf "${dsym_out}"
+                        "${dsym_bin}" "${bin_file}" -o "${dsym_out}" >/dev/null
+                    else
+                        echo "error: dsymutil required to preserve Mach-O symbols for ${rel_bin}" >&2
+                        exit 1
+                    fi
+                fi
+                if [[ -x "/usr/bin/strip" && "$(uname -s)" == "Darwin" ]]; then
+                    /usr/bin/strip -x "${bin_file}"
+                elif command -v llvm-strip >/dev/null 2>&1; then
+                    llvm-strip -x "${bin_file}"
+                else
+                    echo "error: Mach-O strip tool not available for ${rel_bin}" >&2
+                    exit 1
+                fi
+                ;;
+            elf)
+                if [[ -z "${elf_strip}" ]]; then
+                    echo "error: ELF strip tool (llvm-strip or strip) not found for ${rel_bin}" >&2
+                    exit 1
+                fi
+                if [[ -n "${sym_subdir}" ]]; then
+                    if [[ -z "${elf_objcopy}" ]]; then
+                        echo "error: ELF objcopy tool (llvm-objcopy or objcopy) not found for ${rel_bin}" >&2
+                        exit 1
+                    fi
+                    local bin_base dbg_file
+                    bin_base="$(basename "${bin_file}")"
+                    dbg_file="${sym_subdir}/${bin_base}.debug"
+                    rm -f "${dbg_file}"
+                    "${elf_objcopy}" --only-keep-debug "${bin_file}" "${dbg_file}"
+                    chmod 0644 "${dbg_file}"
+                    "${elf_strip}" --strip-unneeded "${bin_file}"
+                    "${elf_objcopy}" --remove-section=.gnu_debuglink "${bin_file}" >/dev/null 2>&1 || true
+                    "${elf_objcopy}" --add-gnu-debuglink="${dbg_file}" "${bin_file}"
+                else
+                    "${elf_strip}" --strip-unneeded "${bin_file}"
+                fi
+                ;;
+            *)
+                ;;
+        esac
+    done < <(find "${ADDON_DST}/bin" -type f \( -name '*.so' -o -name '*.dylib' \) -print0 | LC_ALL=C sort -z)
+}
+
+if [[ "${DO_STRIP}" -eq 1 ]]; then
+    strip_staged_binaries
+fi
+
+# Verify staged manifest, required files, and absence of stray debug/build artifacts.
+python3 - "${STAGE_DIR}" "${VERSION}" <<'PY'
+import os
+import re
+import sys
+
+stage_dir, expected_version = sys.argv[1], sys.argv[2]
+addon_dir = os.path.join(stage_dir, "addons", "observe")
+gdext_path = os.path.join(addon_dir, "observe.gdextension")
+plugin_cfg_path = os.path.join(addon_dir, "plugin.cfg")
+pkg_toml_path = os.path.join(stage_dir, "gpm-package.toml")
+
+if not os.path.isfile(pkg_toml_path):
+    sys.exit(f"error: staged gpm-package.toml missing at {pkg_toml_path}")
+
+with open(plugin_cfg_path, "r", encoding="utf-8") as handle:
+    plugin_cfg = handle.read()
+if f'version="{expected_version}"' not in plugin_cfg:
+    sys.exit(f"error: staged plugin.cfg does not contain version=\"{expected_version}\"")
+
+section = ""
+library_entries = {}
+dependency_entries = {}
+
+with open(gdext_path, "r", encoding="utf-8") as handle:
+    for raw_line in handle:
+        line = raw_line.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        m_sec = re.match(r'^\[([^\]]+)\]$', line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if "=" in line:
+            key, val = [part.strip() for part in line.split("=", 1)]
+            if section == "libraries":
+                library_entries[key] = val
+            elif section == "dependencies":
+                dependency_entries[key] = val
+
+if not library_entries:
+    sys.exit("error: staged observe.gdextension has no [libraries] entries")
+
+for key, raw_val in sorted(library_entries.items()):
+    if not (raw_val.startswith('"') and raw_val.endswith('"')):
+        sys.exit(f"error: unquoted library value for {key}: {raw_val}")
+    val = raw_val[1:-1]
+    if not val.startswith("res://addons/observe/"):
+        sys.exit(f"error: library path for {key} must start with res://addons/observe/: {val}")
+    if ".." in val.split("/"):
+        sys.exit(f"error: library path for {key} contains '..': {val}")
+    rel = val[len("res://addons/observe/"):]
+    abs_path = os.path.join(addon_dir, rel)
+    if not os.path.exists(abs_path):
+        sys.exit(f"error: staged artifact missing for {key}: {abs_path}")
+
+for key, raw_val in sorted(dependency_entries.items()):
+    if raw_val.replace(" ", "") == "{}":
+        sys.exit(f"error: empty [dependencies] dictionary not allowed for {key}")
+    if "swiftgodot" in raw_val.lower():
+        sys.exit(f"error: SwiftGodot must not be listed in [dependencies]: {key}")
+
+aar_path = os.path.join(addon_dir, "bin", "android", "observe-android-plugin-release.aar")
+if not os.path.isfile(aar_path) or os.path.getsize(aar_path) == 0:
+    sys.exit(f"error: staged Android AAR missing or empty: {aar_path}")
+
+# Verify no stray debug/build artifacts entered the staged addon tree.
+for dirpath, dirnames, filenames in os.walk(addon_dir):
+    for d in dirnames:
+        if d.endswith(".dSYM"):
+            sys.exit(f"error: forbidden debug bundle staged inside addon tree: {os.path.join(dirpath, d)}")
+    for f in filenames:
+        full = os.path.join(dirpath, f)
+        rel = os.path.relpath(full, addon_dir).replace(os.sep, "/")
+        if f.endswith((".debug", ".o", ".symbols", ".cpp", ".h", ".hpp", ".swift", ".java", ".gradle")):
+            sys.exit(f"error: forbidden build/debug artifact staged inside addon tree: {rel}")
+        if f.endswith(".a") and not rel.startswith("bin/ios/"):
+            sys.exit(f"error: static archive outside bin/ios/ staged inside addon tree: {rel}")
+PY
+
+echo "[ok] staged observe ${VERSION} into ${STAGE_DIR}"
