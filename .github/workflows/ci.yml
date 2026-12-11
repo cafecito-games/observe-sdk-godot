@@ -116,12 +116,17 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  linux-build-headless:
-    name: Linux x86_64 Build & Headless
+  linux-native-build:
+    name: Linux Native (${{ matrix.build_variant }})
     runs-on: ubuntu-24.04
     needs:
       - extension-api
     if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        build_variant: ${{ fromJSON(github.event_name == 'pull_request' && '["template_debug"]' || '["template_debug", "template_release"]') }}
     steps:
       - name: Require verified Godot extension API
         run: |
@@ -155,9 +160,7 @@ jobs:
       - name: Fetch pinned Linux dependencies
         run: |
           ./scripts/fetch-deps.sh \
-            doctest \
             godot-cpp \
-            godot-linux-editor \
             libunwind
 
       - name: Download verified Godot extension API
@@ -166,23 +169,101 @@ jobs:
           name: observe-extension-api
           path: .cache/deps/src/godot-api
 
-      - name: Build linux-x86_64 template_debug
+      - name: Build linux-x86_64 ${{ matrix.build_variant }}
         run: |
-          scons platform=linux arch=x86_64 target=template_debug -j"$(nproc)"
+          scons_args=(
+            platform=linux
+            arch=x86_64
+            target="${{ matrix.build_variant }}"
+          )
+          if [ "${{ matrix.build_variant }}" = "template_release" ]; then
+            scons_args+=(debug_symbols=yes optimize=speed_trace)
+          fi
+          scons "${scons_args[@]}" -j"$(nproc)"
 
-      - name: Build linux-x86_64 template_release
+      - name: Inspect linux-x86_64 ${{ matrix.build_variant }} artifact
         run: |
-          scons platform=linux arch=x86_64 target=template_release debug_symbols=yes optimize=speed_trace -j"$(nproc)"
+          so_file="build/linux-x86_64-${{ matrix.build_variant }}/bin/libobserve.linux.${{ matrix.build_variant }}.x86_64.so"
+          test -s "${so_file}"
+          file "${so_file}"
+          readelf -h "${so_file}" | grep -Eq 'Class:[[:space:]]+ELF64'
+          readelf -h "${so_file}" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
 
-      - name: Inspect built Linux x86_64 ELF libraries
+      - name: Stage linux-x86_64 ${{ matrix.build_variant }} artifact
         run: |
-          set -euo pipefail
-          for preset in linux-x86_64-template_debug linux-x86_64-template_release; do
-            so_file="$(find "build/${preset}" -maxdepth 4 -type f -name '*observe*.so' | head -n 1 || true)"
-            if [ -z "${so_file}" ]; then
-              echo "error: no Observe shared library found in build/${preset}" >&2
-              exit 1
-            fi
+          source_dir="build/linux-x86_64-${{ matrix.build_variant }}/bin"
+          payload_dir="linux-native-payload/${source_dir}"
+          mkdir -p "${payload_dir}"
+          cp "${source_dir}"/* "${payload_dir}/"
+
+      - name: Upload linux-x86_64 ${{ matrix.build_variant }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-linux-native-${{ matrix.build_variant }}
+          path: linux-native-payload
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  linux-build-headless:
+    name: Linux x86_64 Build & Headless
+    runs-on: ubuntu-24.04
+    needs:
+      - extension-api
+      - linux-native-build
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Require verified Linux native lanes
+        run: |
+          if [ "${{ needs.extension-api.result }}" != "success" ] \
+            || [ "${{ needs.linux-native-build.result }}" != "success" ]; then
+            echo "error: one or more Linux prerequisite jobs did not succeed" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux inspection dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            file \
+            python3 \
+            unzip
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps
+          key: deps-linux-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Fetch pinned Linux Godot editor
+        run: ./scripts/fetch-deps.sh godot-linux-editor
+
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api
+
+      - name: Download Linux native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: observe-linux-native-*
+          path: .
+          merge-multiple: true
+
+      - name: Inspect selected Linux x86_64 ELF libraries
+        run: |
+          variants=(template_debug)
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            variants+=(template_release)
+          fi
+          for variant in "${variants[@]}"; do
+            so_file="build/linux-x86_64-${variant}/bin/libobserve.linux.${variant}.x86_64.so"
+            test -s "${so_file}"
             echo "[inspect] ${so_file}"
             file "${so_file}"
             readelf -h "${so_file}" | grep -Eq 'Class:[[:space:]]+ELF64'
@@ -198,7 +279,21 @@ jobs:
             echo "[skip] no checked-in Observe*.xml docs to diff yet"
           fi
 
-      - name: Upload Linux build artifacts
+      - name: Upload Linux PR debug artifacts
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-linux-build
+          path: |
+            build/linux-x86_64-template_debug/bin/*.so
+            .cache/deps/src/godot-api/extension_api.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Upload full Linux build artifacts
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v4
         with:
           name: observe-linux-build

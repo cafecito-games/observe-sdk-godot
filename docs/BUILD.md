@@ -142,6 +142,12 @@ From macOS (or any Docker host) via reproducible `ubuntu:24.04` `--platform linu
 ./scripts/test-linux-platform.sh
 ```
 
+Pull-request CI builds and inspects `template_debug`, then a final Linux gate reassembles the
+artifact and runs the generated Godot XML documentation drift check before publishing the payload
+used by black-box integration. Pushes to `main` and manual qualification runs build
+`template_debug` and `template_release` in parallel, and the final gate inspects and publishes
+both variants for release qualification and package reproducibility.
+
 ### Android (`arm64-v8a`, `x86_64`, and Java 17 Godot v2 plugin AAR)
 
 `scripts/extract-godot-lib.sh` extracts `godot-lib.template_{debug,release}.aar` directly from the
