@@ -6,6 +6,9 @@
 #include "core/observe_config.h"
 #include "core/observe_error.h"
 #include "core/observe_records.h"
+#include "transport/observe_attempt_runner.h"
+#include "transport/observe_batch_builder.h"
+#include "transport/observe_flush_tracker.h"
 #include "transport/observe_http.h"
 #include "transport/observe_retry.h"
 #include "transport/observe_spool.h"
@@ -20,16 +23,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
-#include <variant>
 #include <vector>
 
 namespace observe::transport {
-
-using TelemetryRecordVariant =
-	std::variant<core::EventRecord, core::LogRecord, core::MetricRecord, core::TransactionRecord,
-				 core::FeedbackRecord, core::SessionRecord>;
 
 struct EnqueueResult {
 	core::Status status;
@@ -38,21 +39,6 @@ struct EnqueueResult {
 	[[nodiscard]] bool accepted() const noexcept {
 		return status.ok();
 	}
-};
-
-struct FlushResult {
-	core::Status status;
-	uint64_t watermark = 0U;
-	bool completed = false;
-	uint64_t permanent_failures_in_watermark = 0U;
-};
-
-using AsyncFlushCallback = std::function<void(FlushResult)>;
-
-struct AsyncFlushHandle {
-	uint64_t waiter_id = 0U;
-	bool completed_immediately = false;
-	FlushResult immediate_result;
 };
 
 using OutcomesAvailableCallback = std::function<void()>;
@@ -118,10 +104,13 @@ struct DeliveryEngineHooks {
 };
 
 // Asynchronous, bounded, at-least-once telemetry delivery engine.
-// Owns the bounded admission queue (pending + in-flight), FIFO batching, wire encoding, atomic
-// persistent spooling, byte-identical retries, rate-limit backoff, watermark flushes, repeatable
-// shutdown, race-safe statistics, client reports, and main-thread outcome draining.
+// Coordinates producer admission, single-worker lifecycle, durable spool persistence, and outcome
+// notifications while delegating pure batch selection/building (`observe_batch_builder`),
+// HTTP attempt/retry execution (`observe_attempt_runner`), and two-axis flush accounting
+// (`observe_flush_tracker`) to dedicated transport components.
 // Thread safety: all public methods are safe to call concurrently from any thread.
+// Locking discipline: neither `mutex_` nor `outcomes_mutex_` is ever held across steady-state
+// disk I/O (`SpoolStore`), HTTP I/O (`HttpTransportAdapter`), backoff waits, or user callbacks.
 class DeliveryEngine {
 public:
 	using AsyncFlushCallback = observe::transport::AsyncFlushCallback;
@@ -208,22 +197,6 @@ private:
 		Stopped = 4,
 	};
 
-	struct PendingRecord {
-		uint64_t sequence = 0U;
-		core::PriorityClass priority = core::PriorityClass::Standard;
-		core::TelemetryCategory category = core::TelemetryCategory::Error;
-		std::string event_id;
-		TelemetryRecordVariant payload;
-	};
-
-	struct EnvelopeAttemptResult {
-		bool acknowledged = false;
-		bool permanent_failure = false;
-		bool cancelled = false;
-		int http_status_code = 0;
-		core::ErrorCode error_code = core::ErrorCode::Ok;
-	};
-
 	struct RecoveredWorkItem {
 		uint64_t ordinal = 0U;
 		SpoolEntry entry;
@@ -234,12 +207,6 @@ private:
 		bool permanent_failure = false;
 		bool cancelled = false;
 		uint64_t failed_records = 0U;
-	};
-
-	struct FailureRange {
-		uint64_t min_sequence = 0U;
-		uint64_t max_sequence = 0U;
-		uint64_t count = 0U;
 	};
 
 	struct BatchProcessResult {
@@ -255,74 +222,6 @@ private:
 		bool rejected_due_to_cap = false;
 		bool committed_on_disk = false;
 		bool evicted_telemetry = false;
-	};
-
-	// Caller-locked (DeliveryEngine::mutex_) two-axis flush watermark and failure tracker.
-	class FlushTracker {
-	public:
-		void reset_recovery(uint64_t total_recovered) noexcept;
-		[[nodiscard]] uint64_t register_waiter(uint64_t live_upper);
-		[[nodiscard]] bool is_waiter_satisfied(uint64_t waiter_id) const noexcept;
-		[[nodiscard]] uint64_t waiter_failures(uint64_t waiter_id) const noexcept;
-		[[nodiscard]] uint64_t complete_waiter(uint64_t waiter_id);
-		void cancel_waiter(uint64_t waiter_id);
-
-		void record_live_failure(uint64_t min_sequence, uint64_t max_sequence);
-		void record_recovery_failure(uint64_t ordinal, uint64_t failed_records);
-		void advance_completed_live_sequence(uint64_t sequence) noexcept;
-		void advance_recovered_completed() noexcept;
-
-		[[nodiscard]] uint64_t completed_live_sequence() const noexcept {
-			return completed_live_sequence_;
-		}
-		[[nodiscard]] uint64_t recovered_total_enqueued() const noexcept {
-			return recovered_total_enqueued_;
-		}
-		[[nodiscard]] uint64_t recovered_completed() const noexcept {
-			return recovered_completed_;
-		}
-		[[nodiscard]] std::size_t history_bucket_count() const noexcept {
-			return live_failure_history_.size() + recovery_failure_history_.size();
-		}
-
-	private:
-		struct WaiterWindow {
-			uint64_t waiter_id = 0U;
-			uint64_t live_lower = 0U;
-			uint64_t live_upper = 0U;
-			uint64_t recovery_lower = 0U;
-			uint64_t recovery_upper = 0U;
-			uint64_t accumulated_failures = 0U;
-		};
-
-		[[nodiscard]] std::vector<uint64_t> collect_live_cut_points() const;
-		[[nodiscard]] std::vector<uint64_t> collect_recovery_cut_points() const;
-		void append_live_bucket_if_unconsumed(uint64_t segment_min, uint64_t segment_max);
-		static void compact_history(std::vector<FailureRange> &history,
-									const std::vector<uint64_t> &cut_points);
-		static void prune_history(std::vector<FailureRange> &history, uint64_t completed_watermark);
-
-		uint64_t next_waiter_id_ = 1U;
-		uint64_t completed_live_sequence_ = 0U;
-		uint64_t last_completed_live_watermark_ = 0U;
-		uint64_t recovered_total_enqueued_ = 0U;
-		uint64_t recovered_completed_ = 0U;
-		uint64_t last_completed_recovery_watermark_ = 0U;
-		std::vector<FailureRange> live_failure_history_;
-		std::vector<FailureRange> recovery_failure_history_;
-		std::vector<WaiterWindow> active_waiters_;
-	};
-
-	struct AsyncFlushWaiter {
-		uint64_t waiter_id = 0U;
-		uint64_t watermark = 0U;
-		bool wait_for_client_report = false;
-		AsyncFlushCallback callback;
-	};
-
-	struct CompletedAsyncFlush {
-		AsyncFlushCallback callback;
-		FlushResult result;
 	};
 
 	void worker_main();
@@ -351,13 +250,14 @@ private:
 	void send_standalone_client_report(bool persist_only);
 	[[nodiscard]] bool wait_for_backoff_ms(uint64_t delay_ms);
 	[[nodiscard]] double now_epoch_seconds() const;
-	[[nodiscard]] double next_jitter_unit() const;
 	[[nodiscard]] std::string build_envelope_url() const;
 	[[nodiscard]] std::vector<DeliveryOutcome>
 	record_evicted_entries_stats(const std::vector<SpoolEntry> &evicted);
 	void record_evicted_entries(const std::vector<SpoolEntry> &evicted);
 	void push_outcome(DeliveryOutcome outcome);
 
+	// Immutable configuration, transport adapter, hooks, durable spool, and atomic stats.
+	// SpoolStore is internally synchronized and invoked exclusively outside `mutex_`.
 	core::ObserveConfig config_;
 	std::shared_ptr<HttpTransportAdapter> http_adapter_;
 	DeliveryEngineHooks hooks_;
@@ -368,6 +268,9 @@ private:
 	std::string auth_header_value_;
 	std::string user_agent_value_;
 
+	// Coordination mutex protecting lifecycle state, pending admission queues, in-flight counters,
+	// and `flush_tracker_`. Never nested with `outcomes_mutex_` and never held across disk/HTTP
+	// I/O or external callbacks.
 	mutable std::mutex mutex_;
 	std::condition_variable worker_cv_;
 	std::condition_variable completion_cv_;
@@ -375,27 +278,36 @@ private:
 
 	EngineState state_ = EngineState::NotStarted;
 	core::Status shutdown_status_ = core::Status::success();
+
+	// Pending work: accepted live records awaiting batch selection and startup-recovered spool
+	// entries awaiting worker dispatch.
 	std::deque<PendingRecord> pending_queue_;
 	std::chrono::steady_clock::time_point oldest_pending_time_{};
-	std::size_t in_flight_record_count_ = 0U;
-
 	std::deque<RecoveredWorkItem> recovered_queue_;
-	FlushTracker flush_tracker_;
-	std::vector<AsyncFlushWaiter> async_flush_waiters_;
 
+	// In-flight work: records popped from `pending_queue_` and owned by `worker_thread_` until
+	// committed/completed via `publish_live_leaf_completion` or returned from `process_batch`.
+	std::size_t in_flight_record_count_ = 0U;
+	bool client_report_in_flight_ = false;
+
+	// Committed/completed work accounting: sequence watermarks, two-axis flush progress, and
+	// registered synchronous/asynchronous flush waiters.
+	FlushTracker flush_tracker_;
 	uint64_t last_accepted_seq_ = 0U;
 	uint64_t flush_requested_watermark_ = 0U;
 	uint64_t next_spool_seq_ = 1U;
 	bool background_flush_requested_ = false;
 	bool flush_client_report_requested_ = false;
-	bool client_report_in_flight_ = false;
 	bool shutdown_deadline_expired_ = false;
 	bool client_report_attempted_on_shutdown_ = false;
 	bool shutdown_finalized_ = false;
 
+	// Worker cancellation and single-owner join handle (`shutdown()` owns joining
+	// `worker_thread_`).
 	std::atomic<bool> attempt_cancel_flag_{false};
 	std::thread worker_thread_;
 
+	// Outcome notification queue for main-thread draining. Protected solely by `outcomes_mutex_`.
 	mutable std::mutex outcomes_mutex_;
 	std::deque<DeliveryOutcome> outcomes_;
 	std::size_t max_outcomes_ = 4096U;
