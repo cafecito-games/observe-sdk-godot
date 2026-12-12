@@ -16,6 +16,7 @@
 #include <charconv>
 #include <cmath>
 #include <csignal>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1254,6 +1255,26 @@ parse_linux_crash_artifact_bytes(std::span<const uint8_t> raw_bytes,
 	return {core::Status::success(), std::move(record)};
 }
 
+// A minimal-stage artifact is the snapshot the handler persists before unwinding, so a process
+// that is still alive may be about to rewrite it with the full stack. Adopting it inside that
+// window permanently stages a single-frame stack, and the crashing process can discover its own
+// artifact this way while its startup recovery worker is still scanning.
+namespace {
+
+[[nodiscard]] bool recording_process_is_alive(uint64_t process_id) noexcept {
+	if (process_id == 0U || process_id > static_cast<uint64_t>(std::numeric_limits<pid_t>::max())) {
+		return false;
+	}
+	const pid_t pid = static_cast<pid_t>(process_id);
+	if (::kill(pid, 0) == 0) {
+		return true;
+	}
+	// EPERM means the process exists but is owned by another user; only ESRCH proves it is gone.
+	return errno == EPERM;
+}
+
+} // namespace
+
 LinuxCrashDiscoveryResult
 discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_directory,
 									   const std::filesystem::path &quarantine_directory,
@@ -1377,6 +1398,25 @@ discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_direct
 		auto [status, artifact] = parse_linux_crash_artifact_bytes(bytes, filename);
 		if (!status.ok()) {
 			quarantine_file(file_path, status.message);
+			continue;
+		}
+
+		// Read the two header fields directly: the artifact is far too large to copy onto the
+		// stack, and parsing already validated that the buffer covers the fixed header.
+		uint32_t capture_stage = 0U;
+		uint64_t recording_process_id = 0U;
+		std::memcpy(&capture_stage, bytes.data() + offsetof(LinuxCrashRawArtifact, stage),
+					sizeof(capture_stage));
+		std::memcpy(&recording_process_id,
+					bytes.data() + offsetof(LinuxCrashRawArtifact, process_id),
+					sizeof(recording_process_id));
+		if (capture_stage == kLinuxCrashStageMinimal &&
+			recording_process_is_alive(recording_process_id)) {
+			if (result.diagnostics.size() < 16U) {
+				result.diagnostics.push_back("Preserving in-progress Linux crash artifact '" +
+											 filename +
+											 "' while its recording process is still running");
+			}
 			continue;
 		}
 

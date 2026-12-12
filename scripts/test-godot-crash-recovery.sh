@@ -241,7 +241,11 @@ cleanup() {
         fi
     fi
     if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
-        rm -rf "${TMP_DIR}"
+        if [[ "${OBSERVE_CRASH_TEST_KEEP_TMP:-0}" == "1" ]]; then
+            echo "[keep] retained working directory ${TMP_DIR}" >&2
+        else
+            rm -rf "${TMP_DIR}"
+        fi
     fi
 }
 trap cleanup EXIT
@@ -259,6 +263,37 @@ PROXY_LOG="${TMP_DIR}/proxy.log"
 PROXY_MODE_FILE="${TMP_DIR}/proxy_mode.txt"
 PROXY_STATS_FILE="${TMP_DIR}/proxy_stats.jsonl"
 SYMBOLICATION_DIAG_FILE="${TMP_DIR}/symbolication_diagnostics.txt"
+
+# Resolves the single raw crash artifact a scenario captured. Picking an arbitrary file when
+# several exist would let the .obsraw summary describe a different artifact than the uploaded
+# event, so the ambiguity is reported instead of hidden.
+resolve_single_obsraw() {
+    local label="$1"
+    local raw_dir="$2"
+    local -a found=()
+
+    if [[ -d "${raw_dir}" ]]; then
+        while IFS= read -r -d '' candidate; do
+            found+=("${candidate}")
+        done < <(find "${raw_dir}" -maxdepth 1 -type f -name '*.obsraw' -print0 | sort -z)
+    fi
+
+    if [[ ${#found[@]} -eq 0 ]]; then
+        echo "error: [${label}] expected raw .obsraw crash artifact in ${raw_dir}" >&2
+        return 1
+    fi
+    if [[ ${#found[@]} -gt 1 ]]; then
+        echo "error: [${label}] expected exactly 1 raw .obsraw crash artifact in ${raw_dir}, found ${#found[@]}:" >&2
+        printf '  %s\n' "${found[@]}" >&2
+        return 1
+    fi
+    if [[ ! -s "${found[0]}" ]]; then
+        echo "error: [${label}] raw .obsraw crash artifact ${found[0]} is empty" >&2
+        return 1
+    fi
+
+    printf '%s' "${found[0]}"
+}
 
 save_obsraw_summary() {
     local label="$1"
@@ -912,11 +947,7 @@ if [[ "${CRASH_RC}" -ne 139 && "${CRASH_RC}" -ne 134 ]]; then
     exit 1
 fi
 
-TRACKED_RAW_FILE="$(find "${SPOOL_TRACKED}/recovery/raw" -maxdepth 1 -type f -name '*.obsraw' | head -n 1 || true)"
-if [[ -z "${TRACKED_RAW_FILE}" || ! -s "${TRACKED_RAW_FILE}" ]]; then
-    echo "error: expected raw .obsraw crash artifact in ${SPOOL_TRACKED}/recovery/raw" >&2
-    exit 1
-fi
+TRACKED_RAW_FILE="$(resolve_single_obsraw "scenario-a" "${SPOOL_TRACKED}/recovery/raw")"
 TRACKED_RAW_NAME="$(basename "${TRACKED_RAW_FILE}")"
 TRACKED_RAW_SHA256="$(sha256sum "${TRACKED_RAW_FILE}" | awk '{print $1}')"
 save_obsraw_summary "scenario_a_tracked" "${TRACKED_RAW_FILE}"
@@ -1007,11 +1038,7 @@ if [[ "${NOSESSION_CRASH_RC}" -ne 139 && "${NOSESSION_CRASH_RC}" -ne 134 ]]; the
     exit 1
 fi
 
-NOSESSION_RAW_FILE="$(find "${SPOOL_NOSESSION}/recovery/raw" -maxdepth 1 -type f -name '*.obsraw' | head -n 1 || true)"
-if [[ -z "${NOSESSION_RAW_FILE}" || ! -s "${NOSESSION_RAW_FILE}" ]]; then
-    echo "error: expected raw .obsraw crash artifact in ${SPOOL_NOSESSION}/recovery/raw" >&2
-    exit 1
-fi
+NOSESSION_RAW_FILE="$(resolve_single_obsraw "scenario-b" "${SPOOL_NOSESSION}/recovery/raw")"
 NOSESSION_RAW_NAME="$(basename "${NOSESSION_RAW_FILE}")"
 NOSESSION_RAW_SHA256="$(sha256sum "${NOSESSION_RAW_FILE}" | awk '{print $1}')"
 save_obsraw_summary "scenario_b_nosession" "${NOSESSION_RAW_FILE}"
@@ -1085,14 +1112,76 @@ base_url = f"http://127.0.0.1:{query_port}"
 diag_path = pathlib.Path(symbolication_diag_file)
 
 
+def event_frames(event_resp) -> list:
+    """Frames of the submitted crashed-thread exception, as the server stored them."""
+    if not isinstance(event_resp, dict):
+        return []
+    resolved_exceptions = event_resp.get("resolved_exceptions") or []
+    if not resolved_exceptions:
+        return []
+    return resolved_exceptions[0].get("frames") or []
+
+
+def describe_event_frames(event_resp) -> str:
+    """One line per submitted frame, with every field the server reports for it.
+
+    Comparing this list against the .obsraw frame/image dump is what distinguishes a frame
+    lost before submission from a frame submitted but not symbolicated.
+    """
+    frames = event_frames(event_resp)
+    if not frames:
+        return "  <no frames in resolved_exceptions[0]>"
+    lines = []
+    for index, frame in enumerate(frames):
+        lines.append(f"  [{index}] {json.dumps(frame, sort_keys=True)}")
+    return "\n".join(lines)
+
+
+def describe_debug_images(event_resp) -> str:
+    if not isinstance(event_resp, dict):
+        return "  <event unavailable>"
+    images = event_resp.get("debug_images") or []
+    if not images:
+        return "  <no debug_images in event>"
+    return "\n".join(
+        f"  [{index}] {json.dumps(image, sort_keys=True)}" for index, image in enumerate(images)
+    )
+
+
+def read_obsraw_summary(label: str) -> str:
+    """The .obsraw dump saved for `label` before upload, if the run got far enough to save it."""
+    summary_path = diag_path.parent / f"obsraw_{label}.summary.txt"
+    try:
+        return summary_path.read_text(encoding="utf-8").rstrip("\n")
+    except OSError as exc:
+        return f"  <no .obsraw summary at {summary_path}: {exc}>"
+
+
+def symbolication_failure_report(label: str, event_resp) -> str:
+    """Both observations side by side: what was submitted, and what the crash artifact held."""
+    event_id = ""
+    status = "<event unavailable>"
+    if isinstance(event_resp, dict):
+        event_id = event_resp.get("event_id", "")
+        status = event_resp.get("symbolication_status", "<missing>")
+    return (
+        f"\nlabel={label} event_id={event_id} symbolication_status={status}"
+        f"\nsubmitted event frames ({len(event_frames(event_resp))}):\n"
+        + describe_event_frames(event_resp)
+        + "\nevent debug images:\n"
+        + describe_debug_images(event_resp)
+        + "\n.obsraw summary captured before upload:\n"
+        + read_obsraw_summary(label)
+    )
+
+
 def append_symbolication_diag(label: str, event_id: str, event_resp) -> None:
     if not isinstance(event_resp, dict):
         line = f"label={label} event_id={event_id} symbolication_status=<unavailable>"
     else:
         status = event_resp.get("symbolication_status", "<missing>")
         release = event_resp.get("release", "")
-        resolved_exceptions = event_resp.get("resolved_exceptions") or []
-        frames = resolved_exceptions[0].get("frames") or [] if resolved_exceptions else []
+        frames = event_frames(event_resp)
         resolved_count = sum(1 for f in frames if f.get("resolved") is True)
         line = (
             f"label={label} event_id={event_id} release={release} "
@@ -1100,6 +1189,10 @@ def append_symbolication_diag(label: str, event_id: str, event_resp) -> None:
         )
     with diag_path.open("a", encoding="utf-8") as handle:
         handle.write(line + "\n")
+        handle.write(f"  submitted frames ({len(event_frames(event_resp))}):\n")
+        handle.write(describe_event_frames(event_resp) + "\n")
+        handle.write("  event debug images:\n")
+        handle.write(describe_debug_images(event_resp) + "\n")
 
 
 def fetch(path: str):
@@ -1131,37 +1224,59 @@ def wait_symbolicated_event(label: str, event_id: str) -> dict:
             pass
         time.sleep(0.25)
     append_symbolication_diag(label, event_id, last)
-    raise AssertionError(f"event {event_id} did not reach symbolicated status: {last}")
-
-
-def assert_symbolicated_frames(event_resp: dict) -> None:
-    resolved_exceptions = event_resp.get("resolved_exceptions") or []
-    assert len(resolved_exceptions) >= 1, event_resp
-    frames = resolved_exceptions[0].get("frames") or []
-
-    physics = [
-        f for f in frames
-        if f.get("resolved") is True
-        and "physics_step_fault" in (f.get("function") or "")
-        and (f.get("filename") or "").endswith("crash_fixture.cpp")
-        and f.get("lineno") == expected_physics_line
-    ]
-    assert physics, (
-        f"expected resolved physics_step_fault at crash_fixture.cpp:{expected_physics_line}, "
-        f"got frames={json.dumps(frames, indent=2)}"
+    raise AssertionError(
+        f"event {event_id} did not reach symbolicated status: {last}"
+        + symbolication_failure_report(label, last)
     )
 
-    outer = [
-        f for f in frames
-        if f.get("resolved") is True
-        and "outer_gameplay_frame" in (f.get("function") or "")
+
+def frame_is_resolved(frames: list, function_name: str, expected_line: int) -> bool:
+    return any(
+        f.get("resolved") is True
+        and function_name in (f.get("function") or "")
         and (f.get("filename") or "").endswith("crash_fixture.cpp")
-        and f.get("lineno") == expected_outer_line
-    ]
-    assert outer, (
-        f"expected resolved outer_gameplay_frame at crash_fixture.cpp:{expected_outer_line}, "
-        f"got frames={json.dumps(frames, indent=2)}"
+        and f.get("lineno") == expected_line
+        for f in frames
     )
+
+
+def assert_symbolicated_frames(label: str, event_id: str, event_resp: dict) -> dict:
+    """Waits until every required fixture frame is resolved, then returns the final event.
+
+    `symbolication_status` reaching "partial" only means at least one frame resolved, so it is not
+    a terminal signal for this assertion: a slower runner can serve an event whose leaf frame is
+    symbolicated while the caller frames are still being resolved. Awaiting the asserted condition
+    itself is what makes the lane deterministic.
+    """
+    required = (
+        ("physics_step_fault", expected_physics_line),
+        ("outer_gameplay_frame", expected_outer_line),
+    )
+    deadline = time.time() + 30.0
+    latest = event_resp
+
+    while True:
+        resolved_exceptions = latest.get("resolved_exceptions") or [] if isinstance(latest, dict) else []
+        frames = resolved_exceptions[0].get("frames") or [] if resolved_exceptions else []
+        missing = [
+            f"{name} at crash_fixture.cpp:{line}"
+            for name, line in required
+            if not frame_is_resolved(frames, name, line)
+        ]
+        if not missing:
+            return latest
+        if time.time() >= deadline:
+            append_symbolication_diag(label, event_id, latest)
+            raise AssertionError(
+                "expected resolved fixture frames, still missing after 30s: "
+                + ", ".join(missing)
+                + symbolication_failure_report(label, latest)
+            )
+        time.sleep(0.25)
+        try:
+            latest = fetch_json(f"/v1/events/{event_id}?project={project_slug}")
+        except Exception:
+            pass
 
 
 def assert_attachment(event_id: str, filename: str, expected_sha256: str) -> None:
@@ -1184,14 +1299,18 @@ assert matching_difs, f"fixture debug_id {fixture_debug_id} not found in {difs}"
 tracked_event = wait_symbolicated_event("scenario_a_tracked", tracked_event_id)
 assert tracked_event["event_id"] == tracked_event_id, tracked_event
 assert tracked_event["release"] == "godot-crash-e2e@1.0.0", tracked_event
-assert_symbolicated_frames(tracked_event)
+tracked_event = assert_symbolicated_frames(
+    "scenario_a_tracked", tracked_event_id, tracked_event
+)
 assert_attachment(tracked_event_id, tracked_raw_name, tracked_raw_sha256)
 
 # 3. Verify Scenario B (no active session -> symbolicated crash + 0 sessions).
 nosession_event = wait_symbolicated_event("scenario_b_nosession", nosession_event_id)
 assert nosession_event["event_id"] == nosession_event_id, nosession_event
 assert nosession_event["release"] == "godot-crash-nosession@1.0.0", nosession_event
-assert_symbolicated_frames(nosession_event)
+nosession_event = assert_symbolicated_frames(
+    "scenario_b_nosession", nosession_event_id, nosession_event
+)
 assert_attachment(nosession_event_id, nosession_raw_name, nosession_raw_sha256)
 
 # 4. Verify sessions: strictly 1 crashed session for tracked release, 0 for no-session release.

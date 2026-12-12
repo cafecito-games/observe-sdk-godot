@@ -120,6 +120,20 @@ The sequence is:
 Crash-path instrumentation should be tested under sanitizers where compatible and audited for
 allocation, unsafe locks, Godot calls, and network access.
 
+### Awaiting startup recovery
+
+Startup crash recovery runs off the game thread, and `shutdown()` deliberately cancels discovery
+that is still in flight, preserving the raw artifact for a later healthy launch rather than blocking
+teardown. A test must therefore await startup recovery completion before asserting that an artifact
+was staged, spooled, or reconciled.
+
+`flush()` already waits on that signal, so asserting its success is sufficient when delivery is
+expected to succeed. When the test drives an offline or failing transport, the flush result reports
+the delivery failure instead and cannot stand in for recovery completion: await
+`ObserveRuntimeHub::wait_for_startup_recovery_for_testing()` directly. Asserting staged state after
+a fixed millisecond flush budget is a race, and it fails on loaded or sanitizer-instrumented CI
+runners long before it fails on a developer machine.
+
 ## 5. Concurrency and race testing
 
 Stress concurrent producers, scope mutations, span activation, queue pressure, backgrounding,

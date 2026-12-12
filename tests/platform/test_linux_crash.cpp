@@ -553,6 +553,69 @@ TEST_CASE("Discovery filters invalid files and preserves valid artifacts across 
 
 #if defined(__linux__)
 
+TEST_CASE("Discovery preserves an in-progress minimal artifact and adopts completed captures") {
+	TempDirGuard dir("discover-in-progress");
+	const std::filesystem::path quarantine_dir = dir.path / "quarantine";
+
+	// The crash handler persists a minimal single-frame artifact at its final path before
+	// unwinding, then rewrites it with the full stack. Adopting it inside that window stages a
+	// one-frame stack permanently, so an artifact whose recording process is still alive is
+	// preserved untouched for a later launch instead.
+	LinuxCrashRawArtifact in_progress = make_valid_raw_artifact();
+	in_progress.stage = kLinuxCrashStageMinimal;
+	in_progress.flags = 0U;
+	in_progress.frame_count = 1U;
+	std::memset(in_progress.frames, 0, sizeof(in_progress.frames));
+	in_progress.frames[0] = in_progress.registers.instruction_pointer;
+	in_progress.process_id = static_cast<uint64_t>(::getpid());
+
+	const std::filesystem::path in_progress_file = dir.path / "crash-in-progress.obsraw";
+	write_bytes_file(in_progress_file, serialize_raw_artifact(in_progress));
+
+	const LinuxCrashDiscoveryResult live_pass =
+		discover_linux_crash_artifacts_bounded(dir.path, quarantine_dir);
+	CHECK(live_pass.artifacts.empty());
+	CHECK(live_pass.quarantined_count == 0U);
+	CHECK(std::filesystem::exists(in_progress_file));
+	CHECK_FALSE(std::filesystem::exists(quarantine_dir / "crash-in-progress.obsraw"));
+
+	// A completed capture is adopted even while the recording process is still alive, because the
+	// handler has already written the final stack.
+	LinuxCrashRawArtifact completed = make_valid_raw_artifact();
+	completed.process_id = static_cast<uint64_t>(::getpid());
+	const std::filesystem::path completed_file = dir.path / "crash-completed.obsraw";
+	write_bytes_file(completed_file, serialize_raw_artifact(completed));
+
+	const LinuxCrashDiscoveryResult completed_pass =
+		discover_linux_crash_artifacts_bounded(dir.path, quarantine_dir);
+	REQUIRE(completed_pass.artifacts.size() == 1U);
+	CHECK(completed_pass.artifacts[0].source_filename == "crash-completed.obsraw");
+	CHECK(std::filesystem::exists(in_progress_file));
+
+	// A minimal artifact from a process that has exited is all the evidence that crash produced,
+	// so it is adopted rather than preserved forever.
+	const pid_t dead_pid = ::fork();
+	REQUIRE(dead_pid >= 0);
+	if (dead_pid == 0) {
+		::_exit(0);
+	}
+	int child_status = 0;
+	REQUIRE(::waitpid(dead_pid, &child_status, 0) == dead_pid);
+
+	LinuxCrashRawArtifact dead_minimal = in_progress;
+	dead_minimal.process_id = static_cast<uint64_t>(dead_pid);
+	set_fixed_cstr(dead_minimal.metadata.process_id, std::to_string(dead_pid));
+	write_bytes_file(dir.path / "crash-dead-minimal.obsraw", serialize_raw_artifact(dead_minimal));
+	REQUIRE(std::filesystem::remove(completed_file));
+
+	const LinuxCrashDiscoveryResult dead_pass =
+		discover_linux_crash_artifacts_bounded(dir.path, quarantine_dir);
+	REQUIRE(dead_pass.artifacts.size() == 1U);
+	CHECK(dead_pass.artifacts[0].source_filename == "crash-dead-minimal.obsraw");
+	REQUIRE(dead_pass.artifacts[0].artifact.exceptions.size() == 1U);
+	CHECK(dead_pass.artifacts[0].artifact.exceptions[0].frames.size() == 1U);
+}
+
 TEST_CASE("Linux host metadata and ELF debug image enumeration report real runtime images") {
 	const FrozenSessionMetadata metadata = collect_linux_host_metadata();
 	CHECK(metadata.os_name == "Linux");
