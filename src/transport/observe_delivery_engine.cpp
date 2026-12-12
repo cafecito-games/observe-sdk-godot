@@ -1073,15 +1073,26 @@ DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
 	return outcome;
 }
 
-void DeliveryEngine::publish_live_leaf_completion(
-	uint64_t completed_max_sequence, const std::optional<FailureRange> &failure_range) {
+void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
+												  uint64_t completed_max_sequence,
+												  const std::optional<FailureRange> &failure_range,
+												  BatchProcessResult &result) {
 	std::lock_guard<std::mutex> lock(mutex_);
+	if (leaf_record_count > 0U) {
+		in_flight_record_count_ = in_flight_record_count_ >= leaf_record_count
+									  ? in_flight_record_count_ - leaf_record_count
+									  : 0U;
+		result.released_in_flight_count += leaf_record_count;
+	}
 	if (failure_range.has_value()) {
 		flush_tracker_.record_live_failure(failure_range->min_sequence,
 										   failure_range->max_sequence);
 	}
 	if (completed_max_sequence > 0U) {
 		flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
+	}
+	if (!stats_.has_pending_discards()) {
+		flush_client_report_requested_ = false;
 	}
 	completion_cv_.notify_all();
 }
@@ -1212,7 +1223,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		if (completed_seq > 0U) {
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
-		publish_live_leaf_completion(completed_seq, failure_range);
+		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range, result);
 		return;
 	}
 
@@ -1277,7 +1288,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		if (completed_seq > 0U) {
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
-		publish_live_leaf_completion(completed_seq, failure_range);
+		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range, result);
 		return;
 	}
 
@@ -1306,7 +1317,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		result.failed_ranges.push_back(*failure_range);
 	}
 	result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
-	publish_live_leaf_completion(batch_max_seq, failure_range);
+	publish_live_leaf_completion(batch_items.size(), batch_max_seq, failure_range, result);
 }
 
 DeliveryEngine::RecoveredProcessResult
@@ -1525,8 +1536,12 @@ void DeliveryEngine::worker_main() {
 			process_batch(batch_items, persist_only, batch_result);
 
 			lock.lock();
-			in_flight_record_count_ = in_flight_record_count_ >= batch_items.size()
-										  ? in_flight_record_count_ - batch_items.size()
+			const std::size_t remaining_in_flight =
+				batch_items.size() >= batch_result.released_in_flight_count
+					? batch_items.size() - batch_result.released_in_flight_count
+					: 0U;
+			in_flight_record_count_ = in_flight_record_count_ >= remaining_in_flight
+										  ? in_flight_record_count_ - remaining_in_flight
 										  : 0U;
 			if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
 				if (!batch_result.persistence_failure_status.ok()) {

@@ -197,6 +197,7 @@ private:
 
 	struct BatchProcessResult {
 		uint64_t completed_max_sequence = 0U;
+		std::size_t released_in_flight_count = 0U;
 		bool cancelled = false;
 		bool evicted_telemetry = false;
 		std::vector<FailureRange> failed_ranges;
@@ -268,8 +269,10 @@ private:
 	};
 
 	void worker_main();
-	void publish_live_leaf_completion(uint64_t completed_max_sequence,
-									  const std::optional<FailureRange> &failure_range);
+	void publish_live_leaf_completion(std::size_t leaf_record_count,
+									  uint64_t completed_max_sequence,
+									  const std::optional<FailureRange> &failure_range,
+									  BatchProcessResult &result);
 	void process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
 					   BatchProcessResult &result);
 	[[nodiscard]] PersistEnvelopeOutcome
