@@ -174,6 +174,10 @@ public:
 	/// Finalizes an asynchronous operation on the main thread and emits `completed` once.
 	void complete_from_main_thread(core::ErrorCode code, std::string message);
 
+	/// Returns true when the operation is terminal AND its `completed` signal has already been
+	/// emitted (so it no longer requires tracking in the SDK pending-operations table).
+	[[nodiscard]] bool is_fully_finalized() const;
+
 private:
 	void emit_completed_once(core::ErrorCode code, const std::string &message);
 

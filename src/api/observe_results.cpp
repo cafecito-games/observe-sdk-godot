@@ -315,6 +315,7 @@ void ObserveOperation::complete(core::ErrorCode code, std::string message, bool 
 	if (!state_->try_complete(code, message)) {
 		return;
 	}
+	on_cancel_unregister_ = nullptr;
 	if (!emit_immediately) {
 		state_->completed_emitted.store(true, std::memory_order_release);
 		return;
@@ -326,10 +327,16 @@ void ObserveOperation::complete_from_main_thread(core::ErrorCode code, std::stri
 	if (!state_) {
 		return;
 	}
+	on_cancel_unregister_ = nullptr;
 	(void)state_->try_complete(code, std::move(message));
 	const core::ErrorCode final_code = state_->get_error_code();
 	const std::string final_message = state_->get_error_message();
 	emit_completed_once(final_code, final_message);
+}
+
+bool ObserveOperation::is_fully_finalized() const {
+	return !state_ ||
+		   (state_->is_done() && state_->completed_emitted.load(std::memory_order_acquire));
 }
 
 void ObserveOperation::emit_completed_once(core::ErrorCode code, const std::string &message) {

@@ -919,6 +919,66 @@ func _test_async_operations_non_blocking() -> void:
 	_assert_eq(shut_op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown() succeeded with ERROR_OK")
 	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_STOPPED, "Lifecycle state is STATE_STOPPED after shutdown")
 
+	# Verify reinitializing ObserveSDK inside one shutdown handle's completed callback still
+	# delivers completed cleanly to a second caller awaiting the same teardown.
+	if FileAccess.file_exists(gate_release_file):
+		DirAccess.remove_absolute(gate_release_file)
+	if FileAccess.file_exists(gate_arrived_file):
+		DirAccess.remove_absolute(gate_arrived_file)
+
+	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "Re-init before dual-shutdown callback reinit test succeeds")
+	var cap4 := ObserveSDK.capture_message("gated dual shutdown event")
+	_assert_true(cap4.is_accepted(), "Event before dual gated shutdown accepted")
+
+	var shut_a := ObserveSDK.shutdown(5000)
+	var shut_b := ObserveSDK.shutdown(5000)
+	_assert_true(shut_a != null and not shut_a.is_done(), "First dual shutdown() handle is pending")
+	_assert_true(shut_b != null and not shut_b.is_done(), "Second dual shutdown() handle is pending")
+
+	var reinit_opts := ObserveOptions.new()
+	reinit_opts.endpoint = test_endpoint
+	reinit_opts.project_id = "reinit-callback-proj"
+	reinit_opts.project_key = "gated-key-123"
+	reinit_opts.flush_interval_ms = 50
+	reinit_opts.batch_size = 1
+	reinit_opts.attempt_timeout_ms = 2000
+	reinit_opts.max_attempts = 1
+	reinit_opts.auto_session_tracking = false
+
+	var shut_a_info := {"count": 0, "code": -1, "thread_id": -1, "reinit_err": -1}
+	var shut_b_info := {"count": 0, "code": -1, "thread_id": -1}
+	shut_a.completed.connect(func(code: int, _msg: String) -> void:
+		shut_a_info["count"] = int(shut_a_info["count"]) + 1
+		shut_a_info["code"] = code
+		shut_a_info["thread_id"] = OS.get_thread_caller_id()
+		shut_a_info["reinit_err"] = ObserveSDK.initialize(reinit_opts)
+	)
+	shut_b.completed.connect(func(code: int, _msg: String) -> void:
+		shut_b_info["count"] = int(shut_b_info["count"]) + 1
+		shut_b_info["code"] = code
+		shut_b_info["thread_id"] = OS.get_thread_caller_id()
+	)
+
+	await process_frame
+	var dual_rel := FileAccess.open(gate_release_file, FileAccess.WRITE)
+	if dual_rel != null:
+		dual_rel.store_string("go")
+		dual_rel.close()
+
+	var dual_deadline := Time.get_ticks_msec() + 3000
+	while (int(shut_a_info["count"]) < 1 or int(shut_b_info["count"]) < 1) and Time.get_ticks_msec() < dual_deadline:
+		await process_frame
+
+	_assert_eq(int(shut_a_info["count"]), 1, "First dual shutdown handle emitted completed once")
+	_assert_eq(int(shut_a_info["code"]), ObserveSDK.ERROR_OK, "First dual shutdown handle completed with ERROR_OK")
+	_assert_eq(int(shut_a_info["thread_id"]), main_thread_id, "First dual shutdown handle emitted on main thread")
+	_assert_eq(int(shut_a_info["reinit_err"]), ObserveSDK.ERROR_OK, "Synchronous reinit from first shutdown callback succeeded")
+	_assert_eq(int(shut_b_info["count"]), 1, "Second dual shutdown handle still emitted completed after synchronous reinit")
+	_assert_eq(int(shut_b_info["code"]), ObserveSDK.ERROR_OK, "Second dual shutdown handle completed with ERROR_OK")
+	_assert_eq(int(shut_b_info["thread_id"]), main_thread_id, "Second dual shutdown handle emitted on main thread")
+	_assert_true(ObserveSDK.is_initialized(), "SDK remains initialized after second shutdown handle completes")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_RUNNING, "Lifecycle state remains STATE_RUNNING after second shutdown handle completes")
+
 
 func _test_automatic_background_signal_wakeup() -> void:
 	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
@@ -965,8 +1025,10 @@ func _test_automatic_background_signal_wakeup() -> void:
 		"delivery_succeeded fired on Godot main thread"
 	)
 
-	# 2. delivery_failed fires automatically on idle frames for HTTP 400 without flush/shutdown/poll.
+	# 2. delivery_failed AND telemetry_dropped fire automatically on idle frames for HTTP 400
+	#    without flush/shutdown/poll.
 	await _await_op(ObserveSDK.shutdown(500))
+	ObserveSDK.poll_main_thread()
 	var fail_opts := ObserveOptions.new()
 	fail_opts.endpoint = test_endpoint
 	fail_opts.project_id = "fail400-proj"
@@ -987,15 +1049,25 @@ func _test_automatic_background_signal_wakeup() -> void:
 			fail_signal_state["thread_id"] = OS.get_thread_caller_id()
 	ObserveSDK.delivery_failed.connect(fail_cb)
 
+	var fail_drop_state := {"events": [], "thread_id": -1}
+	var fail_drop_cb := func(reason: int, category: int, count: int) -> void:
+		if reason == ObserveSDK.DISCARD_PERMANENT_HTTP_ERROR and category == ObserveSDK.CATEGORY_ERROR:
+			fail_drop_state["events"].append({"reason": reason, "category": category, "count": count})
+			fail_drop_state["thread_id"] = OS.get_thread_caller_id()
+	ObserveSDK.telemetry_dropped.connect(fail_drop_cb)
+
 	var fail_res := ObserveSDK.capture_message("automatic background delivery failed")
 	_assert_true(fail_res.is_accepted(), "Auto-wakeup HTTP 400 event accepted")
 	var target_fail_id := fail_res.get_event_id()
 	fail_signal_state["expected_id"] = target_fail_id
 
 	var fail_deadline := Time.get_ticks_msec() + 3000
-	while fail_signal_state["id"] != target_fail_id and Time.get_ticks_msec() < fail_deadline:
+	while (fail_signal_state["id"] != target_fail_id or fail_drop_state["events"].is_empty()) and Time.get_ticks_msec() < fail_deadline:
 		await process_frame
+	# Pump one more frame to confirm no duplicate telemetry_dropped arrives.
+	await process_frame
 	ObserveSDK.delivery_failed.disconnect(fail_cb)
+	ObserveSDK.telemetry_dropped.disconnect(fail_drop_cb)
 
 	_assert_eq(
 		str(fail_signal_state["id"]),
@@ -1011,6 +1083,24 @@ func _test_automatic_background_signal_wakeup() -> void:
 		int(fail_signal_state["thread_id"]),
 		main_thread_id,
 		"delivery_failed fired on Godot main thread"
+	)
+	var http400_drop_total := 0
+	for drop_entry in fail_drop_state["events"]:
+		http400_drop_total += int(drop_entry["count"])
+	_assert_eq(
+		fail_drop_state["events"].size(),
+		1,
+		"HTTP 400 emitted telemetry_dropped(DISCARD_PERMANENT_HTTP_ERROR, CATEGORY_ERROR) exactly once"
+	)
+	_assert_eq(
+		http400_drop_total,
+		1,
+		"HTTP 400 telemetry_dropped reported count=1"
+	)
+	_assert_eq(
+		int(fail_drop_state["thread_id"]),
+		main_thread_id,
+		"HTTP 400 telemetry_dropped fired on Godot main thread"
 	)
 
 

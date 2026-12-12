@@ -24,6 +24,11 @@
 #include <string>
 #include <vector>
 
+namespace observe::transport {
+class HttpTransportAdapter;
+struct DeliveryEngineHooks;
+} // namespace observe::transport
+
 namespace observe::api {
 
 /// Immutable point-in-time snapshot of cumulative admission, spool, retry, and delivery counters.
@@ -222,6 +227,11 @@ public:
 	[[nodiscard]] virtual DeliveryStatsSnapshot stats() const = 0;
 };
 
+/// Creates a DeliveryEngine-backed sink using optional custom HTTP adapter and hooks (for tests).
+[[nodiscard]] std::shared_ptr<TelemetryBackendSink> create_delivery_engine_backend_sink(
+	std::shared_ptr<transport::HttpTransportAdapter> http_adapter = nullptr,
+	const transport::DeliveryEngineHooks *hooks = nullptr);
+
 /// Central C++ runtime hub wiring LifecycleManager, ScopeBridge, HookRegistry, validation,
 /// sampling, session tracking, main-thread event queueing, and the TelemetryBackendSink seam.
 class ObserveRuntimeHub {
@@ -360,8 +370,10 @@ private:
 	[[nodiscard]] std::shared_ptr<OperationState> create_pending_operation_state();
 	void complete_async_operation(const std::shared_ptr<OperationState> &state,
 								  const core::Status &status);
-	void ensure_coordinator_started_locked();
-	void coordinator_loop();
+	void ensure_timer_worker_started_locked();
+	void ensure_teardown_worker_started_locked();
+	void timer_loop();
+	void teardown_loop();
 	void schedule_flush_timer(std::chrono::steady_clock::time_point deadline,
 							  std::shared_ptr<OperationState> state,
 							  std::shared_ptr<TelemetryBackendSink> sink, uint64_t waiter_id);
@@ -370,7 +382,7 @@ private:
 	void run_shutdown_preamble(core::LifecycleState previous_state,
 							   const core::ObserveConfig &previous_config);
 	void finalize_shutdown_teardown(const core::Status &sink_status);
-	void stop_coordinator();
+	void stop_coordinator(bool permanent);
 
 	core::LifecycleManager lifecycle_;
 	ScopeBridge scope_bridge_;

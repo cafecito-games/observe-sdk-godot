@@ -1517,7 +1517,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.event_ids = event_ids,
 			.message = encode_detail,
 			.discard_reason = reason,
-			.dropped_categories = failed_categories,
+			.dropped_categories = {},
 			.diagnostic_level = core::SeverityLevel::Warning,
 			.synchronous_rejection = false,
 		});
@@ -1598,8 +1598,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.event_ids = event_ids,
 			.message = detail,
 			.discard_reason = core::DiscardReason::SpoolOverflow,
-			.dropped_categories =
-				persist_outcome.committed_on_disk ? std::vector<CategoryCount>{} : categories,
+			.dropped_categories = {},
 			.diagnostic_level = core::SeverityLevel::Warning,
 			.synchronous_rejection = false,
 		});
@@ -1698,7 +1697,14 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		});
 		if (!entry.is_client_report_only) {
 			stats_.add_permanent_failures(record_count);
-			for (const CategoryCount &cat : entry.categories) {
+			std::vector<CategoryCount> dropped_categories = entry.categories;
+			if (dropped_categories.empty()) {
+				dropped_categories.push_back(CategoryCount{
+					.category = core::TelemetryCategory::Error,
+					.quantity = record_count,
+				});
+			}
+			for (const CategoryCount &cat : dropped_categories) {
 				stats_.record_discard(core::DiscardReason::InvalidRecord, cat.category,
 									  cat.quantity);
 			}
@@ -1712,7 +1718,7 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 						   "read: " +
 						   read_status.message,
 				.discard_reason = core::DiscardReason::InvalidRecord,
-				.dropped_categories = entry.categories,
+				.dropped_categories = std::move(dropped_categories),
 				.diagnostic_level = core::SeverityLevel::Warning,
 				.synchronous_rejection = false,
 			});

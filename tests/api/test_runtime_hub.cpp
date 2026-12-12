@@ -4,8 +4,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "api/observe_pending_operations.h"
 #include "api/observe_runtime_hub.h"
 #include "transport/observe_delivery_engine.h"
+#include "wire/observe_envelope.h"
 
 #include <atomic>
 #include <chrono>
@@ -193,16 +195,24 @@ public:
 
 	core::Status shutdown(uint32_t /*timeout_ms*/) override {
 		++shutdown_calls_;
+		std::chrono::milliseconds delay{0};
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
 			shutdown_entered_ = true;
+			delay = shutdown_delay_;
 			shutdown_cv_.notify_all();
 			if (block_shutdown_) {
 				shutdown_cv_.wait(lock, [this]() { return !block_shutdown_; });
 			}
-			running_ = false;
 		}
-		return shutdown_status_;
+		if (delay.count() > 0) {
+			std::this_thread::sleep_for(delay);
+		}
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			running_ = false;
+			return shutdown_status_;
+		}
 	}
 
 	uint64_t poll_outcomes_with_overflow() override {
@@ -271,6 +281,13 @@ public:
 		if (!block) {
 			shutdown_cv_.notify_all();
 		}
+	}
+
+	void set_shutdown_delay(std::chrono::milliseconds delay,
+							core::Status status = core::Status::success()) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		shutdown_delay_ = delay;
+		shutdown_status_ = std::move(status);
 	}
 
 	void wait_for_shutdown_entry() {
@@ -360,6 +377,7 @@ private:
 	bool complete_flush_immediately_ = false;
 	bool block_shutdown_ = false;
 	bool shutdown_entered_ = false;
+	std::chrono::milliseconds shutdown_delay_{0};
 	core::Status start_status_ = core::Status::success();
 	core::Status immediate_flush_status_ = core::Status::success();
 	core::Status shutdown_status_ = core::Status::success();
@@ -848,4 +866,540 @@ TEST_CASE("ObserveRuntimeHub concurrent notification pushes and drains are threa
 	CHECK(drained_info_events + final_stats.dropped_main_thread_events ==
 		  static_cast<uint64_t>(kThreads * kPerThread));
 	CHECK(final_stats.permanent_failures == 0U);
+}
+
+namespace {
+
+struct ScopedTempSpoolDir {
+	std::filesystem::path path;
+
+	explicit ScopedTempSpoolDir(const std::string &prefix) {
+		static std::atomic<uint64_t> counter{0U};
+		const uint64_t id = counter.fetch_add(1U, std::memory_order_relaxed);
+		path = std::filesystem::temp_directory_path() /
+			   (prefix + "_" + std::to_string(id) + "_" +
+				std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+		std::filesystem::create_directories(path);
+	}
+
+	~ScopedTempSpoolDir() {
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+	}
+};
+
+class ScriptedHttpAdapter final : public transport::HttpTransportAdapter {
+public:
+	using Handler = std::function<transport::HttpResponse(const transport::HttpRequest &,
+														  const std::atomic<bool> &)>;
+
+	explicit ScriptedHttpAdapter(Handler handler) : handler_(std::move(handler)) {}
+
+	transport::HttpResponse send(const transport::HttpRequest &request,
+								 const std::atomic<bool> &cancel_flag) override {
+		if (handler_) {
+			return handler_(request, cancel_flag);
+		}
+		transport::HttpResponse ok;
+		ok.status_code = 200;
+		return ok;
+	}
+
+private:
+	Handler handler_;
+};
+
+struct SimulatedOpHandle {
+	std::shared_ptr<OperationState> state;
+	int completed_callbacks = 0;
+	core::ErrorCode completed_code = core::ErrorCode::Ok;
+	std::function<void(core::ErrorCode, const std::string &)> on_completed;
+
+	[[nodiscard]] bool is_fully_finalized() const {
+		return !state ||
+			   (state->is_done() && state->completed_emitted.load(std::memory_order_acquire));
+	}
+
+	void complete_from_main_thread(core::ErrorCode code, const std::string &message) {
+		if (!state) {
+			return;
+		}
+		(void)state->try_complete(code, message);
+		bool expected = false;
+		if (!state->completed_emitted.compare_exchange_strong(expected, true,
+															  std::memory_order_acq_rel)) {
+			return;
+		}
+		++completed_callbacks;
+		completed_code = state->get_error_code();
+		if (on_completed) {
+			on_completed(completed_code, state->get_error_message());
+		}
+	}
+};
+
+struct SimulatedOpFinalized {
+	bool operator()(const std::shared_ptr<SimulatedOpHandle> &handle) const noexcept {
+		return !handle || handle->is_fully_finalized();
+	}
+};
+
+} // namespace
+
+TEST_CASE("ObserveRuntimeHub blocking shutdown never starves outstanding flush_async deadlines") {
+	// 1. FakeBackendSink whose shutdown() blocks for 500ms while flush_async(50) is pending.
+	{
+		ObserveRuntimeHub hub;
+		auto sink = std::make_shared<FakeBackendSink>();
+		sink->set_shutdown_delay(std::chrono::milliseconds(500), core::Status::success());
+		hub.set_backend_sink(sink);
+
+		REQUIRE(hub.initialize(make_valid_config()).ok());
+
+		const auto t0 = std::chrono::steady_clock::now();
+		std::shared_ptr<OperationState> flush_op = hub.flush_async(50U);
+		std::shared_ptr<OperationState> shut_op = hub.shutdown_async(2000U);
+		REQUIRE(flush_op != nullptr);
+		REQUIRE(shut_op != nullptr);
+
+		REQUIRE(wait_until([&]() { return flush_op->is_done(); }, std::chrono::milliseconds(400)));
+		const auto flush_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0);
+
+		CHECK(flush_op->get_error_code() == core::ErrorCode::TimedOut);
+		CHECK(flush_elapsed.count() < 400);
+		CHECK_FALSE(shut_op->is_done());
+
+		REQUIRE(wait_until([&]() { return shut_op->is_done(); }, std::chrono::milliseconds(2000)));
+		CHECK(shut_op->get_error_code() == core::ErrorCode::Ok);
+		CHECK(hub.lifecycle_state() == core::LifecycleState::Stopped);
+	}
+
+	// 2. Real DeliveryEngineBackendSink with blocked HTTP: flush_async(50) still times out
+	//    promptly while DeliveryEngine::shutdown(2000) is in flight on the teardown thread.
+	{
+		ScopedTempSpoolDir tmp("observe_hub_flush_vs_shutdown");
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool http_entered = false;
+		bool release_http = false;
+
+		auto http = std::make_shared<ScriptedHttpAdapter>(
+			[&](const transport::HttpRequest & /*req*/, const std::atomic<bool> &cancel_flag) {
+				{
+					std::lock_guard<std::mutex> lock(gate_mutex);
+					http_entered = true;
+				}
+				gate_cv.notify_all();
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				gate_cv.wait_for(lock, std::chrono::milliseconds(2000), [&]() {
+					return release_http || cancel_flag.load(std::memory_order_acquire);
+				});
+				transport::HttpResponse resp;
+				resp.status_code = 200;
+				return resp;
+			});
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+
+		core::ObserveConfig cfg = make_valid_config();
+		cfg.spool_directory = tmp.path.string();
+		cfg.batch_size = 1U;
+		cfg.flush_interval_ms = 50U;
+		cfg.attempt_timeout_ms = 2000U;
+		cfg.max_attempts = 1U;
+		REQUIRE(hub.initialize(cfg).ok());
+
+		core::EventRecord ev;
+		ev.message = "blocked delivery during shutdown";
+		REQUIRE(hub.capture_event(ev).accepted());
+
+		// Wait for HTTP delivery to block in flight, then issue flush(50) + shutdown(2000).
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(gate_cv.wait_for(lock, std::chrono::milliseconds(2000),
+									 [&]() { return http_entered; }));
+		}
+
+		const auto t0 = std::chrono::steady_clock::now();
+		std::shared_ptr<OperationState> flush_op = hub.flush_async(50U);
+		std::shared_ptr<OperationState> shut_op = hub.shutdown_async(2000U);
+		REQUIRE(flush_op != nullptr);
+		REQUIRE(shut_op != nullptr);
+
+		REQUIRE(wait_until([&]() { return flush_op->is_done(); }, std::chrono::milliseconds(400)));
+		const auto flush_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0);
+		CHECK(flush_op->get_error_code() == core::ErrorCode::TimedOut);
+		CHECK(flush_elapsed.count() < 400);
+		CHECK_FALSE(shut_op->is_done());
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mutex);
+			release_http = true;
+		}
+		gate_cv.notify_all();
+
+		REQUIRE(wait_until([&]() { return shut_op->is_done(); }, std::chrono::milliseconds(2000)));
+		CHECK(shut_op->get_error_code() == core::ErrorCode::Ok);
+		CHECK(hub.lifecycle_state() == core::LifecycleState::Stopped);
+	}
+}
+
+TEST_CASE("PendingOperationTable never evicts active handles, isolates shutdown capacity, and "
+		  "prunes finalized entries only") {
+	using Table = PendingOperationTable<std::shared_ptr<SimulatedOpHandle>, SimulatedOpFinalized>;
+	Table table(/*max_flush_operations=*/3U, /*max_shutdown_operations=*/2U);
+
+	std::vector<std::shared_ptr<SimulatedOpHandle>> flush_handles;
+	for (uint64_t i = 1U; i <= 3U; ++i) {
+		auto reservation = table.try_reserve(PendingOperationKind::Flush);
+		REQUIRE(reservation.acquired());
+		auto handle = std::make_shared<SimulatedOpHandle>();
+		handle->state = std::make_shared<OperationState>();
+		handle->state->operation_id = i;
+		handle->state->runtime_generation = 1U;
+		REQUIRE(table.register_operation(i, 1U, PendingOperationKind::Flush, handle, reservation));
+		flush_handles.push_back(handle);
+	}
+	CHECK(table.active_flush_count() == 3U);
+
+	// 4th flush fails closed BEFORE registering a new engine waiter — never evicts handle 1!
+	{
+		auto overflow_res = table.try_reserve(PendingOperationKind::Flush);
+		CHECK_FALSE(overflow_res.acquired());
+		CHECK(table.active_flush_count() == 3U);
+	}
+
+	// An operation marked done on a background thread (completed_emitted == false) must NOT be
+	// pruned before poll_main_thread() emits its completed signal!
+	REQUIRE(flush_handles[0]->state->try_complete(core::ErrorCode::Ok, {}));
+	CHECK(flush_handles[0]->state->is_done());
+	CHECK_FALSE(flush_handles[0]->is_fully_finalized());
+	{
+		auto still_full = table.try_reserve(PendingOperationKind::Flush);
+		CHECK_FALSE(still_full.acquired());
+		CHECK(table.active_flush_count() == 3U);
+	}
+
+	// Shutdown MUST still succeed even while flush table is 100% full!
+	{
+		auto shut_res = table.try_reserve(PendingOperationKind::Shutdown);
+		REQUIRE(shut_res.acquired());
+		auto shut_handle = std::make_shared<SimulatedOpHandle>();
+		shut_handle->state = std::make_shared<OperationState>();
+		shut_handle->state->operation_id = 100U;
+		shut_handle->state->runtime_generation = 1U;
+		REQUIRE(table.register_operation(100U, 1U, PendingOperationKind::Shutdown, shut_handle,
+										 shut_res));
+		CHECK(table.active_shutdown_count() == 1U);
+	}
+
+	// Once handle 0 is fully finalized (done + completed_emitted), pruning frees capacity cleanly.
+	flush_handles[0]->state->completed_emitted.store(true, std::memory_order_release);
+	{
+		auto freed_res = table.try_reserve(PendingOperationKind::Flush);
+		REQUIRE(freed_res.acquired());
+		CHECK(table.active_flush_count() == 2U);
+		freed_res.release();
+	}
+
+	// Remaining active flush handles (2 and 3) and shutdown handle (100) are still intact!
+	CHECK(table.take(2U, 1U).has_value());
+	CHECK(table.take(3U, 1U).has_value());
+	CHECK(table.take(100U, 1U).has_value());
+	CHECK(table.size() == 0U);
+}
+
+TEST_CASE("ObserveRuntimeHub reinitialization from shutdown callback still delivers completion to "
+		  "other shutdown waiters") {
+	using Table = PendingOperationTable<std::shared_ptr<SimulatedOpHandle>, SimulatedOpFinalized>;
+
+	ObserveRuntimeHub hub;
+	auto sink = std::make_shared<FakeBackendSink>();
+	sink->set_block_shutdown(true, core::Status::success());
+	hub.set_backend_sink(sink);
+
+	REQUIRE(hub.initialize(make_valid_config()).ok());
+	const uint64_t gen1 = hub.runtime_generation();
+
+	Table table;
+	auto res1 = table.try_reserve(PendingOperationKind::Shutdown);
+	REQUIRE(res1.acquired());
+	std::shared_ptr<OperationState> state1 = hub.shutdown_async(2000U);
+	REQUIRE(state1 != nullptr);
+	auto handle1 = std::make_shared<SimulatedOpHandle>();
+	handle1->state = state1;
+	REQUIRE(table.register_operation(state1->operation_id, state1->runtime_generation,
+									 PendingOperationKind::Shutdown, handle1, res1));
+
+	auto res2 = table.try_reserve(PendingOperationKind::Shutdown);
+	REQUIRE(res2.acquired());
+	std::shared_ptr<OperationState> state2 = hub.shutdown_async(2000U);
+	REQUIRE(state2 != nullptr);
+	auto handle2 = std::make_shared<SimulatedOpHandle>();
+	handle2->state = state2;
+	REQUIRE(table.register_operation(state2->operation_id, state2->runtime_generation,
+									 PendingOperationKind::Shutdown, handle2, res2));
+
+	// Handle 1's completion callback synchronously reinitializes the hub into gen1 + 1.
+	bool reinit_succeeded = false;
+	handle1->on_completed = [&](core::ErrorCode /*code*/, const std::string & /*msg*/) {
+		sink->set_block_shutdown(false, core::Status::success());
+		reinit_succeeded = hub.initialize(make_valid_config()).ok();
+	};
+
+	sink->wait_for_shutdown_entry();
+	sink->release_shutdown();
+
+	REQUIRE(wait_until([&]() { return state1->is_done() && state2->is_done(); }));
+
+	// Simulate ObserveSDK::poll_main_thread(): match by (ev.operation_id, ev.runtime_generation),
+	// NOT current hub.runtime_generation()!
+	const std::vector<MainThreadEvent> events = hub.drain_main_thread_events();
+	for (const MainThreadEvent &ev : events) {
+		if (ev.kind == MainThreadEvent::Kind::OperationCompleted) {
+			if (auto pending = table.take(ev.operation_id, ev.runtime_generation);
+				pending.has_value()) {
+				(*pending)->complete_from_main_thread(ev.error_code, ev.message);
+			}
+		}
+	}
+
+	CHECK(reinit_succeeded);
+	CHECK(hub.is_initialized());
+	CHECK(hub.runtime_generation() == gen1 + 1U);
+	CHECK(handle1->completed_callbacks == 1);
+	CHECK(handle1->completed_code == core::ErrorCode::Ok);
+	CHECK(handle2->completed_callbacks == 1);
+	CHECK(handle2->completed_code == core::ErrorCode::Ok);
+	CHECK(table.size() == 0U);
+}
+
+TEST_CASE("ObserveRuntimeHub DeliveryEngineBackendSink propagates telemetry_dropped exactly once "
+		  "on HTTP 400, spool cap, wire encode, and unreadable recovery failures") {
+	// 1. HTTP 400 permanent failure emits BOTH delivery_failed AND telemetry_dropped once.
+	{
+		ScopedTempSpoolDir tmp("observe_hub_http400_drop");
+		auto http = std::make_shared<ScriptedHttpAdapter>(
+			[](const transport::HttpRequest & /*req*/, const std::atomic<bool> & /*cancel*/) {
+				transport::HttpResponse resp;
+				resp.status_code = 400;
+				resp.diagnostic = "bad request";
+				return resp;
+			});
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+
+		core::ObserveConfig cfg = make_valid_config();
+		cfg.spool_directory = tmp.path.string();
+		cfg.batch_size = 1U;
+		cfg.max_attempts = 1U;
+		REQUIRE(hub.initialize(cfg).ok());
+
+		core::EventRecord ev;
+		ev.message = "http 400 permanent error";
+		const core::CaptureResult cap = hub.capture_event(ev);
+		REQUIRE(cap.accepted());
+
+		const core::Status flush_status = hub.flush(2000U);
+		CHECK(flush_status.code == core::ErrorCode::PermanentFailure);
+
+		const std::vector<MainThreadEvent> drained = hub.drain_main_thread_events();
+		int delivery_failed_count = 0;
+		int telemetry_dropped_count = 0;
+		for (const MainThreadEvent &item : drained) {
+			if (item.kind == MainThreadEvent::Kind::DeliveryFailed &&
+				item.event_id == cap.event_id) {
+				++delivery_failed_count;
+				CHECK(item.error_code == core::ErrorCode::PermanentFailure);
+			} else if (item.kind == MainThreadEvent::Kind::TelemetryDropped) {
+				++telemetry_dropped_count;
+				CHECK(item.discard_reason == core::DiscardReason::PermanentHttpError);
+				CHECK(item.category == core::TelemetryCategory::Error);
+				CHECK(item.count == 1U);
+			}
+		}
+		CHECK(delivery_failed_count == 1);
+		CHECK(telemetry_dropped_count == 1);
+		REQUIRE(hub.shutdown(2000U).ok());
+	}
+
+	// 2. Spool cap rejection emits delivery_failed AND telemetry_dropped(SpoolOverflow) ONCE.
+	{
+		ScopedTempSpoolDir tmp("observe_hub_spool_cap_drop");
+		auto http = std::make_shared<ScriptedHttpAdapter>(nullptr);
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+
+		core::ObserveConfig cfg = make_valid_config();
+		cfg.spool_directory = tmp.path.string();
+		cfg.batch_size = 1U;
+		cfg.max_spool_bytes = 64U; // Smaller than encoded event envelope.
+		REQUIRE(hub.initialize(cfg).ok());
+
+		core::EventRecord ev;
+		ev.message = "spool cap rejected event";
+		const core::CaptureResult cap = hub.capture_event(ev);
+		REQUIRE(cap.accepted());
+
+		const core::Status flush_status = hub.flush(2000U);
+		CHECK(flush_status.code == core::ErrorCode::PermanentFailure);
+
+		const std::vector<MainThreadEvent> drained = hub.drain_main_thread_events();
+		int delivery_failed_count = 0;
+		int telemetry_dropped_count = 0;
+		for (const MainThreadEvent &item : drained) {
+			if (item.kind == MainThreadEvent::Kind::DeliveryFailed &&
+				item.event_id == cap.event_id) {
+				++delivery_failed_count;
+				CHECK(item.error_code == core::ErrorCode::SizeLimitExceeded);
+			} else if (item.kind == MainThreadEvent::Kind::TelemetryDropped) {
+				++telemetry_dropped_count;
+				CHECK(item.discard_reason == core::DiscardReason::SpoolOverflow);
+				CHECK(item.category == core::TelemetryCategory::Error);
+				CHECK(item.count == 1U);
+			}
+		}
+		CHECK(delivery_failed_count == 1);
+		CHECK(telemetry_dropped_count == 1);
+		(void)hub.shutdown(2000U);
+	}
+
+	// 3. Wire encode failure emits delivery_failed AND telemetry_dropped(SizeLimit) ONCE.
+	{
+		ScopedTempSpoolDir tmp("observe_hub_encode_fail_drop");
+		auto http = std::make_shared<ScriptedHttpAdapter>(nullptr);
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+
+		core::ObserveConfig cfg = make_valid_config();
+		cfg.spool_directory = tmp.path.string();
+		cfg.batch_size = 1U;
+		cfg.max_envelope_bytes = 64U;
+		cfg.max_attachment_bytes = 64U;
+		REQUIRE(hub.initialize(cfg).ok());
+
+		core::EventRecord ev;
+		ev.message = "wire encode size limit event";
+		const core::CaptureResult cap = hub.capture_event(ev);
+		REQUIRE(cap.accepted());
+
+		const core::Status flush_status = hub.flush(2000U);
+		CHECK(flush_status.code == core::ErrorCode::PermanentFailure);
+
+		const std::vector<MainThreadEvent> drained = hub.drain_main_thread_events();
+		int delivery_failed_count = 0;
+		int telemetry_dropped_count = 0;
+		for (const MainThreadEvent &item : drained) {
+			if (item.kind == MainThreadEvent::Kind::DeliveryFailed &&
+				item.event_id == cap.event_id) {
+				++delivery_failed_count;
+				CHECK(item.error_code == core::ErrorCode::SizeLimitExceeded);
+			} else if (item.kind == MainThreadEvent::Kind::TelemetryDropped) {
+				++telemetry_dropped_count;
+				CHECK(item.discard_reason == core::DiscardReason::SizeLimit);
+				CHECK(item.category == core::TelemetryCategory::Error);
+				CHECK(item.count == 1U);
+			}
+		}
+		CHECK(delivery_failed_count == 1);
+		CHECK(telemetry_dropped_count == 1);
+		(void)hub.shutdown(2000U);
+	}
+
+	// 4. Unreadable recovered spool entry emits SdkDiagnostic, DeliveryFailed, AND
+	//    TelemetryDropped(InvalidRecord, Error, 1) ONCE.
+	{
+		ScopedTempSpoolDir tmp("observe_hub_recovered_unreadable_drop");
+		const std::string id1 = "11111111111111111111111111111111";
+		const std::string id2 = "22222222222222222222222222222222";
+
+		auto encode_one = [](const std::string &event_id, const std::string &msg) {
+			core::TelemetryBatch batch;
+			batch.sent_at_seconds = 1767225600.0;
+			batch.priority = core::PriorityClass::Error;
+			core::EventRecord ev;
+			ev.event_id = event_id;
+			ev.message = msg;
+			ev.level = core::SeverityLevel::Error;
+			ev.timestamp_seconds = 1767225600.0;
+			batch.events.push_back(std::move(ev));
+			wire::EncodeOptions opts;
+			opts.sdk_name = "observe-godot";
+			opts.sdk_version = "0.1.0";
+			auto [st, encoded] = wire::encode_batch(batch, opts);
+			REQUIRE(st.ok());
+			return encoded.bytes;
+		};
+
+		std::string second_filename;
+		{
+			transport::SpoolStore seed(transport::SpoolConfig{
+				.directory = tmp.path,
+				.max_spool_bytes = 1024U * 1024U,
+				.max_envelope_bytes = 1024U * 1024U,
+			});
+			REQUIRE(seed.reconcile().status.ok());
+			const std::vector<transport::CategoryCount> cats = {
+				transport::CategoryCount{.category = core::TelemetryCategory::Error,
+										 .quantity = 1U},
+			};
+			REQUIRE(seed.persist(1U, core::PriorityClass::Error, id1, encode_one(id1, "rec1"), cats)
+						.status.ok());
+			const transport::SpoolPersistResult p2 =
+				seed.persist(2U, core::PriorityClass::Error, id2, encode_one(id2, "rec2"), cats);
+			REQUIRE(p2.status.ok());
+			second_filename = p2.entry.filename;
+		}
+
+		std::atomic<bool> removed_second{false};
+		auto http = std::make_shared<ScriptedHttpAdapter>(
+			[&](const transport::HttpRequest & /*req*/, const std::atomic<bool> & /*cancel*/) {
+				if (!removed_second.exchange(true, std::memory_order_acq_rel)) {
+					std::error_code ec;
+					std::filesystem::remove(tmp.path / second_filename, ec);
+				}
+				transport::HttpResponse resp;
+				resp.status_code = 200;
+				return resp;
+			});
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+
+		core::ObserveConfig cfg = make_valid_config();
+		cfg.spool_directory = tmp.path.string();
+		cfg.batch_size = 1U;
+		REQUIRE(hub.initialize(cfg).ok());
+
+		const core::Status flush_status = hub.flush(2000U);
+		CHECK(flush_status.code == core::ErrorCode::PermanentFailure);
+
+		const std::vector<MainThreadEvent> drained = hub.drain_main_thread_events();
+		int delivery_failed_count = 0;
+		int telemetry_dropped_count = 0;
+		int diag_count = 0;
+		for (const MainThreadEvent &item : drained) {
+			if (item.kind == MainThreadEvent::Kind::DeliveryFailed && item.event_id == id2) {
+				++delivery_failed_count;
+			} else if (item.kind == MainThreadEvent::Kind::TelemetryDropped) {
+				++telemetry_dropped_count;
+				CHECK(item.discard_reason == core::DiscardReason::InvalidRecord);
+				CHECK(item.category == core::TelemetryCategory::Error);
+				CHECK(item.count == 1U);
+			} else if (item.kind == MainThreadEvent::Kind::SdkDiagnostic &&
+					   item.message.find("recovered spool entry unreadable") != std::string::npos) {
+				++diag_count;
+			}
+		}
+		CHECK(diag_count == 1);
+		CHECK(delivery_failed_count == 1);
+		CHECK(telemetry_dropped_count == 1);
+		REQUIRE(hub.shutdown(2000U).ok());
+	}
 }

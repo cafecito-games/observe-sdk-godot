@@ -4,6 +4,7 @@
 #pragma once
 
 #include "api/observe_options.h"
+#include "api/observe_pending_operations.h"
 #include "api/observe_records_api.h"
 #include "api/observe_results.h"
 #include "api/observe_span_scope.h"
@@ -22,10 +23,8 @@
 
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 
 namespace observe::api {
 
@@ -332,25 +331,27 @@ private:
 		ObserveSDK *sdk = nullptr;
 	};
 
-	struct PendingOperationEntry {
-		uint64_t runtime_generation = 0U;
-		godot::Ref<ObserveOperation> operation;
+	struct OperationFinalizedPredicate {
+		bool operator()(const godot::Ref<ObserveOperation> &operation) const noexcept {
+			return !operation.is_valid() || operation->is_fully_finalized();
+		}
 	};
+
+	using PendingOpTable =
+		PendingOperationTable<godot::Ref<ObserveOperation>, OperationFinalizedPredicate>;
 
 	void schedule_main_thread_poll();
 	[[nodiscard]] godot::Ref<ObserveOperation>
-	wrap_async_operation(std::shared_ptr<OperationState> state);
+	wrap_async_operation(std::shared_ptr<OperationState> state, PendingOperationKind kind,
+						 PendingOpTable::SlotReservation &reservation);
 	void unregister_pending_operation(uint64_t operation_id);
 	[[nodiscard]] godot::Ref<ObserveOperation> take_pending_operation(uint64_t operation_id,
 																	  uint64_t expected_generation);
 	void clear_pending_operations();
-	void prune_stale_pending_operations(uint64_t active_generation);
 
 	static ObserveSDK *singleton_;
 	std::shared_ptr<WakeupTarget> wakeup_target_;
-	mutable std::mutex pending_ops_mutex_;
-	std::unordered_map<uint64_t, PendingOperationEntry> pending_operations_;
-	std::deque<uint64_t> pending_operation_order_;
+	PendingOpTable pending_operations_;
 	std::atomic<bool> tearing_down_{false};
 	std::atomic<bool> poll_scheduled_{false};
 };

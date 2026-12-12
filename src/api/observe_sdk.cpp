@@ -539,11 +539,7 @@ ObserveSDK::ErrorCode ObserveSDK::initialize(const godot::Ref<ObserveOptions> &o
 		core::ObserveConfig resolved =
 			core::resolve_config(core::ObserveConfig{}, ps_overrides, env_map, explicit_overrides);
 
-		const ErrorCode code = initialize_resolved_config(std::move(resolved));
-		if (code == ERROR_OK) {
-			prune_stale_pending_operations(ObserveRuntimeHub::instance().runtime_generation());
-		}
-		return code;
+		return initialize_resolved_config(std::move(resolved));
 	} catch (...) {
 		return ERROR_INTERNAL_ERROR;
 	}
@@ -573,11 +569,7 @@ ObserveSDK::initialize_with_callable(const godot::Callable &configure_callable) 
 		core::ObserveConfig resolved = core::resolve_config(core::ObserveConfig{}, ps_overrides,
 															env_map, options->explicit_overrides());
 
-		const ErrorCode code = initialize_resolved_config(std::move(resolved));
-		if (code == ERROR_OK) {
-			prune_stale_pending_operations(ObserveRuntimeHub::instance().runtime_generation());
-		}
-		return code;
+		return initialize_resolved_config(std::move(resolved));
 	} catch (...) {
 		return ERROR_INTERNAL_ERROR;
 	}
@@ -590,11 +582,7 @@ ObserveSDK::ErrorCode ObserveSDK::initialize_from_project_settings() {
 		core::ObserveConfig resolved = core::resolve_config(
 			core::ObserveConfig{}, ps_overrides, env_map, core::ObserveConfigOverrides{});
 
-		const ErrorCode code = initialize_resolved_config(std::move(resolved));
-		if (code == ERROR_OK) {
-			prune_stale_pending_operations(ObserveRuntimeHub::instance().runtime_generation());
-		}
-		return code;
+		return initialize_resolved_config(std::move(resolved));
 	} catch (...) {
 		return ERROR_INTERNAL_ERROR;
 	}
@@ -603,7 +591,20 @@ ObserveSDK::ErrorCode ObserveSDK::initialize_from_project_settings() {
 godot::Ref<ObserveOperation> ObserveSDK::shutdown(int32_t timeout_ms) {
 	try {
 		const uint32_t bounded_timeout = (timeout_ms < 0) ? 0U : static_cast<uint32_t>(timeout_ms);
-		return wrap_async_operation(ObserveRuntimeHub::instance().shutdown_async(bounded_timeout));
+		PendingOpTable::SlotReservation reservation =
+			pending_operations_.try_reserve(PendingOperationKind::Shutdown);
+		if (!reservation.acquired()) {
+			const core::LifecycleState lifecycle_state =
+				ObserveRuntimeHub::instance().lifecycle_state();
+			if (lifecycle_state == core::LifecycleState::Uninitialized ||
+				lifecycle_state == core::LifecycleState::Disabled) {
+				return ObserveOperation::create_completed(core::Status::success());
+			}
+			return ObserveOperation::create_completed(core::Status::failure(
+				core::ErrorCode::QueueFull, "Too many pending shutdown operations."));
+		}
+		return wrap_async_operation(ObserveRuntimeHub::instance().shutdown_async(bounded_timeout),
+									PendingOperationKind::Shutdown, reservation);
 	} catch (...) {
 		return ObserveOperation::create_completed(core::Status::failure(
 			core::ErrorCode::InternalError, "Unexpected internal error during shutdown."));
@@ -612,8 +613,28 @@ godot::Ref<ObserveOperation> ObserveSDK::shutdown(int32_t timeout_ms) {
 
 godot::Ref<ObserveOperation> ObserveSDK::flush(int32_t timeout_ms) {
 	try {
+		const core::LifecycleState lifecycle_state =
+			ObserveRuntimeHub::instance().lifecycle_state();
+		if (lifecycle_state == core::LifecycleState::Uninitialized ||
+			lifecycle_state == core::LifecycleState::Stopped) {
+			return ObserveOperation::create_completed(core::Status::failure(
+				core::ErrorCode::NotInitialized, "Observe SDK is not initialized."));
+		}
+		if (lifecycle_state == core::LifecycleState::Disabled) {
+			return ObserveOperation::create_completed(
+				core::Status::failure(core::ErrorCode::Disabled, "Observe SDK is disabled."));
+		}
+
+		PendingOpTable::SlotReservation reservation =
+			pending_operations_.try_reserve(PendingOperationKind::Flush);
+		if (!reservation.acquired()) {
+			return ObserveOperation::create_completed(core::Status::failure(
+				core::ErrorCode::QueueFull, "Too many pending flush operations."));
+		}
+
 		const uint32_t bounded_timeout = (timeout_ms < 0) ? 0U : static_cast<uint32_t>(timeout_ms);
-		return wrap_async_operation(ObserveRuntimeHub::instance().flush_async(bounded_timeout));
+		return wrap_async_operation(ObserveRuntimeHub::instance().flush_async(bounded_timeout),
+									PendingOperationKind::Flush, reservation);
 	} catch (...) {
 		return ObserveOperation::create_completed(core::Status::failure(
 			core::ErrorCode::InternalError, "Unexpected internal error during flush."));
@@ -979,7 +1000,8 @@ ObserveSDK::ErrorCode ObserveSDK::end_session() {
 }
 
 godot::Ref<ObserveOperation>
-ObserveSDK::wrap_async_operation(std::shared_ptr<OperationState> state) {
+ObserveSDK::wrap_async_operation(std::shared_ptr<OperationState> state, PendingOperationKind kind,
+								 PendingOpTable::SlotReservation &reservation) {
 	if (!state) {
 		return ObserveOperation::create_completed(
 			core::Status::failure(core::ErrorCode::InternalError, "Missing operation state."));
@@ -1004,92 +1026,25 @@ ObserveSDK::wrap_async_operation(std::shared_ptr<OperationState> state) {
 		});
 
 	if (!tearing_down_.load(std::memory_order_acquire)) {
-		std::vector<godot::Ref<ObserveOperation>> evicted;
-		{
-			std::lock_guard<std::mutex> lock(pending_ops_mutex_);
-			constexpr std::size_t kMaxPendingOperations = 4096U;
-			while (pending_operations_.size() >= kMaxPendingOperations &&
-				   !pending_operation_order_.empty()) {
-				const uint64_t oldest_id = pending_operation_order_.front();
-				pending_operation_order_.pop_front();
-				auto it = pending_operations_.find(oldest_id);
-				if (it != pending_operations_.end()) {
-					evicted.push_back(std::move(it->second.operation));
-					pending_operations_.erase(it);
-				}
-			}
-			pending_operations_.emplace(operation_id, PendingOperationEntry{
-														  .runtime_generation = generation,
-														  .operation = operation,
-													  });
-			pending_operation_order_.push_back(operation_id);
-		}
+		(void)pending_operations_.register_operation(operation_id, generation, kind, operation,
+													 reservation);
 	}
 	return operation;
 }
 
 void ObserveSDK::unregister_pending_operation(uint64_t operation_id) {
-	godot::Ref<ObserveOperation> removed;
-	{
-		std::lock_guard<std::mutex> lock(pending_ops_mutex_);
-		auto it = pending_operations_.find(operation_id);
-		if (it != pending_operations_.end()) {
-			removed = std::move(it->second.operation);
-			pending_operations_.erase(it);
-		}
-		while (!pending_operation_order_.empty() &&
-			   !pending_operations_.contains(pending_operation_order_.front())) {
-			pending_operation_order_.pop_front();
-		}
-	}
+	pending_operations_.unregister(operation_id);
 }
 
 godot::Ref<ObserveOperation> ObserveSDK::take_pending_operation(uint64_t operation_id,
 																uint64_t expected_generation) {
-	godot::Ref<ObserveOperation> found;
-	{
-		std::lock_guard<std::mutex> lock(pending_ops_mutex_);
-		auto it = pending_operations_.find(operation_id);
-		if (it != pending_operations_.end()) {
-			if (it->second.runtime_generation == expected_generation) {
-				found = std::move(it->second.operation);
-			}
-			pending_operations_.erase(it);
-		}
-		while (!pending_operation_order_.empty() &&
-			   !pending_operations_.contains(pending_operation_order_.front())) {
-			pending_operation_order_.pop_front();
-		}
-	}
-	return found;
+	std::optional<godot::Ref<ObserveOperation>> found =
+		pending_operations_.take(operation_id, expected_generation);
+	return found.has_value() ? std::move(*found) : godot::Ref<ObserveOperation>();
 }
 
 void ObserveSDK::clear_pending_operations() {
-	std::unordered_map<uint64_t, PendingOperationEntry> discarded;
-	{
-		std::lock_guard<std::mutex> lock(pending_ops_mutex_);
-		discarded.swap(pending_operations_);
-		pending_operation_order_.clear();
-	}
-}
-
-void ObserveSDK::prune_stale_pending_operations(uint64_t active_generation) {
-	std::vector<godot::Ref<ObserveOperation>> discarded;
-	{
-		std::lock_guard<std::mutex> lock(pending_ops_mutex_);
-		for (auto it = pending_operations_.begin(); it != pending_operations_.end();) {
-			if (it->second.runtime_generation != active_generation) {
-				discarded.push_back(std::move(it->second.operation));
-				it = pending_operations_.erase(it);
-			} else {
-				++it;
-			}
-		}
-		while (!pending_operation_order_.empty() &&
-			   !pending_operations_.contains(pending_operation_order_.front())) {
-			pending_operation_order_.pop_front();
-		}
-	}
+	pending_operations_.clear();
 }
 
 void ObserveSDK::schedule_main_thread_poll() {
@@ -1141,11 +1096,9 @@ void ObserveSDK::poll_main_thread() {
 							to_godot_string(ev.message));
 				break;
 			case MainThreadEvent::Kind::OperationCompleted: {
-				const uint64_t current_generation =
-					ObserveRuntimeHub::instance().runtime_generation();
 				godot::Ref<ObserveOperation> pending_op =
-					take_pending_operation(ev.operation_id, current_generation);
-				if (pending_op.is_valid() && ev.runtime_generation == current_generation) {
+					take_pending_operation(ev.operation_id, ev.runtime_generation);
+				if (pending_op.is_valid()) {
 					pending_op->complete_from_main_thread(ev.error_code, ev.message);
 				}
 				break;

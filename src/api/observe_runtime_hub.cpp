@@ -69,6 +69,11 @@ void trim_ascii_whitespace(std::string &value) {
 
 class DeliveryEngineBackendSink final : public TelemetryBackendSink {
 public:
+	explicit DeliveryEngineBackendSink(
+		std::shared_ptr<transport::HttpTransportAdapter> http_adapter = nullptr,
+		transport::DeliveryEngineHooks hooks = {})
+		: http_adapter_(std::move(http_adapter)), hooks_(std::move(hooks)) {}
+
 	void set_delivery_callback(DeliveryOutcomeCallback callback) override {
 		std::lock_guard<std::mutex> lock(mutex_);
 		callback_ = std::move(callback);
@@ -108,7 +113,8 @@ public:
 			(void)old_engine->shutdown(0U);
 		}
 
-		auto new_engine = std::make_shared<transport::DeliveryEngine>(config);
+		auto new_engine =
+			std::make_shared<transport::DeliveryEngine>(config, http_adapter_, hooks_);
 		if (outcomes_wakeup_copy) {
 			new_engine->set_outcomes_available_callback(outcomes_wakeup_copy);
 		}
@@ -215,7 +221,11 @@ public:
 	}
 
 	bool cancel_async_flush(uint64_t waiter_id) override {
-		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		std::shared_ptr<transport::DeliveryEngine> engine_copy;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			engine_copy = engine_ ? engine_ : shutting_down_engine_;
+		}
 		if (!engine_copy) {
 			return false;
 		}
@@ -231,6 +241,7 @@ public:
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			old_engine = std::move(engine_);
+			shutting_down_engine_ = old_engine;
 			callback_copy = callback_;
 			drop_callback_copy = drop_callback_;
 			diagnostic_callback_copy = diagnostic_callback_;
@@ -255,6 +266,9 @@ public:
 			std::lock_guard<std::mutex> lock(mutex_);
 			last_stats_ = to_snapshot(old_engine->stats());
 			last_shutdown_status_ = shutdown_status;
+			if (shutting_down_engine_ == old_engine) {
+				shutting_down_engine_.reset();
+			}
 		}
 		return shutdown_status;
 	}
@@ -273,7 +287,7 @@ public:
 		BackendDiagnosticCallback diagnostic_callback_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			engine_copy = engine_;
+			engine_copy = engine_ ? engine_ : shutting_down_engine_;
 			callback_copy = callback_;
 			drop_callback_copy = drop_callback_;
 			diagnostic_callback_copy = diagnostic_callback_;
@@ -300,7 +314,7 @@ public:
 		DeliveryStatsSnapshot fallback;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			engine_copy = engine_;
+			engine_copy = engine_ ? engine_ : shutting_down_engine_;
 			fallback = last_stats_;
 		}
 		if (engine_copy) {
@@ -350,14 +364,21 @@ private:
 					callback(event_id, core::ErrorCode::Ok, {});
 				}
 			} else if (outcome.kind == transport::DeliveryOutcome::Kind::PermanentFailure) {
-				if (!callback) {
-					continue;
+				if (callback) {
+					if (outcome.event_ids.empty()) {
+						callback({}, outcome.error_code, outcome.message);
+					} else {
+						for (const std::string &event_id : outcome.event_ids) {
+							callback(event_id, outcome.error_code, outcome.message);
+						}
+					}
 				}
-				if (outcome.event_ids.empty()) {
-					callback({}, outcome.error_code, outcome.message);
-				} else {
-					for (const std::string &event_id : outcome.event_ids) {
-						callback(event_id, outcome.error_code, outcome.message);
+				if (!outcome.synchronous_rejection && drop_callback &&
+					!outcome.dropped_categories.empty()) {
+					for (const transport::CategoryCount &cat : outcome.dropped_categories) {
+						if (cat.quantity > 0U) {
+							drop_callback(outcome.discard_reason, cat.category, cat.quantity);
+						}
 					}
 				}
 			} else if (outcome.kind == transport::DeliveryOutcome::Kind::Dropped) {
@@ -378,7 +399,10 @@ private:
 	}
 
 	mutable std::mutex mutex_;
+	std::shared_ptr<transport::HttpTransportAdapter> http_adapter_;
+	transport::DeliveryEngineHooks hooks_;
 	std::shared_ptr<transport::DeliveryEngine> engine_;
+	std::shared_ptr<transport::DeliveryEngine> shutting_down_engine_;
 	DeliveryStatsSnapshot last_stats_;
 	core::Status last_shutdown_status_ = core::Status::success();
 	DeliveryOutcomeCallback callback_;
@@ -389,6 +413,13 @@ private:
 };
 
 } // namespace
+
+std::shared_ptr<TelemetryBackendSink>
+create_delivery_engine_backend_sink(std::shared_ptr<transport::HttpTransportAdapter> http_adapter,
+									const transport::DeliveryEngineHooks *hooks) {
+	return std::make_shared<DeliveryEngineBackendSink>(
+		std::move(http_adapter), hooks != nullptr ? *hooks : transport::DeliveryEngineHooks{});
+}
 
 struct ObserveRuntimeHub::CallbackBridge {
 	mutable std::mutex mutex;
@@ -409,14 +440,25 @@ struct ObserveRuntimeHub::AsyncCoordinator {
 		uint32_t timeout_ms = 0U;
 	};
 
-	mutable std::mutex mutex;
-	std::condition_variable cv;
-	bool started = false;
-	bool stopping = false;
+	// Serializes lazy worker startup against synchronous shutdown/destruction joins.
+	std::mutex lifecycle_mutex;
+
+	// Dedicated deadline timer worker state (never blocks on sink->shutdown()).
+	mutable std::mutex timer_mutex;
+	std::condition_variable timer_cv;
+	bool timer_started = false;
+	bool timer_stopping = false;
 	std::unordered_map<uint64_t, FlushTimerEntry> timers_by_id;
 	std::set<std::pair<std::chrono::steady_clock::time_point, uint64_t>> timers_by_deadline;
+	std::thread timer_worker;
+
+	// Dedicated teardown worker state (executes pending_shutdown without delaying flush timers).
+	mutable std::mutex teardown_mutex;
+	std::condition_variable teardown_cv;
+	bool teardown_started = false;
+	bool teardown_stopping = false;
 	std::optional<ShutdownTask> pending_shutdown;
-	std::thread worker;
+	std::thread teardown_worker;
 };
 
 ObserveRuntimeHub::ObserveRuntimeHub()
@@ -441,7 +483,7 @@ ObserveRuntimeHub::~ObserveRuntimeHub() {
 	}
 	hook_registry_.clear_all();
 	(void)shutdown(0U);
-	stop_coordinator();
+	stop_coordinator(/*permanent=*/true);
 	{
 		std::lock_guard<std::mutex> lock(callback_bridge_->mutex);
 		callback_bridge_->hub = nullptr;
@@ -756,15 +798,23 @@ core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 		std::unique_lock<std::mutex> lock(shutdown_mutex_);
 		if (shutdown_in_progress_) {
 			shutdown_done_cv_.wait(lock, [this]() { return !shutdown_in_progress_; });
-			return last_shutdown_status_;
+			const core::Status status = last_shutdown_status_;
+			lock.unlock();
+			stop_coordinator(/*permanent=*/false);
+			return status;
 		}
 		const core::LifecycleState state = lifecycle_.state();
 		if (state == core::LifecycleState::Uninitialized ||
 			state == core::LifecycleState::Disabled) {
+			lock.unlock();
+			stop_coordinator(/*permanent=*/false);
 			return core::Status::success();
 		}
 		if (state == core::LifecycleState::Stopped) {
-			return last_shutdown_status_;
+			const core::Status status = last_shutdown_status_;
+			lock.unlock();
+			stop_coordinator(/*permanent=*/false);
+			return status;
 		}
 		previous_state = state;
 		previous_config = lifecycle_.active_config().value_or(core::ObserveConfig{});
@@ -778,6 +828,7 @@ core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 		sink_status = sink_copy->shutdown(timeout_ms);
 	}
 	finalize_shutdown_teardown(sink_status);
+	stop_coordinator(/*permanent=*/false);
 	return sink_status;
 }
 
@@ -831,9 +882,10 @@ std::shared_ptr<OperationState> ObserveRuntimeHub::shutdown_async(uint32_t timeo
 	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
 	bool submitted = false;
 	{
-		std::lock_guard<std::mutex> coord_lock(coordinator_->mutex);
-		if (!coordinator_->stopping) {
-			ensure_coordinator_started_locked();
+		std::lock_guard<std::mutex> lifecycle_lock(coordinator_->lifecycle_mutex);
+		std::lock_guard<std::mutex> teardown_lock(coordinator_->teardown_mutex);
+		if (!coordinator_->teardown_stopping) {
+			ensure_teardown_worker_started_locked();
 			coordinator_->pending_shutdown = AsyncCoordinator::ShutdownTask{
 				.sink = std::move(sink_copy),
 				.timeout_ms = timeout_ms,
@@ -842,7 +894,7 @@ std::shared_ptr<OperationState> ObserveRuntimeHub::shutdown_async(uint32_t timeo
 		}
 	}
 	if (submitted) {
-		coordinator_->cv.notify_one();
+		coordinator_->teardown_cv.notify_one();
 	} else {
 		core::Status sink_status = core::Status::success();
 		if (sink_copy) {
@@ -1634,12 +1686,20 @@ void ObserveRuntimeHub::complete_async_operation(const std::shared_ptr<Operation
 	enqueue_main_thread_event(std::move(completion));
 }
 
-void ObserveRuntimeHub::ensure_coordinator_started_locked() {
-	if (coordinator_->started) {
+void ObserveRuntimeHub::ensure_timer_worker_started_locked() {
+	if (coordinator_->timer_started) {
 		return;
 	}
-	coordinator_->started = true;
-	coordinator_->worker = std::thread([this]() { coordinator_loop(); });
+	coordinator_->timer_started = true;
+	coordinator_->timer_worker = std::thread([this]() { timer_loop(); });
+}
+
+void ObserveRuntimeHub::ensure_teardown_worker_started_locked() {
+	if (coordinator_->teardown_started) {
+		return;
+	}
+	coordinator_->teardown_started = true;
+	coordinator_->teardown_worker = std::thread([this]() { teardown_loop(); });
 }
 
 void ObserveRuntimeHub::schedule_flush_timer(std::chrono::steady_clock::time_point deadline,
@@ -1648,11 +1708,12 @@ void ObserveRuntimeHub::schedule_flush_timer(std::chrono::steady_clock::time_poi
 											 uint64_t waiter_id) {
 	bool notify = false;
 	{
-		std::lock_guard<std::mutex> lock(coordinator_->mutex);
-		if (coordinator_->stopping || !state || state->is_done()) {
+		std::lock_guard<std::mutex> lifecycle_lock(coordinator_->lifecycle_mutex);
+		std::lock_guard<std::mutex> lock(coordinator_->timer_mutex);
+		if (coordinator_->timer_stopping || !state || state->is_done()) {
 			return;
 		}
-		ensure_coordinator_started_locked();
+		ensure_timer_worker_started_locked();
 		const uint64_t op_id = state->operation_id;
 		coordinator_->timers_by_id[op_id] = AsyncCoordinator::FlushTimerEntry{
 			.deadline = deadline,
@@ -1665,14 +1726,14 @@ void ObserveRuntimeHub::schedule_flush_timer(std::chrono::steady_clock::time_poi
 		notify = true;
 	}
 	if (notify) {
-		coordinator_->cv.notify_one();
+		coordinator_->timer_cv.notify_one();
 	}
 }
 
 void ObserveRuntimeHub::remove_flush_timer(const std::weak_ptr<AsyncCoordinator> &weak_coordinator,
 										   uint64_t operation_id) {
 	if (std::shared_ptr<AsyncCoordinator> coord = weak_coordinator.lock()) {
-		std::lock_guard<std::mutex> lock(coord->mutex);
+		std::lock_guard<std::mutex> lock(coord->timer_mutex);
 		auto it = coord->timers_by_id.find(operation_id);
 		if (it != coord->timers_by_id.end()) {
 			coord->timers_by_deadline.erase({it->second.deadline, operation_id});
@@ -1681,17 +1742,14 @@ void ObserveRuntimeHub::remove_flush_timer(const std::weak_ptr<AsyncCoordinator>
 	}
 }
 
-void ObserveRuntimeHub::coordinator_loop() {
+void ObserveRuntimeHub::timer_loop() {
 	while (true) {
-		std::optional<AsyncCoordinator::ShutdownTask> shutdown_task;
 		std::vector<AsyncCoordinator::FlushTimerEntry> expired_timers;
 		{
-			std::unique_lock<std::mutex> lock(coordinator_->mutex);
+			std::unique_lock<std::mutex> lock(coordinator_->timer_mutex);
 			while (true) {
-				if (coordinator_->pending_shutdown.has_value()) {
-					shutdown_task = std::move(coordinator_->pending_shutdown);
-					coordinator_->pending_shutdown.reset();
-					break;
+				if (coordinator_->timer_stopping) {
+					return;
 				}
 
 				const auto now = std::chrono::steady_clock::now();
@@ -1710,15 +1768,11 @@ void ObserveRuntimeHub::coordinator_loop() {
 					break;
 				}
 
-				if (coordinator_->stopping) {
-					return;
-				}
-
 				if (coordinator_->timers_by_deadline.empty()) {
-					coordinator_->cv.wait(lock);
+					coordinator_->timer_cv.wait(lock);
 				} else {
 					const auto next_deadline = coordinator_->timers_by_deadline.begin()->first;
-					coordinator_->cv.wait_until(lock, next_deadline);
+					coordinator_->timer_cv.wait_until(lock, next_deadline);
 				}
 			}
 		}
@@ -1728,6 +1782,25 @@ void ObserveRuntimeHub::coordinator_loop() {
 				complete_async_operation(
 					timer.state,
 					core::Status::failure(core::ErrorCode::TimedOut, "Observe flush timed out."));
+			}
+		}
+	}
+}
+
+void ObserveRuntimeHub::teardown_loop() {
+	while (true) {
+		std::optional<AsyncCoordinator::ShutdownTask> shutdown_task;
+		{
+			std::unique_lock<std::mutex> lock(coordinator_->teardown_mutex);
+			coordinator_->teardown_cv.wait(lock, [this]() {
+				return coordinator_->pending_shutdown.has_value() ||
+					   coordinator_->teardown_stopping;
+			});
+			if (coordinator_->pending_shutdown.has_value()) {
+				shutdown_task = std::move(coordinator_->pending_shutdown);
+				coordinator_->pending_shutdown.reset();
+			} else if (coordinator_->teardown_stopping) {
+				return;
 			}
 		}
 
@@ -1741,18 +1814,67 @@ void ObserveRuntimeHub::coordinator_loop() {
 	}
 }
 
-void ObserveRuntimeHub::stop_coordinator() {
-	std::thread worker_to_join;
+void ObserveRuntimeHub::stop_coordinator(bool permanent) {
+	std::lock_guard<std::mutex> lifecycle_lock(coordinator_->lifecycle_mutex);
+
+	if (!permanent) {
+		const core::LifecycleState state = lifecycle_.state();
+		if (state == core::LifecycleState::Running || state == core::LifecycleState::Initializing ||
+			state == core::LifecycleState::ShuttingDown) {
+			return;
+		}
+	}
+
+	std::thread teardown_to_join;
 	{
-		std::lock_guard<std::mutex> lock(coordinator_->mutex);
-		coordinator_->stopping = true;
+		std::lock_guard<std::mutex> lock(coordinator_->teardown_mutex);
+		if (permanent || !coordinator_->pending_shutdown.has_value()) {
+			coordinator_->teardown_stopping = true;
+			teardown_to_join = std::move(coordinator_->teardown_worker);
+		}
+	}
+	coordinator_->teardown_cv.notify_all();
+	if (teardown_to_join.joinable()) {
+		teardown_to_join.join();
+	}
+	{
+		std::lock_guard<std::mutex> lock(coordinator_->teardown_mutex);
+		if (!coordinator_->teardown_worker.joinable()) {
+			coordinator_->teardown_started = false;
+			if (!permanent) {
+				coordinator_->teardown_stopping = false;
+			}
+		}
+	}
+
+	if (!permanent) {
+		const core::LifecycleState state = lifecycle_.state();
+		if (state == core::LifecycleState::Running || state == core::LifecycleState::Initializing ||
+			state == core::LifecycleState::ShuttingDown) {
+			return;
+		}
+	}
+
+	std::thread timer_to_join;
+	{
+		std::lock_guard<std::mutex> lock(coordinator_->timer_mutex);
+		coordinator_->timer_stopping = true;
 		coordinator_->timers_by_id.clear();
 		coordinator_->timers_by_deadline.clear();
-		worker_to_join = std::move(coordinator_->worker);
+		timer_to_join = std::move(coordinator_->timer_worker);
 	}
-	coordinator_->cv.notify_all();
-	if (worker_to_join.joinable()) {
-		worker_to_join.join();
+	coordinator_->timer_cv.notify_all();
+	if (timer_to_join.joinable()) {
+		timer_to_join.join();
+	}
+	{
+		std::lock_guard<std::mutex> lock(coordinator_->timer_mutex);
+		if (!coordinator_->timer_worker.joinable()) {
+			coordinator_->timer_started = false;
+			if (!permanent) {
+				coordinator_->timer_stopping = false;
+			}
+		}
 	}
 }
 
