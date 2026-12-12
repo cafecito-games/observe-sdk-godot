@@ -1111,7 +1111,51 @@ TEST_CASE("SessionCoordinator preserves committed state on rejected start, end, 
 		CHECK(retried_terminals[0].error_count == 1U);
 		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
 
-		// 6f. Unbounded recursive reentrant start_session is bounded and returns InternalError.
+		// 6f. Reentrant replacement inside can_emit predicate must not cause outer end_session to
+		// terminate the newly admitted successor.
+		std::string pred_a_id;
+		REQUIRE(coordinator
+					.start_session(core::LifecycleState::Running, cfg,
+								   [&](core::SessionRecord session) {
+									   pred_a_id = session.session_id;
+									   return core::Status::success();
+								   })
+					.ok());
+		std::string pred_b_id;
+		std::vector<core::SessionRecord> pred_enqueued;
+		bool outer_sink_called = false;
+		REQUIRE(coordinator
+					.end_session(
+						[&]() {
+							REQUIRE(coordinator
+										.start_session(
+											core::LifecycleState::Running, cfg,
+											[&](core::SessionRecord session) {
+												if (session.status == core::SessionStatus::Ok) {
+													pred_b_id = session.session_id;
+												}
+												pred_enqueued.push_back(std::move(session));
+												return core::Status::success();
+											})
+										.ok());
+							return true;
+						},
+						[&](core::SessionRecord /*session*/) {
+							outer_sink_called = true;
+							return core::Status::success();
+						})
+					.ok());
+		CHECK_FALSE(outer_sink_called);
+		REQUIRE(pred_enqueued.size() == 2U);
+		CHECK(pred_enqueued[0].session_id == pred_a_id);
+		CHECK(pred_enqueued[0].status == core::SessionStatus::Exited);
+		CHECK(pred_enqueued[1].session_id == pred_b_id);
+		CHECK(pred_enqueued[1].status == core::SessionStatus::Ok);
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == pred_b_id);
+		coordinator.clear_active_session();
+
+		// 6g. Unbounded recursive reentrant start_session is bounded and returns InternalError.
 		int recursive_calls = 0;
 		std::function<core::Status(core::SessionRecord)> recursive_sink;
 		recursive_sink = [&](core::SessionRecord session) -> core::Status {

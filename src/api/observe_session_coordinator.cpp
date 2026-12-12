@@ -207,18 +207,17 @@ core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 		return core::Status::success();
 	}
 
-	if (!enqueue_session) {
-		return core::Status::failure(core::ErrorCode::ShuttingDown,
-									 "Delivery backend sink is unavailable.");
-	}
-
 	ActiveSessionSlot saved_slot;
 	uint64_t end_id = 0U;
 	uint64_t end_committed_sequence = 0U;
 	{
 		std::lock_guard<std::mutex> lock(session_mutex_);
-		if (!active_session_.has_value()) {
+		if (!active_session_.has_value() || active_session_->token != initial_token) {
 			return core::Status::success();
+		}
+		if (!enqueue_session) {
+			return core::Status::failure(core::ErrorCode::ShuttingDown,
+										 "Delivery backend sink is unavailable.");
 		}
 		saved_slot = std::move(*active_session_);
 		active_session_.reset();
