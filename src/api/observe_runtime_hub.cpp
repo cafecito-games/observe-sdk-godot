@@ -9,12 +9,26 @@
 
 #include <cctype>
 #include <chrono>
+#include <string_view>
 #include <utility>
 #include <variant>
 
 namespace observe::api {
 
 namespace {
+
+std::string redact_project_key(std::string message, std::string_view project_key) {
+	if (project_key.empty()) {
+		return message;
+	}
+	constexpr std::string_view kReplacement = "[REDACTED]";
+	std::size_t pos = 0U;
+	while ((pos = message.find(project_key, pos)) != std::string::npos) {
+		message.replace(pos, project_key.size(), kReplacement);
+		pos += kReplacement.size();
+	}
+	return message;
+}
 
 void trim_ascii_whitespace(std::string &value) {
 	std::size_t first = 0U;
@@ -296,7 +310,8 @@ void ObserveRuntimeHub::clear_integration_hooks() {
 core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	const core::Status begin_status = lifecycle_.begin_initialize(config);
 	if (!begin_status.ok()) {
-		record_diagnostic(core::SeverityLevel::Error, begin_status.message);
+		record_diagnostic(core::SeverityLevel::Error,
+						  redact_project_key(begin_status.message, config.project_key));
 		return begin_status;
 	}
 
@@ -306,18 +321,28 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 
 	scope_bridge_.set_global_max_breadcrumbs(config.max_breadcrumbs);
 
+	core::Status sink_status = core::Status::success();
 	{
 		std::lock_guard<std::mutex> lock(sink_mutex_);
-		if (const core::Status sink_status = sink_->start(config); !sink_status.ok()) {
-			(void)lifecycle_.fail_initialize();
-			record_diagnostic(core::SeverityLevel::Error, sink_status.message);
-			return sink_status;
-		}
+		sink_status = sink_->start(config);
+	}
+	if (!sink_status.ok()) {
+		(void)lifecycle_.fail_initialize();
+		record_diagnostic(core::SeverityLevel::Error,
+						  redact_project_key(sink_status.message, config.project_key));
+		return sink_status;
 	}
 
 	if (const core::Status complete_status = lifecycle_.complete_initialize();
 		!complete_status.ok()) {
-		record_diagnostic(core::SeverityLevel::Error, complete_status.message);
+		{
+			std::lock_guard<std::mutex> lock(sink_mutex_);
+			if (sink_) {
+				(void)sink_->shutdown(0U);
+			}
+		}
+		record_diagnostic(core::SeverityLevel::Error,
+						  redact_project_key(complete_status.message, config.project_key));
 		return complete_status;
 	}
 
