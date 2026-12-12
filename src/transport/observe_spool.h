@@ -114,7 +114,8 @@ public:
 
 	// Reconciles the spool directory on startup: deletes orphaned `.tmp-*` writes, quarantines
 	// corrupt/truncated/empty/oversized/traversal/symlink/duplicate entries, enforces the spool
-	// byte cap with priority protection, and returns valid entries ordered by priority then FIFO.
+	// byte cap with priority protection, and returns surviving entries ordered by ascending
+	// persisted sequence (FIFO replay order).
 	[[nodiscard]] SpoolReconcileResult reconcile();
 
 	// Atomically persists an encoded envelope before its first network attempt, enforcing
@@ -138,7 +139,7 @@ public:
 	// and updates active spool accounting.
 	[[nodiscard]] core::Status quarantine_entry(const std::string &filename);
 
-	// Returns current active entries sorted by priority then FIFO sequence.
+	// Returns current active entries sorted by ascending persisted sequence (FIFO replay order).
 	[[nodiscard]] std::vector<SpoolEntry> list_entries() const;
 
 	[[nodiscard]] std::size_t current_bytes() const noexcept;

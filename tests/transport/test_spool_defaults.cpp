@@ -397,3 +397,188 @@ TEST_CASE(
 	CHECK(rec.recovered[1].has_client_report);
 	CHECK(rec.recovered[1].is_client_report_only);
 }
+
+TEST_CASE("SpoolStore reconciles in ascending sequence order while retaining priority dedup and "
+		  "eviction") {
+	auto make_event_bytes = [](std::string event_id, std::string message, PriorityClass priority) {
+		TelemetryBatch batch;
+		batch.sent_at_seconds = 1767225600.0;
+		batch.priority = priority;
+		EventRecord event;
+		event.event_id = std::move(event_id);
+		event.timestamp_seconds = 1767225600.0;
+		event.level =
+			priority == PriorityClass::Crash ? SeverityLevel::Fatal : SeverityLevel::Error;
+		event.is_crash = (priority == PriorityClass::Crash);
+		event.message = std::move(message);
+		batch.events.push_back(std::move(event));
+		return encode_test_batch(batch);
+	};
+
+	const std::vector<uint8_t> std_bytes =
+		make_event_bytes("10000000000000000000000000000001", "standard-1", PriorityClass::Standard);
+	const std::vector<uint8_t> crash_bytes =
+		make_event_bytes("20000000000000000000000000000002", "crash-2", PriorityClass::Crash);
+	const std::vector<uint8_t> err_bytes =
+		make_event_bytes("30000000000000000000000000000003", "error-3", PriorityClass::Error);
+
+	// 1. Without pressure: Standard 1, Crash 2, Error 3 recover in sequence order 1, 2, 3.
+	//    Repeated reconciliation is idempotent and never rewrites files.
+	{
+		ScopedTempDirectory spool_dir("observe_spool_fifo_replay");
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 1U,
+															"10000000000000000000000000000001"),
+								  std_bytes)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Crash, 2U,
+															"20000000000000000000000000000002"),
+								  crash_bytes)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Error, 3U,
+															"30000000000000000000000000000003"),
+								  err_bytes)
+					.ok());
+
+		SpoolStore spool(SpoolConfig{.directory = spool_dir.path});
+		const SpoolReconcileResult first = spool.reconcile();
+		REQUIRE(first.status.ok());
+		CHECK(first.evicted.empty());
+		CHECK(first.quarantined_count == 0U);
+		REQUIRE(first.recovered.size() == 3U);
+		CHECK(first.recovered[0].sequence == 1U);
+		CHECK(first.recovered[0].priority == PriorityClass::Standard);
+		CHECK(first.recovered[1].sequence == 2U);
+		CHECK(first.recovered[1].priority == PriorityClass::Crash);
+		CHECK(first.recovered[2].sequence == 3U);
+		CHECK(first.recovered[2].priority == PriorityClass::Error);
+		CHECK(spool.list_entries() == first.recovered);
+
+		const SpoolReconcileResult second = spool.reconcile();
+		REQUIRE(second.status.ok());
+		CHECK(second.evicted.empty());
+		CHECK(second.quarantined_count == 0U);
+		CHECK(second.orphan_temp_removed == 0U);
+		CHECK(second.recovered == first.recovered);
+
+		std::vector<uint8_t> persisted_bytes;
+		REQUIRE(spool.read_entry(first.recovered[0].filename, persisted_bytes).ok());
+		CHECK(persisted_bytes == std_bytes);
+		REQUIRE(spool.read_entry(first.recovered[1].filename, persisted_bytes).ok());
+		CHECK(persisted_bytes == crash_bytes);
+		REQUIRE(spool.read_entry(first.recovered[2].filename, persisted_bytes).ok());
+		CHECK(persisted_bytes == err_bytes);
+	}
+
+	// 2. Duplicate sequence and duplicate 32-hex event_id quarantine before final replay sorting,
+	//    keeping higher-priority winners and then sorting survivors by ascending sequence.
+	{
+		ScopedTempDirectory spool_dir("observe_spool_dedup_then_fifo");
+		// Sequence 2 collision: Crash winner vs Standard loser.
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 2U,
+															"40000000000000000000000000000004"),
+								  std_bytes)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Crash, 2U,
+															"20000000000000000000000000000002"),
+								  crash_bytes)
+					.ok());
+		// Event ID collision: Error seq 5 wins over Standard seq 1 with the same 32-hex event ID.
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 1U,
+															"30000000000000000000000000000003"),
+								  std_bytes)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Error, 5U,
+															"30000000000000000000000000000003"),
+								  err_bytes)
+					.ok());
+		// Non-colliding Standard seq 3 survives and must replay between seq 2 and seq 5.
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 3U,
+															"10000000000000000000000000000001"),
+								  std_bytes)
+					.ok());
+
+		SpoolStore spool(SpoolConfig{.directory = spool_dir.path});
+		const SpoolReconcileResult rec = spool.reconcile();
+		REQUIRE(rec.status.ok());
+		CHECK(rec.quarantined_count == 2U);
+		REQUIRE(rec.recovered.size() == 3U);
+		CHECK(rec.recovered[0].sequence == 2U);
+		CHECK(rec.recovered[0].priority == PriorityClass::Crash);
+		CHECK(rec.recovered[1].sequence == 3U);
+		CHECK(rec.recovered[1].priority == PriorityClass::Standard);
+		CHECK(rec.recovered[2].sequence == 5U);
+		CHECK(rec.recovered[2].priority == PriorityClass::Error);
+	}
+
+	// 3. Under cap pressure during reconcile: evict lower priority first (oldest among equals),
+	//    then return survivors sorted by ascending sequence despite sequence gaps.
+	{
+		ScopedTempDirectory spool_dir("observe_spool_evict_then_fifo");
+		const std::vector<uint8_t> std1 = make_event_bytes(
+			"50000000000000000000000000000001", std::string(120, 'a'), PriorityClass::Standard);
+		const std::vector<uint8_t> std2 = make_event_bytes(
+			"50000000000000000000000000000002", std::string(120, 'b'), PriorityClass::Standard);
+		const std::vector<uint8_t> err3 = make_event_bytes(
+			"50000000000000000000000000000003", std::string(120, 'c'), PriorityClass::Error);
+		const std::vector<uint8_t> crash4 = make_event_bytes(
+			"50000000000000000000000000000004", std::string(120, 'd'), PriorityClass::Crash);
+		const std::vector<uint8_t> std5 = make_event_bytes(
+			"50000000000000000000000000000005", std::string(120, 'e'), PriorityClass::Standard);
+
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 1U,
+															"50000000000000000000000000000001"),
+								  std1)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 2U,
+															"50000000000000000000000000000002"),
+								  std2)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Error, 3U,
+															"50000000000000000000000000000003"),
+								  err3)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Crash, 4U,
+															"50000000000000000000000000000004"),
+								  crash4)
+					.ok());
+		REQUIRE(atomic_write_file(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 5U,
+															"50000000000000000000000000000005"),
+								  std5)
+					.ok());
+
+		const std::size_t three_slot_cap = err3.size() + crash4.size() + std5.size() + 8U;
+		SpoolStore spool(SpoolConfig{
+			.directory = spool_dir.path,
+			.max_spool_bytes = three_slot_cap,
+			.max_envelope_bytes = 1024U * 1024U,
+		});
+		const SpoolReconcileResult rec = spool.reconcile();
+		REQUIRE(rec.status.ok());
+		REQUIRE(rec.evicted.size() == 2U);
+		CHECK(rec.evicted[0].sequence == 1U);
+		CHECK(rec.evicted[0].priority == PriorityClass::Standard);
+		CHECK(rec.evicted[1].sequence == 2U);
+		CHECK(rec.evicted[1].priority == PriorityClass::Standard);
+
+		REQUIRE(rec.recovered.size() == 3U);
+		CHECK(rec.recovered[0].sequence == 3U);
+		CHECK(rec.recovered[0].priority == PriorityClass::Error);
+		CHECK(rec.recovered[1].sequence == 4U);
+		CHECK(rec.recovered[1].priority == PriorityClass::Crash);
+		CHECK(rec.recovered[2].sequence == 5U);
+		CHECK(rec.recovered[2].priority == PriorityClass::Standard);
+	}
+}

@@ -803,7 +803,8 @@ category_from_item_type(std::string_view item_type) noexcept {
 	return core::Status::success();
 }
 
-[[nodiscard]] bool entry_order_less(const SpoolEntry &lhs, const SpoolEntry &rhs) noexcept {
+[[nodiscard]] bool candidate_priority_order_less(const SpoolEntry &lhs,
+												 const SpoolEntry &rhs) noexcept {
 	const int lhs_rank = priority_rank(lhs.priority);
 	const int rhs_rank = priority_rank(rhs.priority);
 	if (lhs_rank != rhs_rank) {
@@ -811,6 +812,18 @@ category_from_item_type(std::string_view item_type) noexcept {
 	}
 	if (lhs.sequence != rhs.sequence) {
 		return lhs.sequence < rhs.sequence;
+	}
+	return lhs.filename < rhs.filename;
+}
+
+[[nodiscard]] bool replay_order_less(const SpoolEntry &lhs, const SpoolEntry &rhs) noexcept {
+	if (lhs.sequence != rhs.sequence) {
+		return lhs.sequence < rhs.sequence;
+	}
+	const int lhs_rank = priority_rank(lhs.priority);
+	const int rhs_rank = priority_rank(rhs.priority);
+	if (lhs_rank != rhs_rank) {
+		return lhs_rank < rhs_rank;
 	}
 	return lhs.filename < rhs.filename;
 }
@@ -1414,7 +1427,7 @@ SpoolReconcileResult SpoolStore::reconcile() {
 		candidates.push_back(std::move(valid_entry));
 	}
 
-	std::sort(candidates.begin(), candidates.end(), entry_order_less);
+	std::sort(candidates.begin(), candidates.end(), candidate_priority_order_less);
 
 	// Deduplicate colliding sequence numbers or colliding valid 32-hex event IDs.
 	std::set<uint64_t> seen_sequences;
@@ -1473,7 +1486,7 @@ SpoolReconcileResult SpoolStore::reconcile() {
 		(void)filename;
 		result.recovered.push_back(entry);
 	}
-	std::sort(result.recovered.begin(), result.recovered.end(), entry_order_less);
+	std::sort(result.recovered.begin(), result.recovered.end(), replay_order_less);
 	result.status = core::Status::success();
 	return result;
 }
@@ -1730,7 +1743,7 @@ std::vector<SpoolEntry> SpoolStore::list_entries() const {
 		(void)filename;
 		out.push_back(entry);
 	}
-	std::sort(out.begin(), out.end(), entry_order_less);
+	std::sort(out.begin(), out.end(), replay_order_less);
 	return out;
 }
 
