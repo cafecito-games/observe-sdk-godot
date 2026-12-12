@@ -410,5 +410,51 @@ TEST_CASE("Android JNI bridge notifications update snapshot and invoke callbacks
 	REQUIRE(snapshot.discovered_artifacts.size() == 1U);
 	REQUIRE(seen_artifacts.size() == 1U);
 
+	int observer_calls = 0;
+	bool last_registered = false;
+	bool last_anr_active = false;
+	observe::platform::set_android_bridge_state_observer(
+		[&](const observe::platform::AndroidBridgeSnapshot &snap) {
+			++observer_calls;
+			last_registered = snap.bridge_registered;
+			last_anr_active = snap.anr_watchdog_active;
+		});
+	// ANR watchdog state remains fail-closed while bridge is not registered.
+	observe::platform::notify_android_anr_watchdog_state(true);
+	CHECK(observer_calls == 1);
+	CHECK_FALSE(last_anr_active);
+	CHECK_FALSE(get_android_bridge_snapshot().anr_watchdog_active);
+
+	observe::platform::notify_android_bridge_registration_for_tests(true);
+	CHECK(observer_calls == 2);
+	CHECK(last_registered);
+	CHECK(get_android_bridge_snapshot().bridge_registered);
+	CHECK_FALSE(get_android_bridge_snapshot().anr_watchdog_active);
+
+	observe::platform::notify_android_anr_watchdog_state(true);
+	CHECK(observer_calls == 3);
+	CHECK(last_anr_active);
+	CHECK(get_android_bridge_snapshot().anr_watchdog_active);
+
+	// Suspending the watchdog clears ANR availability while keeping bridge registered.
+	observe::platform::notify_android_anr_watchdog_state(false);
+	CHECK(observer_calls == 4);
+	CHECK_FALSE(last_anr_active);
+	CHECK(get_android_bridge_snapshot().bridge_registered);
+	CHECK_FALSE(get_android_bridge_snapshot().anr_watchdog_active);
+
+	// Re-arming ANR and unregistering bridge clears both bridge and ANR state.
+	observe::platform::notify_android_anr_watchdog_state(true);
+	CHECK(get_android_bridge_snapshot().anr_watchdog_active);
+
+	// Updating AndroidBridgeCallbacks must not clobber the bridge state observer.
+	set_android_bridge_callbacks(AndroidBridgeCallbacks{});
+	observe::platform::notify_android_bridge_registration_for_tests(false);
+	CHECK(observer_calls == 6);
+	CHECK_FALSE(last_registered);
+	CHECK_FALSE(last_anr_active);
+	CHECK_FALSE(get_android_bridge_snapshot().bridge_registered);
+	CHECK_FALSE(get_android_bridge_snapshot().anr_watchdog_active);
+
 	reset_android_bridge_state_for_tests();
 }

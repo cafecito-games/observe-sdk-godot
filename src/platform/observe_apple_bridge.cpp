@@ -1781,6 +1781,40 @@ template <typename FnPtr> FnPtr resolve_apple_cabi_symbol(const char *symbol_nam
 
 } // namespace
 
+AppleBridgeRuntimeStatus query_apple_bridge_runtime_status() {
+	AppleBridgeRuntimeStatus status{};
+#ifdef __APPLE__
+	using VersionFn = char *(*)();
+	using FreeFn = void (*)(char *);
+	using VerifyEmbeddingFn = int32_t (*)();
+	const auto version_fn = resolve_apple_cabi_symbol<VersionFn>("observe_apple_bridge_version");
+	const auto free_fn = resolve_apple_cabi_symbol<FreeFn>("observe_apple_free_string");
+	const auto verify_fn = resolve_apple_cabi_symbol<VerifyEmbeddingFn>(
+		"observe_apple_verify_single_swiftgodot_embedding");
+	if (version_fn == nullptr || free_fn == nullptr || verify_fn == nullptr) {
+		return status;
+	}
+	status.loaded = true;
+	if (verify_fn() != 1) {
+		status.diagnostic =
+			"ObserveApple bridge failed single SwiftGodot.framework embedding verification";
+		return status;
+	}
+	char *raw_version = version_fn();
+	if (raw_version == nullptr || raw_version[0] == '\0') {
+		if (raw_version != nullptr) {
+			free_fn(raw_version);
+		}
+		status.diagnostic = "ObserveApple bridge returned an empty bridge version";
+		return status;
+	}
+	status.bridge_version.assign(raw_version);
+	free_fn(raw_version);
+	status.valid = true;
+#endif
+	return status;
+}
+
 core::Status install_apple_crash_handler(const AppleCrashHandlerConfig &config) {
 	if (config.running_in_editor && !config.crash_capture_in_editor) {
 		return core::Status::failure(

@@ -35,6 +35,7 @@ func _initialize() -> void:
 
 func _run_all() -> void:
 	_test_classdb_reflection_and_no_sentry()
+	_test_uninitialized_capabilities_and_version()
 	_test_value_class_construction()
 	_test_invalid_initialization_fails_closed()
 	await _test_spool_directory_resolution_and_validation()
@@ -48,6 +49,7 @@ func _run_all() -> void:
 	await _test_async_operations_non_blocking()
 	await _test_automatic_background_signal_wakeup()
 	await _test_repeatable_shutdown()
+	await _test_runtime_capabilities_and_version_lifecycle()
 
 	if _failures.is_empty():
 		print("[PASS] Observe Godot API conformance suite passed (%d assertions)" % _checks)
@@ -117,6 +119,57 @@ func _test_classdb_reflection_and_no_sentry() -> void:
 	_assert_true(ProjectSettings.has_setting("observe/config/endpoint"), "Observe ProjectSetting registered")
 	_assert_eq(ObserveSDK.get_sdk_name(), "observe-godot", "SDK name matches observe-godot")
 	_assert_true(not ObserveSDK.get_sdk_version().is_empty(), "SDK version is non-empty")
+
+
+func _assert_capability_schema_and_host_facts(caps: Dictionary, label_prefix: String) -> void:
+	var expected_keys: Array[String] = [
+		"os_name",
+		"architecture",
+		"secure_random",
+		"atomic_fs",
+		"native_http",
+		"native_crash_capture",
+		"hang_or_anr_detection",
+		"metrickit",
+		"debug_image_enumeration",
+	]
+	_assert_eq(caps.size(), expected_keys.size(), label_prefix + ": exact 9 capability keys")
+	for key in expected_keys:
+		_assert_true(caps.has(key), label_prefix + ": has key " + key)
+	_assert_eq(typeof(caps["os_name"]), TYPE_STRING, label_prefix + ": os_name is String")
+	_assert_eq(typeof(caps["architecture"]), TYPE_STRING, label_prefix + ": architecture is String")
+	_assert_eq(typeof(caps["secure_random"]), TYPE_BOOL, label_prefix + ": secure_random is bool")
+	_assert_eq(typeof(caps["atomic_fs"]), TYPE_BOOL, label_prefix + ": atomic_fs is bool")
+	_assert_eq(typeof(caps["native_http"]), TYPE_BOOL, label_prefix + ": native_http is bool")
+	_assert_eq(typeof(caps["native_crash_capture"]), TYPE_BOOL, label_prefix + ": native_crash_capture is bool")
+	_assert_eq(typeof(caps["hang_or_anr_detection"]), TYPE_BOOL, label_prefix + ": hang_or_anr_detection is bool")
+	_assert_eq(typeof(caps["metrickit"]), TYPE_BOOL, label_prefix + ": metrickit is bool")
+	_assert_eq(typeof(caps["debug_image_enumeration"]), TYPE_BOOL, label_prefix + ": debug_image_enumeration is bool")
+	_assert_true(not str(caps["os_name"]).is_empty() and str(caps["os_name"]) != "unknown", label_prefix + ": host os_name populated")
+	_assert_true(not str(caps["architecture"]).is_empty() and str(caps["architecture"]) != "unknown", label_prefix + ": host architecture populated")
+	_assert_eq(bool(caps["secure_random"]), true, label_prefix + ": host secure_random is true")
+	_assert_eq(bool(caps["atomic_fs"]), true, label_prefix + ": host atomic_fs is true")
+
+
+func _assert_inactive_runtime_capabilities(label_prefix: String) -> void:
+	var caps := ObserveSDK.get_platform_capabilities()
+	var ver := ObserveSDK.get_version_info()
+	_assert_capability_schema_and_host_facts(caps, label_prefix)
+	_assert_eq(bool(caps["native_http"]), false, label_prefix + ": native_http is false")
+	_assert_eq(bool(caps["native_crash_capture"]), false, label_prefix + ": native_crash_capture is false")
+	_assert_eq(bool(caps["hang_or_anr_detection"]), false, label_prefix + ": hang_or_anr_detection is false")
+	_assert_eq(bool(caps["metrickit"]), false, label_prefix + ": metrickit is false")
+	_assert_eq(bool(caps["debug_image_enumeration"]), false, label_prefix + ": debug_image_enumeration is false")
+	_assert_eq(ver.get_platform_bridge(), "core", label_prefix + ": platform_bridge is core")
+	_assert_eq(ver.get_crash_backend(), "none", label_prefix + ": crash_backend is none")
+	_assert_true(not ver.get_version().is_empty(), label_prefix + ": version non-empty")
+	_assert_true(not ver.get_commit().is_empty(), label_prefix + ": commit non-empty")
+	_assert_true(not ver.get_build_variant().is_empty(), label_prefix + ": build_variant non-empty")
+
+
+func _test_uninitialized_capabilities_and_version() -> void:
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_UNINITIALIZED, "Starts in STATE_UNINITIALIZED")
+	_assert_inactive_runtime_capabilities("Uninitialized")
 
 
 func _verify_observe_sdk_enum_inventory() -> void:
@@ -1667,8 +1720,17 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 	# Version info, platform capabilities, delivery stats dictionary (all 19 counters)
 	var ver := ObserveSDK.get_version_info()
 	_assert_true(not ver.get_version().is_empty(), "VersionInfo.get_version is non-empty")
+	_assert_true(not ver.get_commit().is_empty(), "VersionInfo.get_commit is non-empty")
+	_assert_true(not ver.get_build_variant().is_empty(), "VersionInfo.get_build_variant is non-empty")
 	var caps := ObserveSDK.get_platform_capabilities()
-	_assert_true(caps.has("os_name") and caps.has("architecture"), "Platform capabilities dictionary populated")
+	_assert_capability_schema_and_host_facts(caps, "Running delivery")
+	_assert_eq(bool(caps["native_http"]), true, "Running delivery reports native_http == true")
+	_assert_eq(bool(caps["debug_image_enumeration"]), true, "Running delivery reports debug_image_enumeration == true")
+	if str(caps["os_name"]) == "linux":
+		_assert_eq(ver.get_platform_bridge(), "core", "Linux running delivery reports core platform_bridge")
+		_assert_eq(bool(caps["hang_or_anr_detection"]), false, "Linux running delivery reports hang_or_anr_detection == false")
+		_assert_eq(bool(caps["metrickit"]), false, "Linux running delivery reports metrickit == false")
+		_assert_eq(bool(caps["native_crash_capture"]), ver.get_crash_backend() != "none", "Linux crash capability and backend agree")
 	var stats := ObserveSDK.get_delivery_stats()
 	_assert_eq(stats.get_dropped_delivery_outcomes(), 0, "DeliveryStats.get_dropped_delivery_outcomes defaults to 0")
 	_assert_eq(stats.get_dropped_main_thread_events(), 0, "DeliveryStats.get_dropped_main_thread_events defaults to 0")
@@ -2076,3 +2138,124 @@ func _test_repeatable_shutdown() -> void:
 		_assert_eq(op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown #%d returns ERROR_OK" % i)
 	_assert_true(not ObserveSDK.is_initialized(), "SDK is not initialized after shutdown")
 	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_STOPPED, "Lifecycle state is STOPPED after shutdown")
+
+
+func _test_runtime_capabilities_and_version_lifecycle() -> void:
+	var baseline_ver := ObserveSDK.get_version_info()
+	_assert_inactive_runtime_capabilities("Stopped")
+
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	var spool_dir := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
+	var unusable_file := OS.get_environment("OBSERVE_TEST_UNUSABLE_FILE")
+
+	# 1. Disabled initialization keeps host facts and exposes no runtime providers.
+	var disabled_opts := ObserveOptions.new()
+	disabled_opts.enabled = false
+	_assert_eq(ObserveSDK.initialize(disabled_opts), ObserveSDK.ERROR_OK, "Capabilities disabled init returns ERROR_OK")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_DISABLED, "Capabilities disabled init enters STATE_DISABLED")
+	_assert_inactive_runtime_capabilities("Disabled")
+
+	# 2. Failed initialization keeps host facts and exposes no runtime providers.
+	var bad_opts := ObserveOptions.new()
+	bad_opts.enabled = true
+	bad_opts.endpoint = test_endpoint
+	bad_opts.project_id = "caps-fail-proj"
+	bad_opts.project_key = "caps-fail-key"
+	bad_opts.spool_directory = unusable_file
+	_assert_true(ObserveSDK.initialize(bad_opts) != ObserveSDK.ERROR_OK, "Capabilities unusable spool init fails closed")
+	_assert_inactive_runtime_capabilities("FailedInit")
+
+	# 3. Running with native_crash_capture_enabled = false alongside real HTTP delivery.
+	var no_crash_opts := ObserveOptions.new()
+	no_crash_opts.enabled = true
+	no_crash_opts.endpoint = test_endpoint
+	no_crash_opts.project_id = "ps-project"
+	no_crash_opts.project_key = "ps-key"
+	no_crash_opts.spool_directory = spool_dir.path_join("caps_no_crash")
+	no_crash_opts.auto_session_tracking = false
+	no_crash_opts.logger_enabled = false
+	no_crash_opts.attach_log = false
+	no_crash_opts.native_crash_capture_enabled = false
+	no_crash_opts.flush_interval_ms = 50
+	_assert_eq(ObserveSDK.initialize(no_crash_opts), ObserveSDK.ERROR_OK, "Capabilities crash-disabled init succeeds")
+
+	var caps_no_crash := ObserveSDK.get_platform_capabilities()
+	var ver_no_crash := ObserveSDK.get_version_info()
+	_assert_capability_schema_and_host_facts(caps_no_crash, "RunningCrashDisabled")
+	_assert_eq(bool(caps_no_crash["native_http"]), true, "RunningCrashDisabled: native_http is true")
+	_assert_eq(bool(caps_no_crash["debug_image_enumeration"]), true, "RunningCrashDisabled: debug_image_enumeration is true")
+	_assert_eq(bool(caps_no_crash["native_crash_capture"]), false, "RunningCrashDisabled: native_crash_capture is false")
+	_assert_eq(ver_no_crash.get_crash_backend(), "none", "RunningCrashDisabled: crash_backend is none")
+	_assert_eq(ver_no_crash.get_version(), baseline_ver.get_version(), "RunningCrashDisabled: version stable")
+	_assert_eq(ver_no_crash.get_commit(), baseline_ver.get_commit(), "RunningCrashDisabled: commit stable")
+	_assert_eq(ver_no_crash.get_build_variant(), baseline_ver.get_build_variant(), "RunningCrashDisabled: build_variant stable")
+
+	_assert_true(ObserveSDK.capture_message("caps live delivery (crash off)").is_accepted(), "RunningCrashDisabled: capture accepted")
+	var flush_no_crash: ObserveOperation = await _await_op(ObserveSDK.flush(3000))
+	_assert_eq(flush_no_crash.get_error_code(), ObserveSDK.ERROR_OK, "RunningCrashDisabled: live HTTP flush succeeded")
+	_assert_true(ObserveSDK.get_delivery_stats().get_acknowledged() >= 1, "RunningCrashDisabled: live HTTP delivery acknowledged")
+	await _await_op(ObserveSDK.shutdown(1000))
+	_assert_inactive_runtime_capabilities("StoppedAfterCrashDisabled")
+
+	# 4. Running with native_crash_capture_enabled = true alongside real HTTP delivery.
+	var with_crash_opts := ObserveOptions.new()
+	with_crash_opts.enabled = true
+	with_crash_opts.endpoint = test_endpoint
+	with_crash_opts.project_id = "ps-project"
+	with_crash_opts.project_key = "ps-key"
+	with_crash_opts.spool_directory = spool_dir.path_join("caps_with_crash")
+	with_crash_opts.auto_session_tracking = false
+	with_crash_opts.logger_enabled = false
+	with_crash_opts.attach_log = false
+	with_crash_opts.native_crash_capture_enabled = true
+	with_crash_opts.flush_interval_ms = 50
+	_assert_eq(ObserveSDK.initialize(with_crash_opts), ObserveSDK.ERROR_OK, "Capabilities crash-enabled init succeeds")
+
+	var caps_with_crash := ObserveSDK.get_platform_capabilities()
+	var ver_with_crash := ObserveSDK.get_version_info()
+	_assert_capability_schema_and_host_facts(caps_with_crash, "RunningCrashEnabled")
+	_assert_eq(bool(caps_with_crash["native_http"]), true, "RunningCrashEnabled: native_http is true")
+	_assert_eq(bool(caps_with_crash["debug_image_enumeration"]), true, "RunningCrashEnabled: debug_image_enumeration is true")
+	if str(caps_with_crash["os_name"]) == "linux":
+		_assert_eq(ver_with_crash.get_platform_bridge(), "core", "RunningCrashEnabled Linux: platform_bridge is core")
+		_assert_eq(bool(caps_with_crash["hang_or_anr_detection"]), false, "RunningCrashEnabled Linux: hang_or_anr_detection is false")
+		_assert_eq(bool(caps_with_crash["metrickit"]), false, "RunningCrashEnabled Linux: metrickit is false")
+		_assert_eq(bool(caps_with_crash["native_crash_capture"]), true, "RunningCrashEnabled Linux: native_crash_capture is true")
+		_assert_true(
+			ver_with_crash.get_crash_backend() == "posix_libunwind"
+			or ver_with_crash.get_crash_backend() == "posix_fp",
+			"RunningCrashEnabled Linux: crash_backend matches POSIX backend"
+		)
+	else:
+		_assert_eq(
+			bool(caps_with_crash["native_crash_capture"]),
+			ver_with_crash.get_crash_backend() != "none",
+			"RunningCrashEnabled: crash capability and backend agree"
+		)
+	_assert_true(ObserveSDK.capture_message("caps live delivery (crash on)").is_accepted(), "RunningCrashEnabled: capture accepted")
+	var flush_with_crash: ObserveOperation = await _await_op(ObserveSDK.flush(3000))
+	_assert_eq(flush_with_crash.get_error_code(), ObserveSDK.ERROR_OK, "RunningCrashEnabled: live HTTP flush succeeded")
+	await _await_op(ObserveSDK.shutdown(1000))
+	_assert_inactive_runtime_capabilities("StoppedAfterCrashEnabled")
+
+	# 5. Offline initialization still reports native_http == true (independent of reachability).
+	var offline_opts := ObserveOptions.new()
+	offline_opts.enabled = true
+	offline_opts.endpoint = "http://127.0.0.1:1"
+	offline_opts.project_id = "caps-offline-proj"
+	offline_opts.project_key = "caps-offline-key"
+	offline_opts.spool_directory = spool_dir.path_join("caps_offline")
+	offline_opts.auto_session_tracking = false
+	offline_opts.logger_enabled = false
+	offline_opts.attach_log = false
+	offline_opts.native_crash_capture_enabled = false
+	offline_opts.max_attempts = 1
+	offline_opts.attempt_timeout_ms = 200
+	offline_opts.flush_interval_ms = 60000
+	_assert_eq(ObserveSDK.initialize(offline_opts), ObserveSDK.ERROR_OK, "Capabilities offline init succeeds")
+	var caps_offline := ObserveSDK.get_platform_capabilities()
+	_assert_capability_schema_and_host_facts(caps_offline, "RunningOffline")
+	_assert_eq(bool(caps_offline["native_http"]), true, "RunningOffline: native_http is true while offline")
+	_assert_eq(bool(caps_offline["native_crash_capture"]), false, "RunningOffline: native_crash_capture is false")
+	await _await_op(ObserveSDK.shutdown(0))
+	_assert_inactive_runtime_capabilities("FinalStopped")

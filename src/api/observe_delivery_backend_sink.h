@@ -56,6 +56,14 @@ using BackendDiagnosticCallback =
 /// Callback invoked when a non-blocking backend flush finishes.
 using AsyncFlushCompletionCallback = std::function<void(core::Status)>;
 
+/// Runtime HTTP transport capabilities observed by a TelemetryBackendSink after start/stop.
+struct BackendTransportCapabilities {
+	bool native_http_active = false;
+	bool provided_by_platform_bridge = false;
+
+	[[nodiscard]] bool operator==(const BackendTransportCapabilities &) const = default;
+};
+
 /// Result of registering a non-blocking flush waiter on a TelemetryBackendSink.
 struct SinkAsyncFlushHandle {
 	uint64_t waiter_id = 0U;
@@ -147,6 +155,11 @@ public:
 	}
 	/// Returns a thread-safe snapshot of backend delivery counters.
 	[[nodiscard]] virtual DeliveryStatsSnapshot stats() const = 0;
+	/// Returns active runtime transport capabilities derived from the last start/shutdown result
+	/// without constructing additional adapters. Thread-safe.
+	[[nodiscard]] virtual BackendTransportCapabilities transport_capabilities() const {
+		return {};
+	}
 };
 
 /// Durable TelemetryBackendSink backed by transport::DeliveryEngine.
@@ -192,6 +205,7 @@ public:
 	void poll_outcomes() override;
 	[[nodiscard]] uint64_t poll_outcomes_with_overflow() override;
 	[[nodiscard]] DeliveryStatsSnapshot stats() const override;
+	[[nodiscard]] BackendTransportCapabilities transport_capabilities() const override;
 
 private:
 	[[nodiscard]] std::shared_ptr<transport::DeliveryEngine> current_engine() const;
@@ -202,6 +216,7 @@ private:
 	std::shared_ptr<transport::DeliveryEngine> engine_;
 	std::shared_ptr<transport::DeliveryEngine> shutting_down_engine_;
 	DeliveryStatsSnapshot last_stats_;
+	BackendTransportCapabilities active_transport_capabilities_;
 	core::Status last_shutdown_status_ = core::Status::success();
 	DeliveryOutcomeCallback callback_;
 	BackendDropCallback drop_callback_;

@@ -7,6 +7,7 @@
 #include "core/observe_config.h"
 #include "core/observe_lifecycle.h"
 #include "platform/observe_fs.h"
+#include "platform/observe_platform.h"
 #include "platform/observe_random.h"
 
 #include <algorithm>
@@ -526,7 +527,7 @@ void test_lifecycle_state_machine() {
 	EXPECT_TRUE(!version.build_variant.empty());
 	EXPECT_TRUE(version.platform_bridge == "core");
 
-	const PlatformCapabilities caps = manager.platform_capabilities();
+	const observe::core::PlatformCapabilities caps = manager.platform_capabilities();
 	EXPECT_TRUE(!caps.os_name.empty());
 	EXPECT_TRUE(caps.os_name != "unknown");
 	EXPECT_TRUE(!caps.architecture.empty());
@@ -864,6 +865,582 @@ void test_validate_contained_path() {
 	EXPECT_TRUE(validate_contained_path({}, roots, canonical_out).code == ErrorCode::PathRejected);
 }
 
+HostPlatformFacts make_linux_host_facts() {
+	return HostPlatformFacts{
+		.os_name = "linux",
+		.architecture = "x86_64",
+		.secure_random = true,
+		.atomic_fs = true,
+		.native_http_supported = true,
+		.native_crash_supported = true,
+		.hang_or_anr_supported = false,
+		.metrickit_supported = false,
+		.debug_image_enumeration_supported = true,
+		.apple_bridge_supported = false,
+		.android_bridge_supported = false,
+	};
+}
+
+HostPlatformFacts make_apple_host_facts(std::string_view os_name) {
+	return HostPlatformFacts{
+		.os_name = os_name,
+		.architecture = "arm64",
+		.secure_random = true,
+		.atomic_fs = true,
+		.native_http_supported = true,
+		.native_crash_supported = true,
+		.hang_or_anr_supported = true,
+		.metrickit_supported = true,
+		.debug_image_enumeration_supported = true,
+		.apple_bridge_supported = true,
+		.android_bridge_supported = false,
+	};
+}
+
+HostPlatformFacts make_android_host_facts() {
+	return HostPlatformFacts{
+		.os_name = "android",
+		.architecture = "arm64",
+		.secure_random = true,
+		.atomic_fs = true,
+		.native_http_supported = true,
+		.native_crash_supported = true,
+		.hang_or_anr_supported = true,
+		.metrickit_supported = false,
+		.debug_image_enumeration_supported = true,
+		.apple_bridge_supported = false,
+		.android_bridge_supported = true,
+	};
+}
+
+HostPlatformFacts make_unknown_host_facts() {
+	return HostPlatformFacts{
+		.os_name = "unknown",
+		.architecture = "unknown",
+		.secure_random = false,
+		.atomic_fs = false,
+		.native_http_supported = false,
+		.native_crash_supported = false,
+		.hang_or_anr_supported = false,
+		.metrickit_supported = false,
+		.debug_image_enumeration_supported = false,
+		.apple_bridge_supported = false,
+		.android_bridge_supported = false,
+	};
+}
+
+void assert_snapshot_agreement(const LifecycleManager &manager) {
+	const RuntimeCapabilitySnapshot snap = manager.capability_snapshot();
+	const VersionInfo version = manager.version_info();
+	const observe::core::PlatformCapabilities caps = manager.platform_capabilities();
+	const observe::platform::PlatformCapabilities host_query = query_host_capabilities();
+
+	EXPECT_TRUE(snap.version_info == version);
+	EXPECT_TRUE(snap.capabilities == caps);
+	EXPECT_TRUE(host_query.platform_name == snap.host_os_name);
+	EXPECT_TRUE(host_query.architecture == snap.host_architecture);
+	EXPECT_TRUE(host_query.has_native_bridge == snap.has_native_bridge);
+	EXPECT_TRUE(host_query.has_crash_backend == snap.has_crash_backend);
+	EXPECT_TRUE(snap.has_native_bridge == (version.platform_bridge != "core"));
+	EXPECT_TRUE(snap.has_crash_backend ==
+				(caps.native_crash_capture && version.crash_backend != "none"));
+	EXPECT_TRUE(caps.native_crash_capture == (version.crash_backend != "none"));
+}
+
+HttpProviderRegistration make_http_reg(bool active, bool provided_by_bridge = false) {
+	HttpProviderRegistration reg{};
+	reg.active = active;
+	reg.provided_by_bridge = provided_by_bridge;
+	return reg;
+}
+
+CrashProviderRegistration make_crash_reg(bool active, std::string backend_id = {},
+										 bool hang_or_anr_active = false,
+										 bool metrickit_active = false) {
+	CrashProviderRegistration reg{};
+	reg.active = active;
+	reg.backend_id = std::move(backend_id);
+	reg.hang_or_anr_active = hang_or_anr_active;
+	reg.metrickit_active = metrickit_active;
+	return reg;
+}
+
+DebugImageProviderRegistration make_debug_images_reg(bool active) {
+	DebugImageProviderRegistration reg{};
+	reg.active = active;
+	return reg;
+}
+
+PlatformBridgeRegistration make_bridge_reg(bool attached, std::string bridge_id = {},
+										   bool supports_native_http = false,
+										   bool hang_or_anr_active = false,
+										   bool metrickit_active = false,
+										   bool debug_image_enumeration_active = false,
+										   std::string invalid_evidence_reason = {}) {
+	PlatformBridgeRegistration reg{};
+	reg.attached = attached;
+	reg.bridge_id = std::move(bridge_id);
+	reg.supports_native_http = supports_native_http;
+	reg.hang_or_anr_active = hang_or_anr_active;
+	reg.metrickit_active = metrickit_active;
+	reg.debug_image_enumeration_active = debug_image_enumeration_active;
+	reg.invalid_evidence_reason = std::move(invalid_evidence_reason);
+	return reg;
+}
+
+void test_capability_registry_table_driven_providers() {
+	struct ProviderMatrixCase {
+		std::string name;
+		HostPlatformFacts host;
+		HttpProviderRegistration http;
+		CrashProviderRegistration crash;
+		DebugImageProviderRegistration debug_images;
+		PlatformBridgeRegistration bridge;
+		bool expect_native_http = false;
+		bool expect_native_crash = false;
+		bool expect_hang_or_anr = false;
+		bool expect_metrickit = false;
+		bool expect_debug_images = false;
+		std::string expect_bridge = "core";
+		std::string expect_crash_backend = "none";
+		bool expect_diagnostic = false;
+	};
+
+	const std::vector<ProviderMatrixCase> cases = {
+		{
+			.name = "linux core-only with http and debug images, crash disabled",
+			.host = make_linux_host_facts(),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(false),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(false),
+			.expect_native_http = true,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = false,
+		},
+		{
+			.name = "linux core-only with posix_libunwind crash active",
+			.host = make_linux_host_facts(),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(true, "posix_libunwind"),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(false),
+			.expect_native_http = true,
+			.expect_native_crash = true,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "core",
+			.expect_crash_backend = "posix_libunwind",
+			.expect_diagnostic = false,
+		},
+		{
+			.name = "linux rejects unsupported apple bridge, metrickit, and kscrash claims",
+			.host = make_linux_host_facts(),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(true, "kscrash", true, true),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(true, "apple_swift", false, true, true),
+			.expect_native_http = true,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = true,
+		},
+		{
+			.name = "macos core-only without ObserveApple bridge keeps bridge core",
+			.host = make_apple_host_facts("macos"),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(false),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(false),
+			.expect_native_http = true,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = false,
+		},
+		{
+			.name = "ios with apple_swift bridge and kscrash watchdog active (metrickit off)",
+			.host = make_apple_host_facts("ios"),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(true, "kscrash", true, false),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(true, "apple_swift", false, false, false, true),
+			.expect_native_http = true,
+			.expect_native_crash = true,
+			.expect_hang_or_anr = true,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "apple_swift",
+			.expect_crash_backend = "kscrash",
+			.expect_diagnostic = false,
+		},
+		{
+			.name = "android with android_jni bridge, ANR, and android_posix crash active",
+			.host = make_android_host_facts(),
+			.http = make_http_reg(true, true),
+			.crash = make_crash_reg(true, "android_posix"),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(true, "android_jni", true, true),
+			.expect_native_http = true,
+			.expect_native_crash = true,
+			.expect_hang_or_anr = true,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "android_jni",
+			.expect_crash_backend = "android_posix",
+			.expect_diagnostic = false,
+		},
+		{
+			.name = "android bridge absent clears bridge-backed http and rejects metrickit",
+			.host = make_android_host_facts(),
+			.http = make_http_reg(true, true),
+			.crash = make_crash_reg(true, "android_posix", false, true),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(false),
+			.expect_native_http = false,
+			.expect_native_crash = true,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "core",
+			.expect_crash_backend = "android_posix",
+			.expect_diagnostic = true,
+		},
+		{
+			.name = "conflicting crash evidence (active without backend_id) fails closed",
+			.host = make_linux_host_facts(),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(true, ""),
+			.debug_images = make_debug_images_reg(false),
+			.bridge = make_bridge_reg(false),
+			.expect_native_http = true,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = false,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = true,
+		},
+		{
+			.name = "conflicting inactive crash carrying backend_id fails closed",
+			.host = make_linux_host_facts(),
+			.http = make_http_reg(false),
+			.crash = make_crash_reg(false, "posix_libunwind"),
+			.debug_images = make_debug_images_reg(false),
+			.bridge = make_bridge_reg(false),
+			.expect_native_http = false,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = false,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = true,
+		},
+		{
+			.name = "invalid bridge evidence reason fails closed with diagnostic",
+			.host = make_apple_host_facts("macos"),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(false),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(true, "apple_swift", false, false, false, false,
+									  "duplicate SwiftGodot embedding"),
+			.expect_native_http = true,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = true,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = true,
+		},
+		{
+			.name = "unknown host rejects all optional runtime providers fail-closed",
+			.host = make_unknown_host_facts(),
+			.http = make_http_reg(true),
+			.crash = make_crash_reg(true, "custom_crash"),
+			.debug_images = make_debug_images_reg(true),
+			.bridge = make_bridge_reg(true, "apple_swift"),
+			.expect_native_http = false,
+			.expect_native_crash = false,
+			.expect_hang_or_anr = false,
+			.expect_metrickit = false,
+			.expect_debug_images = false,
+			.expect_bridge = "core",
+			.expect_crash_backend = "none",
+			.expect_diagnostic = true,
+		},
+	};
+
+	const VersionInfo base_build = default_version_info();
+	const ObserveConfig valid_cfg = make_valid_config();
+
+	for (const ProviderMatrixCase &tc : cases) {
+		CAPTURE(tc.name);
+		std::vector<std::string> diagnostics;
+		LifecycleManager manager(
+			tc.host, base_build, [&](SeverityLevel level, std::string message) {
+				CHECK(level == SeverityLevel::Warning);
+				CHECK(message.size() <= CapabilityRegistry::kMaxDiagnosticLength);
+				diagnostics.push_back(std::move(message));
+			});
+		ScopedActiveCapabilityRegistry active_binding(manager.capability_registry());
+
+		// Before init: host facts retained, all optional providers false.
+		assert_snapshot_agreement(manager);
+		{
+			const observe::core::PlatformCapabilities pre = manager.platform_capabilities();
+			CHECK(pre.os_name == tc.host.os_name);
+			CHECK(pre.architecture == tc.host.architecture);
+			CHECK(pre.secure_random == tc.host.secure_random);
+			CHECK(pre.atomic_fs == tc.host.atomic_fs);
+			CHECK_FALSE(pre.native_http);
+			CHECK_FALSE(pre.native_crash_capture);
+			CHECK_FALSE(pre.hang_or_anr_detection);
+			CHECK_FALSE(pre.metrickit);
+			CHECK_FALSE(pre.debug_image_enumeration);
+		}
+
+		// Stage providers during Initializing (not exposed until Running).
+		REQUIRE(manager.begin_initialize(valid_cfg).ok());
+		const uint64_t gen = manager.generation();
+		CHECK(gen == 1U);
+		CHECK(manager.capability_registry().update_providers(gen, tc.http, tc.crash,
+															 tc.debug_images, tc.bridge));
+		CHECK_FALSE(manager.platform_capabilities().native_http);
+		CHECK_FALSE(manager.platform_capabilities().native_crash_capture);
+
+		// Complete init -> Running publishes validated snapshot atomically.
+		REQUIRE(manager.complete_initialize().ok());
+		assert_snapshot_agreement(manager);
+
+		const observe::core::PlatformCapabilities caps = manager.platform_capabilities();
+		const VersionInfo ver = manager.version_info();
+		CHECK(caps.os_name == tc.host.os_name);
+		CHECK(caps.architecture == tc.host.architecture);
+		CHECK(caps.secure_random == tc.host.secure_random);
+		CHECK(caps.atomic_fs == tc.host.atomic_fs);
+		CHECK(caps.native_http == tc.expect_native_http);
+		CHECK(caps.native_crash_capture == tc.expect_native_crash);
+		CHECK(caps.hang_or_anr_detection == tc.expect_hang_or_anr);
+		CHECK(caps.metrickit == tc.expect_metrickit);
+		CHECK(caps.debug_image_enumeration == tc.expect_debug_images);
+		CHECK(ver.platform_bridge == tc.expect_bridge);
+		CHECK(ver.crash_backend == tc.expect_crash_backend);
+		CHECK(ver.version == base_build.version);
+		CHECK(ver.commit == base_build.commit);
+		CHECK(ver.build_variant == base_build.build_variant);
+		CHECK(diagnostics.empty() == !tc.expect_diagnostic);
+
+		// Repeat registration is idempotent and does not emit duplicate diagnostics.
+		const std::size_t diag_count_before = diagnostics.size();
+		CHECK(manager.capability_registry().update_providers(gen, tc.http, tc.crash,
+															 tc.debug_images, tc.bridge));
+		CHECK(diagnostics.size() == diag_count_before);
+
+		// Shutdown clears all active providers while retaining host facts and build metadata.
+		REQUIRE(manager.shutdown().ok());
+		assert_snapshot_agreement(manager);
+		const observe::core::PlatformCapabilities stopped = manager.platform_capabilities();
+		const VersionInfo stopped_ver = manager.version_info();
+		CHECK(stopped.os_name == tc.host.os_name);
+		CHECK(stopped.architecture == tc.host.architecture);
+		CHECK(stopped.secure_random == tc.host.secure_random);
+		CHECK(stopped.atomic_fs == tc.host.atomic_fs);
+		CHECK_FALSE(stopped.native_http);
+		CHECK_FALSE(stopped.native_crash_capture);
+		CHECK_FALSE(stopped.hang_or_anr_detection);
+		CHECK_FALSE(stopped.metrickit);
+		CHECK_FALSE(stopped.debug_image_enumeration);
+		CHECK(stopped_ver.platform_bridge == "core");
+		CHECK(stopped_ver.crash_backend == "none");
+		CHECK(stopped_ver.version == base_build.version);
+		CHECK(stopped_ver.commit == base_build.commit);
+		CHECK(stopped_ver.build_variant == base_build.build_variant);
+	}
+}
+
+void test_capability_registry_transitions_and_stale_generations() {
+	std::vector<std::string> diagnostics;
+	LifecycleManager manager(
+		make_apple_host_facts("ios"), default_version_info(),
+		[&](SeverityLevel, std::string message) { diagnostics.push_back(std::move(message)); });
+	ScopedActiveCapabilityRegistry active_binding(manager.capability_registry());
+	const ObserveConfig valid_cfg = make_valid_config();
+
+	// Zero generation updates are rejected before initialization.
+	CHECK_FALSE(manager.capability_registry().update_http_provider(0U, make_http_reg(true)));
+	CHECK_FALSE(
+		manager.capability_registry().update_crash_provider(1U, make_crash_reg(true, "kscrash")));
+
+	// Disabled init retains host facts and exposes no providers.
+	ObserveConfig disabled_cfg = valid_cfg;
+	disabled_cfg.enabled = false;
+	REQUIRE(manager.begin_initialize(disabled_cfg).ok());
+	assert_snapshot_agreement(manager);
+	CHECK(manager.platform_capabilities().secure_random);
+	CHECK_FALSE(manager.platform_capabilities().native_http);
+
+	// Failed init clears staged providers and ignores stale callbacks for the failed generation.
+	REQUIRE(manager.begin_initialize(valid_cfg).ok());
+	const uint64_t failed_gen = manager.generation();
+	CHECK(manager.capability_registry().update_http_provider(failed_gen, make_http_reg(true)));
+	REQUIRE(manager.fail_initialize().ok());
+	assert_snapshot_agreement(manager);
+	CHECK_FALSE(manager.platform_capabilities().native_http);
+	CHECK_FALSE(manager.capability_registry().update_crash_provider(
+		failed_gen, make_crash_reg(true, "kscrash")));
+
+	// Generation 2: attach, replace, remove providers dynamically while running.
+	REQUIRE(manager.begin_initialize(valid_cfg).ok());
+	const uint64_t gen2 = manager.generation();
+	CHECK(gen2 > failed_gen);
+	CHECK(manager.capability_registry().update_providers(gen2, make_http_reg(true), std::nullopt,
+														 make_debug_images_reg(true),
+														 make_bridge_reg(true, "apple_swift")));
+	REQUIRE(manager.complete_initialize().ok());
+	assert_snapshot_agreement(manager);
+	CHECK(manager.platform_capabilities().native_http);
+	CHECK(manager.version_info().platform_bridge == "apple_swift");
+	CHECK_FALSE(manager.platform_capabilities().native_crash_capture);
+	CHECK(manager.version_info().crash_backend == "none");
+
+	// Attach crash provider with watchdog hang tracking.
+	CHECK(manager.capability_registry().update_crash_provider(
+		gen2, make_crash_reg(true, "kscrash", true, false)));
+	assert_snapshot_agreement(manager);
+	CHECK(manager.platform_capabilities().native_crash_capture);
+	CHECK(manager.platform_capabilities().hang_or_anr_detection);
+	CHECK(manager.version_info().crash_backend == "kscrash");
+
+	// Replace crash provider (clears hang tracking, updates backend identity atomically).
+	CHECK(manager.capability_registry().update_crash_provider(
+		gen2, make_crash_reg(true, "custom_apple_crash", false, false)));
+	assert_snapshot_agreement(manager);
+	CHECK(manager.platform_capabilities().native_crash_capture);
+	CHECK_FALSE(manager.platform_capabilities().hang_or_anr_detection);
+	CHECK(manager.version_info().crash_backend == "custom_apple_crash");
+
+	// Remove crash provider and bridge provider.
+	CHECK(manager.capability_registry().update_crash_provider(gen2, make_crash_reg(false)));
+	CHECK(manager.capability_registry().update_platform_bridge(gen2, make_bridge_reg(false)));
+	assert_snapshot_agreement(manager);
+	CHECK_FALSE(manager.platform_capabilities().native_crash_capture);
+	CHECK(manager.version_info().crash_backend == "none");
+	CHECK(manager.version_info().platform_bridge == "core");
+
+	// Stale generation from failed_gen still ignored.
+	CHECK_FALSE(manager.capability_registry().update_crash_provider(
+		failed_gen, make_crash_reg(true, "kscrash")));
+	CHECK_FALSE(manager.platform_capabilities().native_crash_capture);
+
+	// Shutdown clears active providers; stale gen2 callback cannot repopulate stopped runtime.
+	REQUIRE(manager.begin_shutdown().ok());
+	assert_snapshot_agreement(manager);
+	CHECK_FALSE(manager.platform_capabilities().native_http);
+	CHECK_FALSE(
+		manager.capability_registry().update_crash_provider(gen2, make_crash_reg(true, "kscrash")));
+	REQUIRE(manager.complete_shutdown().ok());
+	assert_snapshot_agreement(manager);
+	CHECK_FALSE(manager.capability_registry().update_http_provider(gen2, make_http_reg(true)));
+
+	// Reinit creates gen3; stale gen2 callbacks cannot mutate gen3.
+	REQUIRE(manager.begin_initialize(valid_cfg).ok());
+	const uint64_t gen3 = manager.generation();
+	CHECK(gen3 > gen2);
+	REQUIRE(manager.complete_initialize().ok());
+	CHECK_FALSE(manager.capability_registry().update_http_provider(gen2, make_http_reg(true)));
+	CHECK_FALSE(manager.platform_capabilities().native_http);
+	CHECK(manager.capability_registry().update_http_provider(gen3, make_http_reg(true)));
+	CHECK(manager.platform_capabilities().native_http);
+	REQUIRE(manager.shutdown().ok());
+	CHECK(diagnostics.empty());
+}
+
+void test_capability_registry_concurrent_snapshot_consistency() {
+	LifecycleManager manager(make_apple_host_facts("macos"), default_version_info());
+	ScopedActiveCapabilityRegistry active_binding(manager.capability_registry());
+	const ObserveConfig valid_cfg = make_valid_config();
+
+	std::atomic<bool> stop{false};
+	std::atomic<uint64_t> reads{0U};
+	std::atomic<bool> invariant_violated{false};
+
+	std::vector<std::thread> readers;
+	readers.reserve(4U);
+	for (int idx = 0; idx < 4; ++idx) {
+		readers.emplace_back([&]() {
+			while (!stop.load(std::memory_order_acquire)) {
+				const RuntimeCapabilitySnapshot snap = manager.capability_snapshot();
+				const bool bridge_consistent =
+					(snap.has_native_bridge == (snap.version_info.platform_bridge != "core"));
+				const bool crash_consistent =
+					(snap.has_crash_backend == snap.capabilities.native_crash_capture) &&
+					(snap.capabilities.native_crash_capture ==
+					 (snap.version_info.crash_backend != "none"));
+				const bool inactive_consistent =
+					(snap.lifecycle_state == LifecycleState::Running) ||
+					(!snap.capabilities.native_http && !snap.capabilities.native_crash_capture &&
+					 !snap.capabilities.hang_or_anr_detection && !snap.capabilities.metrickit &&
+					 !snap.capabilities.debug_image_enumeration &&
+					 snap.version_info.platform_bridge == "core" &&
+					 snap.version_info.crash_backend == "none");
+				const bool host_facts_ok = (snap.capabilities.os_name == "macos") &&
+										   (snap.capabilities.architecture == "arm64") &&
+										   snap.capabilities.secure_random &&
+										   snap.capabilities.atomic_fs;
+				if (!bridge_consistent || !crash_consistent || !inactive_consistent ||
+					!host_facts_ok) {
+					invariant_violated.store(true, std::memory_order_release);
+				}
+				const observe::platform::PlatformCapabilities host_caps = query_host_capabilities();
+				if (host_caps.platform_name != "macos" || host_caps.architecture != "arm64") {
+					invariant_violated.store(true, std::memory_order_release);
+				}
+				reads.fetch_add(1U, std::memory_order_relaxed);
+			}
+		});
+	}
+
+	for (int cycle = 0; cycle < 40; ++cycle) {
+		REQUIRE(manager.begin_initialize(valid_cfg).ok());
+		const uint64_t gen = manager.generation();
+		(void)manager.capability_registry().update_providers(gen, make_http_reg(true), std::nullopt,
+															 make_debug_images_reg(true),
+															 make_bridge_reg(true, "apple_swift"));
+		REQUIRE(manager.complete_initialize().ok());
+		(void)manager.capability_registry().update_crash_provider(
+			gen, make_crash_reg(true, "kscrash", true, false));
+		(void)manager.capability_registry().update_crash_provider(gen, make_crash_reg(false));
+		REQUIRE(manager.shutdown().ok());
+		// Simulate late stale callback from previous generation.
+		(void)manager.capability_registry().update_crash_provider(gen,
+																  make_crash_reg(true, "kscrash"));
+	}
+
+	stop.store(true, std::memory_order_release);
+	for (std::thread &reader : readers) {
+		reader.join();
+	}
+
+	CHECK(reads.load(std::memory_order_acquire) > 0U);
+	CHECK_FALSE(invariant_violated.load(std::memory_order_acquire));
+}
+
 } // namespace
 
 TEST_CASE("ObserveConfig defaults match architecture contract") {
@@ -889,6 +1466,15 @@ TEST_CASE("Lifecycle state machine transitions and idempotent shutdown") {
 }
 TEST_CASE("Lifecycle concurrent transitions are race-free") {
 	test_lifecycle_concurrency();
+}
+TEST_CASE("CapabilityRegistry table-driven fake providers enforce host and fail-closed rules") {
+	test_capability_registry_table_driven_providers();
+}
+TEST_CASE("CapabilityRegistry lifecycle transitions, replacement, and stale generation rejection") {
+	test_capability_registry_transitions_and_stale_generations();
+}
+TEST_CASE("CapabilityRegistry concurrent snapshot reads are complete and race-free") {
+	test_capability_registry_concurrent_snapshot_consistency();
 }
 TEST_CASE("OS CSPRNG produces non-trivial random bytes") {
 	test_csprng();

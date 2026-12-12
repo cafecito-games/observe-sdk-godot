@@ -152,8 +152,24 @@ struct AppleMetricKitParseOptions {
 /// without subtracting 1 (Observe symbolication handles non-leaf adjustment server-side).
 [[nodiscard]] std::string format_apple_instruction_address(uint64_t address);
 
+/// Result of probing whether the optional `ObserveApple` Swift C ABI bridge is dynamically
+/// loaded and valid in the current process (distinct from static compile-time support metadata).
+struct AppleBridgeRuntimeStatus {
+	bool loaded = false;
+	bool valid = false;
+	std::string bridge_version;
+	std::string diagnostic;
+
+	[[nodiscard]] bool operator==(const AppleBridgeRuntimeStatus &) const = default;
+};
+
 /// Returns static capability flags for the Apple platform bridge on the current compilation target.
 [[nodiscard]] AppleBridgeCapabilities query_apple_bridge_capabilities() noexcept;
+
+/// Probes whether the optional `ObserveApple` Swift C ABI bridge is dynamically loaded and
+/// satisfies single `SwiftGodot.framework` embedding validation. Does not install crash handlers
+/// or construct HTTP adapters. Always returns `loaded = false` on non-Apple targets.
+[[nodiscard]] AppleBridgeRuntimeStatus query_apple_bridge_runtime_status();
 
 /// Collects Apple host OS, architecture, hardware memory/CPU, process ID, and debugger state.
 /// On non-Apple hosts, returns a struct with `available == false`. Thread-safe.

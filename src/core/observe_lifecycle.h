@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/observe_capabilities.h"
 #include "core/observe_config.h"
 #include "core/observe_error.h"
 
@@ -14,72 +15,19 @@
 
 namespace observe::core {
 
-/// Runtime lifecycle state of the Observe SDK state machine.
-enum class LifecycleState : int32_t {
-	Uninitialized = 0,
-	Disabled = 1,
-	Initializing = 2,
-	Running = 3,
-	ShuttingDown = 4,
-	Stopped = 5,
-};
-
-/// Returns the stable snake_case name for `state`.
-[[nodiscard]] constexpr std::string_view lifecycle_state_name(LifecycleState state) noexcept {
-	switch (state) {
-	case LifecycleState::Uninitialized:
-		return "uninitialized";
-	case LifecycleState::Disabled:
-		return "disabled";
-	case LifecycleState::Initializing:
-		return "initializing";
-	case LifecycleState::Running:
-		return "running";
-	case LifecycleState::ShuttingDown:
-		return "shutting_down";
-	case LifecycleState::Stopped:
-		return "stopped";
-	}
-	return "unknown";
-}
-
-/// Build, commit, platform bridge, and crash backend metadata for the loaded SDK.
-struct VersionInfo {
-	std::string version;
-	std::string commit;
-	std::string build_variant;
-	std::string platform_bridge;
-	std::string crash_backend;
-
-	[[nodiscard]] bool operator==(const VersionInfo &) const = default;
-};
-
-/// Runtime capability flags reported for the current host OS and architecture.
-struct PlatformCapabilities {
-	std::string os_name;
-	std::string architecture;
-	bool secure_random = false;
-	bool atomic_fs = false;
-	bool native_http = false;
-	bool native_crash_capture = false;
-	bool hang_or_anr_detection = false;
-	bool metrickit = false;
-	bool debug_image_enumeration = false;
-
-	[[nodiscard]] bool operator==(const PlatformCapabilities &) const = default;
-};
-
-/// Returns compile-time default VersionInfo metadata before platform bridge registration.
-[[nodiscard]] VersionInfo default_version_info();
-/// Detects baseline host platform capabilities available on the current OS/architecture.
-[[nodiscard]] PlatformCapabilities detect_platform_capabilities();
-
-/// Thread-safe SDK lifecycle state machine.
+/// Thread-safe SDK lifecycle state machine backed by a single generation-gated CapabilityRegistry.
 /// Fails closed on invalid configuration so initialization never enters Running with bad state.
 /// Supports repeatable idempotent shutdown and safe re-initialization after Stopped or Disabled.
+///
+/// Lock ordering:
+/// - `mutex_` may acquire `CapabilityRegistry::mutex_` internally.
+/// - Diagnostic callbacks from `CapabilityRegistry` are never invoked while holding `mutex_`.
 class LifecycleManager {
 public:
-	LifecycleManager();
+	explicit LifecycleManager(
+		platform::HostPlatformFacts host_facts = platform::detect_host_platform_facts(),
+		VersionInfo base_version_info = default_version_info(),
+		CapabilityRegistry::DiagnosticCallback diagnostic_callback = {});
 	~LifecycleManager() = default;
 
 	LifecycleManager(const LifecycleManager &) = delete;
@@ -89,27 +37,32 @@ public:
 
 	/// Validates `config` and transitions from Uninitialized, Disabled, or Stopped into
 	/// Initializing (when enabled) or Disabled (when disabled). Copies `config` internally.
+	/// Advances the monotonic lifecycle generation when entering Initializing and resets active
+	/// providers when transitioning to Disabled.
 	/// Returns an error without mutating state if validation fails or if already active.
 	[[nodiscard]] Status begin_initialize(const ObserveConfig &config);
 
-	/// Completes an in-progress initialization, transitioning Initializing -> Running.
+	/// Completes an in-progress initialization, transitioning Initializing -> Running and
+	/// atomically publishing the capability snapshot for the current generation.
 	[[nodiscard]] Status complete_initialize();
 
-	/// Aborts an in-progress initialization, clearing pending configuration and restoring the
-	/// prior non-running state so the SDK never enters Running after a failed startup.
+	/// Aborts an in-progress initialization, clearing pending configuration, resetting staged
+	/// runtime providers, and restoring the prior non-running state so the SDK never enters
+	/// Running after a failed startup.
 	[[nodiscard]] Status fail_initialize();
 
-	/// Begins shutdown. Transitions Running or Initializing -> ShuttingDown; idempotent when
-	/// already ShuttingDown, Stopped, Disabled, or Uninitialized.
+	/// Begins shutdown. Transitions Running or Initializing -> ShuttingDown and clears active
+	/// runtime providers; idempotent when already ShuttingDown, Stopped, Disabled, or
+	/// Uninitialized.
 	[[nodiscard]] Status begin_shutdown();
 
-	/// Completes shutdown. Transitions ShuttingDown -> Stopped and clears active configuration.
-	/// Idempotent when already Stopped, Disabled, or Uninitialized. Fails if called while Running
-	/// or Initializing without first calling begin_shutdown().
+	/// Completes shutdown. Transitions ShuttingDown -> Stopped, clears active configuration and
+	/// runtime providers. Idempotent when already Stopped, Disabled, or Uninitialized. Fails if
+	/// called while Running or Initializing without first calling begin_shutdown().
 	[[nodiscard]] Status complete_shutdown();
 
-	/// Atomically shuts down from any active state into Stopped and clears active configuration.
-	/// Idempotent when already Stopped, Disabled, or Uninitialized.
+	/// Atomically shuts down from any active state into Stopped and clears active configuration
+	/// and runtime providers. Idempotent when already Stopped, Disabled, or Uninitialized.
 	[[nodiscard]] Status shutdown();
 
 	/// Returns true only while the SDK is in LifecycleState::Running.
@@ -118,27 +71,41 @@ public:
 	/// Returns the current lifecycle state.
 	[[nodiscard]] LifecycleState state() const;
 
+	/// Returns the current monotonic lifecycle generation (0 before the first enabled
+	/// initialization). Thread-safe.
+	[[nodiscard]] uint64_t generation() const;
+
 	/// Returns a thread-safe snapshot copy of the active configuration while Initializing, Running,
 	/// or ShuttingDown, and std::nullopt otherwise.
 	[[nodiscard]] std::optional<ObserveConfig> active_config() const;
 
-	/// Returns a thread-safe copy of the current SDK version metadata.
-	[[nodiscard]] VersionInfo version_info() const;
-	/// Updates the reported SDK version/bridge/crash-backend metadata. Thread-safe.
-	void set_version_info(VersionInfo info);
+	/// Returns an atomic immutable snapshot combining host facts, active providers, VersionInfo,
+	/// and PlatformCapabilities for one generation. Thread-safe.
+	[[nodiscard]] RuntimeCapabilitySnapshot capability_snapshot() const;
 
-	/// Returns a thread-safe copy of detected platform capabilities.
+	/// Returns a thread-safe copy of the current SDK version metadata derived from the unified
+	/// capability registry.
+	[[nodiscard]] VersionInfo version_info() const;
+
+	/// Returns a thread-safe copy of runtime platform capabilities derived from the unified
+	/// capability registry.
 	[[nodiscard]] PlatformCapabilities platform_capabilities() const;
-	/// Updates the reported platform capability flags. Thread-safe.
-	void set_platform_capabilities(PlatformCapabilities capabilities);
+
+	/// Returns the owned single-source-of-truth capability registry.
+	[[nodiscard]] CapabilityRegistry &capability_registry() noexcept {
+		return capability_registry_;
+	}
+	[[nodiscard]] const CapabilityRegistry &capability_registry() const noexcept {
+		return capability_registry_;
+	}
 
 private:
 	mutable std::mutex mutex_;
 	LifecycleState state_ = LifecycleState::Uninitialized;
 	LifecycleState prior_non_running_state_ = LifecycleState::Uninitialized;
+	uint64_t generation_ = 0U;
 	std::optional<ObserveConfig> active_config_;
-	VersionInfo version_info_;
-	PlatformCapabilities capabilities_;
+	CapabilityRegistry capability_registry_;
 };
 
 } // namespace observe::core

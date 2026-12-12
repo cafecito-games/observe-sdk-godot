@@ -151,7 +151,9 @@
 		<method name="get_platform_capabilities" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Returns a [Dictionary] describing detected host platform capabilities, including [code]os_name[/code], [code]architecture[/code], [code]secure_random[/code], [code]atomic_fs[/code], [code]native_http[/code], [code]native_crash_capture[/code], [code]hang_or_anr_detection[/code], [code]metrickit[/code], and [code]debug_image_enumeration[/code].
+				Returns an immutable point-in-time [Dictionary] combining compile-time host facts with runtime provider availability for the current SDK generation. Thread-safe.
+				Host facts are independent of initialization state: [code]os_name[/code] ([String]: [code]"linux"[/code], [code]"macos"[/code], [code]"ios"[/code], [code]"android"[/code], or [code]"unknown"[/code]), [code]architecture[/code] ([String]: [code]"x86_64"[/code], [code]"arm64"[/code], or [code]"unknown"[/code]), [code]secure_random[/code] ([bool]), and [code]atomic_fs[/code] ([bool]).
+				Runtime provider flags are [code]true[/code] only while the SDK is in [constant STATE_RUNNING] with an initialized, usable provider, and [code]false[/code] before initialization, when disabled, after failed startup, or after shutdown: [code]native_http[/code] (active native/platform HTTP adapter, independent of network reachability), [code]native_crash_capture[/code] (actively armed native crash handler, consistent with [method ObserveVersionInfo.get_crash_backend]), [code]hang_or_anr_detection[/code] (active Apple hang watchdog or Android ANR detector), [code]metrickit[/code] (active Apple MetricKit subscriber), and [code]debug_image_enumeration[/code] (active process binary image enumeration).
 			</description>
 		</method>
 		<method name="get_redacted_config_summary" qualifiers="const">
@@ -175,7 +177,7 @@
 		<method name="get_version_info" qualifiers="const">
 			<return type="ObserveVersionInfo" />
 			<description>
-				Returns an [ObserveVersionInfo] containing the SDK version, Git commit, build variant, platform bridge, and active crash backend.
+				Returns an immutable [ObserveVersionInfo] snapshot containing SDK build metadata (version, Git commit, build variant) together with the active platform bridge and crash backend for the current runtime generation, consistent with [method get_platform_capabilities]. Thread-safe.
 			</description>
 		</method>
 		<method name="increment">

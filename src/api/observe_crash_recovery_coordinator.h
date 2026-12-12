@@ -48,6 +48,18 @@ struct CrashPlatformInstallRequest {
 	uint32_t app_hang_timeout_milliseconds = 5000U;
 };
 
+/// Capability status update emitted by `CrashRecoveryCoordinator` when native crash capture is
+/// armed, suppressed, failed, or uninstalled.
+struct CrashProviderUpdate {
+	uint64_t lifecycle_generation = 0U;
+	bool active = false;
+	std::string backend_id;
+	bool hang_or_anr_active = false;
+	bool metrickit_active = false;
+
+	[[nodiscard]] bool operator==(const CrashProviderUpdate &) const = default;
+};
+
 /// Injectable platform hooks used by `CrashRecoveryCoordinator` to manage native crash handlers,
 /// frozen session metadata, platform artifact discovery, source cleanup, and live callbacks.
 struct CrashPlatformHooks {
@@ -65,7 +77,19 @@ struct CrashPlatformHooks {
 		attach_live_callbacks;
 	std::function<void()> detach_live_callbacks;
 	core::RecoveryLedgerHooks ledger_hooks;
+	/// Optional canonical backend identifier reported on successful `install_handler`.
+	/// When unset, defaults to the current host target's canonical native crash backend ID.
+	std::optional<std::string> crash_backend_id;
+	/// True when successful `install_handler` also activates platform hang detection (subject to
+	/// `ObserveConfig::apple_app_hang_tracking_enabled`).
+	bool activates_hang_detection_with_handler = false;
+	/// True when successful `install_handler` also activates Apple MetricKit diagnostics (subject
+	/// to `ObserveConfig::apple_metrickit_enabled`).
+	bool activates_metrickit_with_handler = false;
 };
+
+/// Returns the canonical native crash backend identifier for the current compilation target.
+[[nodiscard]] std::string default_platform_crash_backend_id();
 
 /// Builds the default platform hooks for the current compilation target (Linux, Android, Apple).
 [[nodiscard]] CrashPlatformHooks make_default_crash_platform_hooks();
@@ -84,8 +108,10 @@ struct CrashPlatformHooks {
 class CrashRecoveryCoordinator {
 public:
 	using DiagnosticCallback = std::function<void(core::SeverityLevel, std::string)>;
+	using CrashProviderCallback = std::function<void(const CrashProviderUpdate &)>;
 
-	explicit CrashRecoveryCoordinator(DiagnosticCallback diagnostic_callback = {});
+	explicit CrashRecoveryCoordinator(DiagnosticCallback diagnostic_callback = {},
+									  CrashProviderCallback provider_callback = {});
 	~CrashRecoveryCoordinator();
 
 	CrashRecoveryCoordinator(const CrashRecoveryCoordinator &) = delete;
@@ -107,10 +133,12 @@ public:
 
 	/// Arms the native crash handler (subject to config/editor/debugger policy), attaches live
 	/// platform callbacks, and launches off-game-thread startup recovery for `generation`.
+	/// `lifecycle_generation` identifies the capability registry generation updated on install.
 	void start_capture_and_recovery(const core::ObserveConfig &config,
 									std::shared_ptr<TelemetryBackendSink> sink,
 									const std::optional<core::SessionRecord> &initial_session,
-									bool running_in_editor, uint64_t generation);
+									bool running_in_editor, uint64_t generation,
+									uint64_t lifecycle_generation = 0U);
 
 	/// Updates frozen crash metadata on session start, rotation, or end (outside fatal context).
 	void on_session_changed(const std::optional<core::SessionRecord> &session);
@@ -167,6 +195,7 @@ private:
 	void process_live_artifact_notification(uint64_t expected_generation,
 											const std::string &artifact_path);
 	void emit_diagnostic(core::SeverityLevel level, std::string message) const;
+	void emit_provider_update(const CrashProviderUpdate &update) const;
 	void finish_startup_recovery(uint64_t generation);
 	void cleanup_source_token_once(const std::filesystem::path &raw_crash_directory,
 								   const std::function<core::Status(const std::filesystem::path &,
@@ -174,6 +203,7 @@ private:
 								   const std::string &token, std::string_view recovery_id);
 
 	DiagnosticCallback diagnostic_callback_;
+	CrashProviderCallback provider_callback_;
 
 	mutable std::mutex state_mutex_;
 	std::condition_variable startup_recovery_cv_;
@@ -182,6 +212,7 @@ private:
 
 	bool context_active_ = false;
 	uint64_t active_generation_ = 0U;
+	uint64_t active_lifecycle_generation_ = 0U;
 	core::ObserveConfig active_config_;
 	std::string active_project_identity_;
 	std::filesystem::path recovery_root_;

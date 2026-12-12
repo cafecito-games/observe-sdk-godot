@@ -57,6 +57,8 @@ struct AndroidNativeHttpResult {
 struct AndroidBridgeSnapshot {
 	/// True while the Android plugin has registered its JVM bridge handles.
 	bool bridge_registered = false;
+	/// True only while the Android ANR watchdog is actively started and not paused/stopped.
+	bool anr_watchdog_active = false;
 	/// Most recently observed Android UI/Godot lifecycle state.
 	AndroidLifecycleState lifecycle_state = AndroidLifecycleState::Created;
 	/// Latest serialized JSON device and OS metadata snapshot from Android.
@@ -87,13 +89,26 @@ using AndroidHttpInvokeFn = std::function<AndroidNativeHttpResult(
 /// Cancellation hook aborting an in-flight HTTP attempt identified by `request_id`.
 using AndroidHttpCancelFn = std::function<void(int64_t request_id)>;
 
+/// Observer invoked outside internal bridge locks whenever Android bridge registration or
+/// lifecycle state changes, enabling capability registry refresh without overwriting recovery
+/// callbacks.
+using AndroidBridgeStateObserver = std::function<void(const AndroidBridgeSnapshot &)>;
+
 /// Registers callbacks for Android bridge notifications. Passing an empty struct clears callbacks.
 /// Thread safety: internally synchronized.
 void set_android_bridge_callbacks(AndroidBridgeCallbacks callbacks);
 
+/// Registers or clears the Android bridge state observer used to refresh runtime capabilities.
+/// Thread safety: internally synchronized.
+void set_android_bridge_state_observer(AndroidBridgeStateObserver observer);
+
 /// Returns a caller-owned copy of the latest Android bridge state reported over JNI.
 /// Thread safety: internally synchronized.
 [[nodiscard]] AndroidBridgeSnapshot get_android_bridge_snapshot();
+
+/// Updates Android bridge registration state and invokes the state observer (for unit tests).
+/// Thread safety: internally synchronized; observer runs outside internal locks.
+void notify_android_bridge_registration_for_tests(bool registered);
 
 /// Resets cached Android bridge state and callbacks for deterministic unit tests.
 /// Thread safety: internally synchronized.
@@ -106,6 +121,10 @@ void reset_android_bridge_state_for_tests();
 /// Records a lifecycle transition forwarded from Android and invokes the registered callback if
 /// set. Thread safety: internally synchronized; callback runs outside the internal lock.
 void notify_android_lifecycle_state(int32_t raw_state);
+
+/// Records whether the Android ANR watchdog is actively monitoring the main looper (false while
+/// unstarted, paused, stopped, or unavailable) and notifies the state observer outside locks.
+void notify_android_anr_watchdog_state(bool active);
 
 /// Records an updated Android metadata JSON snapshot (bounded to 64 KiB) and notifies callbacks.
 void notify_android_metadata_json(std::string metadata_json);

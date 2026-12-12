@@ -538,4 +538,13 @@ TEST_CASE("Apple host metadata and Mach-O binary image enumeration succeed on Da
 	CHECK(found_sized_image);
 	CHECK(observe::platform::validate_swiftgodot_single_embedding(image_paths).valid);
 }
+#else
+TEST_CASE("Apple runtime bridge probe reports unloaded on non-Apple targets") {
+	const observe::platform::AppleBridgeRuntimeStatus runtime =
+		observe::platform::query_apple_bridge_runtime_status();
+	CHECK_FALSE(runtime.loaded);
+	CHECK_FALSE(runtime.valid);
+	CHECK(runtime.bridge_version.empty());
+	CHECK(runtime.diagnostic.empty());
+}
 #endif

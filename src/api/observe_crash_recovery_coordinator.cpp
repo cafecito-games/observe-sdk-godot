@@ -24,10 +24,30 @@ struct PreparedRecoveryEnqueue {
 	bool includes_crashed_session = false;
 };
 
+CrashProviderUpdate make_inactive_crash_provider_update(uint64_t lifecycle_generation) {
+	CrashProviderUpdate update{};
+	update.lifecycle_generation = lifecycle_generation;
+	update.active = false;
+	return update;
+}
+
 } // namespace
+
+std::string default_platform_crash_backend_id() {
+#if defined(__linux__) && !defined(__ANDROID__)
+	return platform::has_libunwind_support() ? "posix_libunwind" : "posix_fp";
+#elif defined(__ANDROID__)
+	return "android_posix";
+#elif defined(__APPLE__)
+	return "kscrash";
+#else
+	return "none";
+#endif
+}
 
 CrashPlatformHooks make_default_crash_platform_hooks() {
 	CrashPlatformHooks hooks{};
+	hooks.crash_backend_id = default_platform_crash_backend_id();
 
 #if defined(__linux__) && !defined(__ANDROID__)
 	hooks.install_handler = [](const CrashPlatformInstallRequest &request) -> core::Status {
@@ -196,13 +216,17 @@ CrashPlatformHooks make_default_crash_platform_hooks() {
 									   std::string_view source_token) -> core::Status {
 		return platform::delete_apple_crash_artifact_by_token(source_token);
 	};
+	hooks.activates_hang_detection_with_handler = true;
+	hooks.activates_metrickit_with_handler = false;
 #endif
 
 	return hooks;
 }
 
-CrashRecoveryCoordinator::CrashRecoveryCoordinator(DiagnosticCallback diagnostic_callback)
+CrashRecoveryCoordinator::CrashRecoveryCoordinator(DiagnosticCallback diagnostic_callback,
+												   CrashProviderCallback provider_callback)
 	: diagnostic_callback_(std::move(diagnostic_callback)),
+	  provider_callback_(std::move(provider_callback)),
 	  hooks_(make_default_crash_platform_hooks()) {}
 
 CrashRecoveryCoordinator::~CrashRecoveryCoordinator() {
@@ -264,6 +288,7 @@ void CrashRecoveryCoordinator::clear_runtime_context() {
 		std::lock_guard<std::mutex> lock(state_mutex_);
 		context_active_ = false;
 		active_generation_ = 0U;
+		active_lifecycle_generation_ = 0U;
 		active_sink_.reset();
 		recovery_root_.clear();
 		raw_crash_directory_.clear();
@@ -278,8 +303,11 @@ void CrashRecoveryCoordinator::clear_runtime_context() {
 void CrashRecoveryCoordinator::start_capture_and_recovery(
 	const core::ObserveConfig &config, std::shared_ptr<TelemetryBackendSink> sink,
 	const std::optional<core::SessionRecord> &initial_session, bool running_in_editor,
-	uint64_t generation) {
+	uint64_t generation, uint64_t lifecycle_generation) {
+	const uint64_t effective_lifecycle_generation =
+		(lifecycle_generation != 0U) ? lifecycle_generation : generation;
 	if (!config.enabled || !config.native_crash_capture_enabled) {
+		emit_provider_update(make_inactive_crash_provider_update(effective_lifecycle_generation));
 		finish_startup_recovery(generation);
 		return;
 	}
@@ -291,6 +319,7 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 		if (!context_active_ || active_generation_ != generation || shutdown_requested_) {
 			return;
 		}
+		active_lifecycle_generation_ = effective_lifecycle_generation;
 		active_sink_ = sink;
 		custom_hooks = custom_hooks_configured_;
 		snapshot.active = true;
@@ -307,6 +336,7 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 	// Skip default host crash handler installation and filesystem discovery when no spool
 	// directory is configured (for example, pure in-memory C++ runtime hub tests).
 	if (snapshot.recovery_root.empty() && !custom_hooks) {
+		emit_provider_update(make_inactive_crash_provider_update(effective_lifecycle_generation));
 		finish_startup_recovery(generation);
 		return;
 	}
@@ -349,7 +379,23 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 				}
 				return;
 			}
+			if (!roll_back_due_to_shutdown) {
+				const std::string resolved_backend_id = snapshot.hooks.crash_backend_id.has_value()
+															? *snapshot.hooks.crash_backend_id
+															: default_platform_crash_backend_id();
+				emit_provider_update(CrashProviderUpdate{
+					.lifecycle_generation = effective_lifecycle_generation,
+					.active = true,
+					.backend_id = resolved_backend_id,
+					.hang_or_anr_active = snapshot.hooks.activates_hang_detection_with_handler &&
+										  config.apple_app_hang_tracking_enabled,
+					.metrickit_active = snapshot.hooks.activates_metrickit_with_handler &&
+										config.apple_metrickit_enabled,
+				});
+			}
 		} else if (install_status.code == core::ErrorCode::Disabled) {
+			emit_provider_update(
+				make_inactive_crash_provider_update(effective_lifecycle_generation));
 			if (config.debug) {
 				emit_diagnostic(core::SeverityLevel::Debug,
 								"Native crash handler suppressed by policy: " +
@@ -364,11 +410,15 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 				} catch (...) {
 				}
 			}
+			emit_provider_update(
+				make_inactive_crash_provider_update(effective_lifecycle_generation));
 			emit_diagnostic(core::SeverityLevel::Warning,
 							"Native crash handler installation failed; continuing without native "
 							"crash capture (" +
 								install_status.message + ")");
 		}
+	} else {
+		emit_provider_update(make_inactive_crash_provider_update(effective_lifecycle_generation));
 	}
 
 	// 2. Attach live platform callbacks (for example, Android JNI recovery notifications)
@@ -640,6 +690,7 @@ void CrashRecoveryCoordinator::detach_capture_and_cancel_discovery() {
 	CrashPlatformHooks hooks_copy;
 	bool detach_callbacks = false;
 	bool uninstall_handler = false;
+	uint64_t cleared_lifecycle_generation = 0U;
 	std::thread worker_to_join;
 	std::vector<std::function<void()>> waiters;
 
@@ -651,6 +702,7 @@ void CrashRecoveryCoordinator::detach_capture_and_cancel_discovery() {
 		live_callbacks_attached_ = false;
 		uninstall_handler = handler_installed_;
 		handler_installed_ = false;
+		cleared_lifecycle_generation = active_lifecycle_generation_;
 		startup_recovery_active_ = false;
 		startup_recovery_done_ = true;
 		waiters = std::move(startup_recovery_waiters_);
@@ -661,6 +713,10 @@ void CrashRecoveryCoordinator::detach_capture_and_cancel_discovery() {
 	}
 
 	startup_recovery_cv_.notify_all();
+
+	if (uninstall_handler) {
+		emit_provider_update(make_inactive_crash_provider_update(cleared_lifecycle_generation));
+	}
 
 	if (detach_callbacks && hooks_copy.detach_live_callbacks) {
 		try {
@@ -695,6 +751,7 @@ void CrashRecoveryCoordinator::finalize_shutdown() {
 		discovery_cancelled_ = true;
 		context_active_ = false;
 		active_generation_ = 0U;
+		active_lifecycle_generation_ = 0U;
 		active_sink_.reset();
 		cleaned_source_tokens_.clear();
 	}
@@ -1102,6 +1159,16 @@ void CrashRecoveryCoordinator::emit_diagnostic(core::SeverityLevel level,
 	}
 	try {
 		diagnostic_callback_(level, std::move(message));
+	} catch (...) {
+	}
+}
+
+void CrashRecoveryCoordinator::emit_provider_update(const CrashProviderUpdate &update) const {
+	if (!provider_callback_) {
+		return;
+	}
+	try {
+		provider_callback_(update);
 	} catch (...) {
 	}
 }
