@@ -393,6 +393,10 @@ else:
     env = SConscript(os.path.join(godot_cpp_dir, "SConstruct"))
 
     plat = env["platform"]
+    if plat == "ios" and env["debug_symbols"]:
+        # Apply to godot-cpp and its Observe clones. The final app's dsymutil
+        # needs line tables from both, but full type info bloats all four slices.
+        env.Append(CCFLAGS=["-gline-tables-only"])
     arch = env["arch"]
     target_mode = env["target"]
     sim_suffix = "-simulator" if (plat == "ios" and env.get("ios_simulator", False)) else ""
