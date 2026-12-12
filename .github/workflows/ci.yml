@@ -19,7 +19,7 @@ concurrency:
 
 env:
   GODOT_VERSION: v4.7.2-20261128.1
-  OBSERVE_VERSION: v0.11.1
+  OBSERVE_VERSION: v0.13.0
   GPM_VERSION: 0.6.1
   ANDROID_COMPILE_SDK: "36"
   ANDROID_BUILD_TOOLS_VERSION: 36.1.0
@@ -92,6 +92,20 @@ jobs:
         run: |
           scons tests_only=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-debug/bin
+
+      - name: Upload black-box core artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-black-box-core
+          path: |
+            build/core-debug/bin/observe_wire_fixture_cli
+            build/core-debug/lib/libobserve_core.a
+            build/core-debug/lib/libobserve_platform.a
+            build/core-debug/lib/libobserve_transport.a
+            build/core-debug/lib/libobserve_wire.a
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
       - name: Build and test core-asan
         env:
@@ -358,24 +372,37 @@ jobs:
     name: Observe Black-Box Integration
     runs-on: ubuntu-24.04
     needs:
+      - core-unit-sanitizers
       - linux-build-headless
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install integration build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            python3 \
-            scons
 
       - name: Download Linux build artifacts
         uses: actions/download-artifact@v4
         with:
           name: observe-linux-build
           path: .
+
+      - name: Download black-box core artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-black-box-core
+          path: build/core-debug
+
+      - name: Verify integration runtime dependencies
+        run: |
+          chmod +x build/core-debug/bin/observe_wire_fixture_cli
+          test -x build/core-debug/bin/observe_wire_fixture_cli
+          test -s build/core-debug/lib/libobserve_core.a
+          test -s build/core-debug/lib/libobserve_platform.a
+          test -s build/core-debug/lib/libobserve_transport.a
+          test -s build/core-debug/lib/libobserve_wire.a
+          command -v c++
+          command -v curl
+          command -v objcopy
+          command -v python3
+          command -v strip
 
       - name: Cache verified dependency downloads
         uses: actions/cache@v4

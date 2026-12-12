@@ -2,9 +2,9 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# Unified live Observe v0.11.1 black-box conformance runner.
+# Unified live Observe v0.13.0 black-box conformance runner.
 # Executes all seven SDK conformance suites plus the standalone demo/ headless
-# smoke test against live pinned Observe v0.11.1 servers and prints a summary.
+# smoke test against live pinned Observe v0.13.0 servers and prints a summary.
 
 set -euo pipefail
 
@@ -22,7 +22,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-integration.sh [--godot <path>] [--binary <path>]
 
-Runs the complete live Observe v0.11.1 black-box conformance matrix sequentially:
+Runs the complete live Observe v0.13.0 black-box conformance matrix sequentially:
   1. wire-blackbox        (all 8 wire item types via Observe Query API)
   2. godot-api            (16 Observe* classes, Project Settings, hooks, HTTP delivery)
   3. godot-logger         (logger masks, source context, locals, throttling, Query API)
@@ -30,7 +30,7 @@ Runs the complete live Observe v0.11.1 black-box conformance matrix sequentially
   5. godot-metrics        (manual + automatic frame/memory/RSS metrics, trace correlation)
   6. godot-tracing        (W3C traceparent, lifecycle spans, sessions, /v1/traces/{id})
   7. crash-symbolication  (stripped native crash + DIF upload -> symbolicated + 1 crashed session)
-  8. demo-smoke           (standalone demo/ project headless smoke against Observe v0.11.1)
+  8. demo-smoke           (standalone demo/ project headless smoke against Observe v0.13.0)
 
 Options:
   --godot <path>   Path to the Godot editor binary (or set GODOT_BIN)
@@ -298,7 +298,7 @@ projects:
     strip_ip: true
 EOF
 
-    echo "[server] starting Observe v0.11.1 for demo smoke on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
+    echo "[server] starting Observe v0.13.0 for demo smoke on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
     OBSERVE_DEMO_SMOKE_QUERY_TOKEN="${query_token}" \
     OBSERVE_DEMO_SMOKE_PROJECT_KEY="${project_key}" \
     "${observe_server}" serve --config "${config_file}" >"${server_log}" 2>&1 &
@@ -389,7 +389,7 @@ EOF
         return 1
     fi
 
-    echo "[verify] querying live Observe v0.11.1 Query API for demo event, attachment, logs, metrics, trace, feedback, and sessions"
+    echo "[verify] querying live Observe v0.13.0 Query API for demo event, attachment, logs, metrics, trace, feedback, and sessions"
     local verify_status=0
     set +e
     python3 - "${query_port}" "${query_token}" "${project_slug}" "${result_file}" <<'PY'
@@ -534,7 +534,7 @@ assert len(demo_sessions) == 1, sessions_resp
 assert demo_sessions[0]["crashed"] == 0, demo_sessions[0]
 
 print(
-    "[ok] Verified live Observe v0.11.1 demo/ smoke telemetry "
+    "[ok] Verified live Observe v0.13.0 demo/ smoke telemetry "
     "(events, binary + view-hierarchy attachments, logs, metrics, trace, feedback, sessions)."
 )
 PY
@@ -626,7 +626,7 @@ TOTAL_ELAPSED=$((TOTAL_END - TOTAL_START))
 
 echo ""
 echo "================================================================================"
-echo "Observe v0.11.1 Live Black-Box Conformance Summary"
+echo "Observe v0.13.0 Live Black-Box Conformance Summary"
 echo "================================================================================"
 printf '%-24s %-8s %s\n' "Suite" "Result" "Duration"
 printf '%-24s %-8s %s\n' "------------------------" "--------" "--------"
