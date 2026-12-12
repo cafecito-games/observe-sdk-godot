@@ -804,6 +804,9 @@ void DeliveryEngine::push_outcome(DeliveryOutcome outcome) {
 void DeliveryEngine::record_evicted_entries(const std::vector<SpoolEntry> &evicted) {
 	for (const SpoolEntry &entry : evicted) {
 		stats_.add_evicted_spool(1U);
+		if (entry.is_client_report_only) {
+			continue;
+		}
 		if (entry.categories.empty()) {
 			stats_.record_discard(core::DiscardReason::SpoolOverflow,
 								  core::TelemetryCategory::Error, 1U);

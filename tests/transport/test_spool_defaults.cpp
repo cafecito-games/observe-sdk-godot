@@ -171,12 +171,37 @@ TEST_CASE(
 	CHECK(symlink_result.status.code == ErrorCode::PathRejected);
 	CHECK(std::filesystem::is_empty(real_target));
 
-	// Symlink path with trailing slash must also be rejected (not followed via lstat).
+	// Symlink path with trailing slash or dot component must also be rejected without touching
+	// unrelated files inside the target directory.
+	const std::filesystem::path target_save = real_target / "save.dat";
+	{
+		std::ofstream save_stream(target_save, std::ios::binary);
+		save_stream << "player_save_data";
+	}
 	SpoolStore trailing_slash_symlink(SpoolConfig{.directory = dir_symlink.string() + "/"});
 	const SpoolReconcileResult trailing_result = trailing_slash_symlink.reconcile();
 	CHECK(!trailing_result.status.ok());
 	CHECK(trailing_result.status.code == ErrorCode::PathRejected);
-	CHECK(std::filesystem::is_empty(real_target));
+	CHECK(std::filesystem::exists(target_save));
+
+	SpoolStore trailing_dot_symlink(SpoolConfig{.directory = dir_symlink.string() + "/."});
+	const SpoolReconcileResult dot_result = trailing_dot_symlink.reconcile();
+	CHECK(!dot_result.status.ok());
+	CHECK(dot_result.status.code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::exists(target_save));
+	CHECK(!std::filesystem::exists(real_target / "quarantine"));
+
+	SpoolStore trailing_dot_slash_symlink(SpoolConfig{.directory = dir_symlink.string() + "/./"});
+	const SpoolReconcileResult dot_slash_result = trailing_dot_slash_symlink.reconcile();
+	CHECK(!dot_slash_result.status.ok());
+	CHECK(dot_slash_result.status.code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::exists(target_save));
+
+	SpoolStore traversal_root(SpoolConfig{.directory = dir_symlink.string() + "/child/.."});
+	const SpoolReconcileResult traversal_result = traversal_root.reconcile();
+	CHECK(!traversal_result.status.ok());
+	CHECK(traversal_result.status.code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::exists(target_save));
 
 	// 2. Dangling symlink must fail closed with PathRejected.
 	const std::filesystem::path dangling_symlink = sandbox.path / "dangling_root";

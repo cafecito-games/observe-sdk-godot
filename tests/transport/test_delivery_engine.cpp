@@ -3109,6 +3109,7 @@ TEST_CASE("shutdown reports SizeLimitExceeded when persisting pending work evict
 			const Status shutdown_status = engine1.shutdown(0U);
 			CHECK(shutdown_status.ok());
 			CHECK(engine1.stats().evicted_spool >= 1U);
+			CHECK(!engine1.stats_tracker().has_pending_discards());
 		}
 	}
 }

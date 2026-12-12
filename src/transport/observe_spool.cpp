@@ -329,16 +329,8 @@ constexpr std::size_t kDefaultMaxQuarantineBytes = std::size_t{4} * 1024U * 1024
 	return normalized;
 }
 
-[[nodiscard]] std::string strip_trailing_separators(const std::filesystem::path &directory) {
-	std::string text = directory.string();
-	while (text.size() > 1U && text.back() == '/') {
-		text.pop_back();
-	}
-	return text;
-}
-
-[[nodiscard]] core::Status validate_or_create_spool_root(const std::filesystem::path &directory,
-														 bool verify_writable) {
+[[nodiscard]] core::Status normalize_spool_root_path(const std::filesystem::path &directory,
+													 std::string &normalized_out) {
 	if (directory.empty()) {
 		return core::Status::failure(core::ErrorCode::InvalidConfiguration,
 									 "spool directory must not be empty");
@@ -348,8 +340,43 @@ constexpr std::size_t kDefaultMaxQuarantineBytes = std::size_t{4} * 1024U * 1024
 		return core::Status::failure(core::ErrorCode::PathRejected,
 									 "spool directory contains embedded NUL byte");
 	}
+	for (const std::filesystem::path &component : directory) {
+		if (component == "..") {
+			return core::Status::failure(core::ErrorCode::PathRejected,
+										 "spool directory must not contain parent traversal");
+		}
+	}
 
-	const std::string normalized_root = strip_trailing_separators(directory);
+	std::string text = directory.lexically_normal().string();
+	while (true) {
+		while (text.size() > 1U && text.back() == '/') {
+			text.pop_back();
+		}
+		if (text.size() >= 2U && text[text.size() - 2U] == '/' && text.back() == '.') {
+			text.resize(text.size() - 2U);
+			if (text.empty()) {
+				text = "/";
+			}
+			continue;
+		}
+		break;
+	}
+	if (text.empty() || text == "." || text == "..") {
+		return core::Status::failure(core::ErrorCode::PathRejected,
+									 "spool directory must resolve to a concrete directory path");
+	}
+	normalized_out = std::move(text);
+	return core::Status::success();
+}
+
+[[nodiscard]] core::Status validate_or_create_spool_root(const std::filesystem::path &directory,
+														 bool verify_writable) {
+	std::string normalized_root;
+	const core::Status normalize_status = normalize_spool_root_path(directory, normalized_root);
+	if (!normalize_status.ok()) {
+		return normalize_status;
+	}
+
 	struct stat root_stat {};
 	bool created_directory = false;
 	if (::lstat(normalized_root.c_str(), &root_stat) == 0) {
@@ -363,7 +390,7 @@ constexpr std::size_t kDefaultMaxQuarantineBytes = std::size_t{4} * 1024U * 1024
 		}
 	} else if (errno == ENOENT) {
 		std::error_code create_error;
-		std::filesystem::create_directories(directory, create_error);
+		std::filesystem::create_directories(std::filesystem::path(normalized_root), create_error);
 		if (create_error) {
 			return core::Status::failure(core::ErrorCode::IoError,
 										 "failed to create spool directory");
@@ -1190,7 +1217,13 @@ SpoolReconcileResult SpoolStore::reconcile() {
 		return result;
 	}
 
-	const std::string normalized_root = strip_trailing_separators(config_.directory);
+	std::string normalized_root;
+	const core::Status normalize_status =
+		normalize_spool_root_path(config_.directory, normalized_root);
+	if (!normalize_status.ok()) {
+		result.status = normalize_status;
+		return result;
+	}
 	const int dir_fd =
 		::open(normalized_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (dir_fd < 0) {
