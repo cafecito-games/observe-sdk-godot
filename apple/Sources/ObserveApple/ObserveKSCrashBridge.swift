@@ -258,6 +258,7 @@ public final class ObserveKSCrashBridge: Sendable {
             frozenMetadata: frozenMetadata,
             isDebuggerAttached: isDebuggerAttached
         )
+        let monitorMask = ksConfig.monitors.rawValue
 
         let existingBackend = lockedState.withLock { state in
             (state.backendConfiguration, state.backendMonitorMask)
@@ -265,7 +266,7 @@ public final class ObserveKSCrashBridge: Sendable {
         let crash = KSCrash.shared
         if let activeBackend = existingBackend.0 {
             let compatible = activeBackend.installPath == configuration.installPath
-                && existingBackend.1 == ksConfig.monitors.rawValue
+                && existingBackend.1 == monitorMask
                 && activeBackend.metricKitPluginEnabled == configuration.metricKitPluginEnabled
                 && activeBackend.maxReportCount == configuration.maxReportCount
             guard compatible else {
@@ -289,7 +290,7 @@ public final class ObserveKSCrashBridge: Sendable {
             isInstalled: true,
             debuggerSuppressed: debuggerSuppressed,
             watchdogEnabled: watchdogActive,
-            activeMonitorMask: ksConfig.monitors.rawValue
+            activeMonitorMask: monitorMask
         )
 
         lockedState.withLock { state in
@@ -297,7 +298,7 @@ public final class ObserveKSCrashBridge: Sendable {
             state.configuration = configuration
             if state.backendConfiguration == nil {
                 state.backendConfiguration = configuration
-                state.backendMonitorMask = ksConfig.monitors.rawValue
+                state.backendMonitorMask = monitorMask
             }
         }
 
