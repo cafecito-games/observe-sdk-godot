@@ -64,6 +64,7 @@ public final class ObserveGodotPlugin extends GodotPlugin {
     private final AtomicReference<FrozenSession> frozenSession =
             new AtomicReference<>(FrozenSession.EMPTY);
     private final AtomicReference<File> recoveryDirectory = new AtomicReference<>(null);
+    private final Object anrWatchdogLock = new Object();
     private final AtomicReference<ObserveAnrWatchdog> anrWatchdog = new AtomicReference<>(null);
     private final AtomicBoolean nativeBridgeAvailable = new AtomicBoolean(true);
     private final AtomicBoolean bridgeRegistered = new AtomicBoolean(false);
@@ -97,7 +98,9 @@ public final class ObserveGodotPlugin extends GodotPlugin {
     @Override
     public View onMainCreate(Activity activity) {
         var view = super.onMainCreate(activity);
-        lifecycleState.set(LifecycleState.CREATED);
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.CREATED);
+        }
 
         var context = resolveContext(activity);
         var metadata = ObserveAndroidMetadata.collect(context);
@@ -130,7 +133,9 @@ public final class ObserveGodotPlugin extends GodotPlugin {
     @Override
     public void onGodotMainLoopStarted() {
         super.onGodotMainLoopStarted();
-        lifecycleState.set(LifecycleState.MAIN_LOOP_STARTED);
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.MAIN_LOOP_STARTED);
+        }
         registerNativeBridge();
         notifyNativeLifecycle(LifecycleState.MAIN_LOOP_STARTED);
         ensureAnrWatchdogConfigured();
@@ -142,11 +147,13 @@ public final class ObserveGodotPlugin extends GodotPlugin {
     @Override
     public void onMainResume() {
         super.onMainResume();
-        lifecycleState.set(LifecycleState.RESUMED);
-        var watchdog = anrWatchdog.get();
-        if (watchdog != null) {
-            watchdog.onMainResume();
-            notifyNativeAnrWatchdogState(true);
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.RESUMED);
+            var watchdog = anrWatchdog.get();
+            if (watchdog != null) {
+                watchdog.onMainResume();
+            }
+            notifyNativeAnrWatchdogState(isAnrWatchdogActiveLocked());
         }
         notifyNativeLifecycle(LifecycleState.RESUMED);
     }
@@ -156,10 +163,12 @@ public final class ObserveGodotPlugin extends GodotPlugin {
      */
     @Override
     public void onMainPause() {
-        lifecycleState.set(LifecycleState.PAUSED);
-        var watchdog = anrWatchdog.get();
-        if (watchdog != null) {
-            watchdog.onMainPause();
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.PAUSED);
+            var watchdog = anrWatchdog.get();
+            if (watchdog != null) {
+                watchdog.onMainPause();
+            }
             notifyNativeAnrWatchdogState(false);
         }
         notifyNativeLifecycle(LifecycleState.PAUSED);
@@ -171,10 +180,12 @@ public final class ObserveGodotPlugin extends GodotPlugin {
      */
     @Override
     public void onMainStop() {
-        lifecycleState.set(LifecycleState.STOPPED);
-        var watchdog = anrWatchdog.get();
-        if (watchdog != null) {
-            watchdog.onMainStop();
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.STOPPED);
+            var watchdog = anrWatchdog.get();
+            if (watchdog != null) {
+                watchdog.onMainStop();
+            }
             notifyNativeAnrWatchdogState(false);
         }
         notifyNativeLifecycle(LifecycleState.STOPPED);
@@ -186,8 +197,10 @@ public final class ObserveGodotPlugin extends GodotPlugin {
      */
     @Override
     public void onMainDestroy() {
-        lifecycleState.set(LifecycleState.DESTROYED);
-        stopAnrWatchdog();
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.DESTROYED);
+            stopAnrWatchdogLocked();
+        }
         notifyNativeLifecycle(LifecycleState.DESTROYED);
         unregisterNativeBridge();
         super.onMainDestroy();
@@ -198,8 +211,10 @@ public final class ObserveGodotPlugin extends GodotPlugin {
      */
     @Override
     public void onGodotTerminating() {
-        lifecycleState.set(LifecycleState.TERMINATING);
-        stopAnrWatchdog();
+        synchronized (anrWatchdogLock) {
+            lifecycleState.set(LifecycleState.TERMINATING);
+            stopAnrWatchdogLocked();
+        }
         notifyNativeLifecycle(LifecycleState.TERMINATING);
         unregisterNativeBridge();
         super.onGodotTerminating();
@@ -211,15 +226,17 @@ public final class ObserveGodotPlugin extends GodotPlugin {
      * <p>Thread affinity: safe to call from any thread.
      */
     public void configureAnrWatchdog(boolean enabled, long timeoutMs, boolean attachThreadDump) {
-        anrDetectionEnabled.set(enabled);
-        anrAttachThreadDump.set(attachThreadDump);
-        if (timeoutMs >= ObserveAnrWatchdog.MIN_ANR_TIMEOUT_MS
-                && timeoutMs <= ObserveAnrWatchdog.MAX_ANR_TIMEOUT_MS) {
-            anrTimeoutMs = timeoutMs;
-        }
-        stopAnrWatchdog();
-        if (enabled) {
-            ensureAnrWatchdogConfigured();
+        synchronized (anrWatchdogLock) {
+            anrDetectionEnabled.set(enabled);
+            anrAttachThreadDump.set(attachThreadDump);
+            if (timeoutMs >= ObserveAnrWatchdog.MIN_ANR_TIMEOUT_MS
+                    && timeoutMs <= ObserveAnrWatchdog.MAX_ANR_TIMEOUT_MS) {
+                anrTimeoutMs = timeoutMs;
+            }
+            stopAnrWatchdogLocked();
+            if (enabled) {
+                ensureAnrWatchdogConfiguredLocked();
+            }
         }
     }
 
@@ -344,11 +361,30 @@ public final class ObserveGodotPlugin extends GodotPlugin {
         }
     }
 
+    private boolean isAnrWatchdogActiveLocked() {
+        if (anrWatchdog.get() == null) {
+            return false;
+        }
+        var currentState = lifecycleState.get();
+        return currentState != LifecycleState.PAUSED
+                && currentState != LifecycleState.STOPPED
+                && currentState != LifecycleState.DESTROYED
+                && currentState != LifecycleState.TERMINATING;
+    }
+
     private void ensureAnrWatchdogConfigured() {
-        if (!anrDetectionEnabled.get()) {
+        synchronized (anrWatchdogLock) {
+            ensureAnrWatchdogConfiguredLocked();
+        }
+    }
+
+    private void ensureAnrWatchdogConfiguredLocked() {
+        if (!anrDetectionEnabled.get() || anrWatchdog.get() != null) {
             return;
         }
-        if (anrWatchdog.get() != null) {
+        var currentState = lifecycleState.get();
+        if (currentState == LifecycleState.DESTROYED
+                || currentState == LifecycleState.TERMINATING) {
             return;
         }
         try {
@@ -367,24 +403,22 @@ public final class ObserveGodotPlugin extends GodotPlugin {
                                                     + ObserveRecoveryArtifact.ARTIFACT_FILE_SUFFIX));
                         }
                     });
-            if (anrWatchdog.compareAndSet(null, created)) {
-                var currentState = lifecycleState.get();
-                boolean suspended =
-                        currentState == LifecycleState.PAUSED
-                                || currentState == LifecycleState.STOPPED;
-                if (suspended) {
-                    created.onMainPause();
-                }
-                created.start();
-                notifyNativeAnrWatchdogState(!suspended);
+            boolean suspended =
+                    currentState == LifecycleState.PAUSED
+                            || currentState == LifecycleState.STOPPED;
+            if (suspended) {
+                created.onMainPause();
             }
+            created.start();
+            anrWatchdog.set(created);
+            notifyNativeAnrWatchdogState(isAnrWatchdogActiveLocked());
         } catch (RuntimeException ignored) {
             // Pure JVM tests or environments without an initialized Android main Looper skip
             // starting the background Looper watchdog cleanly.
         }
     }
 
-    private void stopAnrWatchdog() {
+    private void stopAnrWatchdogLocked() {
         var existing = anrWatchdog.getAndSet(null);
         if (existing != null) {
             existing.stop();
