@@ -171,7 +171,8 @@ TEST_CASE("standalone report preparation and persist-failure handling enforce ex
 		CHECK(restored->discarded_events[0].quantity == 5U);
 	}
 
-	SUBCASE("uncommitted spool persist failure restores discards; committed sync failure does not") {
+	SUBCASE(
+		"uncommitted spool persist failure restores discards; committed sync failure does not") {
 		DeliveryStatsTracker stats;
 		stats.record_discard(DiscardReason::QueueOverflow, TelemetryCategory::MetricBucket, 3U);
 

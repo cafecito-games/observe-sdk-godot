@@ -34,9 +34,9 @@ public:
 			bool allow_eviction, std::string_view recovery_id, bool has_session) = 0;
 	[[nodiscard]] virtual core::Status read_entry(const std::string &filename,
 												  std::vector<uint8_t> &bytes_out) const = 0;
-	[[nodiscard]] virtual core::Status
-	replace_envelope_bytes(const std::string &filename, std::span<const uint8_t> new_bytes,
-						   bool has_session) = 0;
+	[[nodiscard]] virtual core::Status replace_envelope_bytes(const std::string &filename,
+															  std::span<const uint8_t> new_bytes,
+															  bool has_session) = 0;
 	[[nodiscard]] virtual core::Status remove(const std::string &filename) = 0;
 	[[nodiscard]] virtual core::Status quarantine_entry(const std::string &filename) = 0;
 	[[nodiscard]] virtual std::vector<SpoolEntry> list_entries() const = 0;
@@ -202,11 +202,12 @@ public:
 
 	// Applies post-attempt spool preservation or removal while preserving recovery failure
 	// diagnostics and session-safety flags. Invoke outside engine mutex.
-	[[nodiscard]] static PostAttemptSpoolOutcome finalize_after_delivery_attempt(
-		const std::shared_ptr<SpoolBackend> &backend, const std::string &spool_filename,
-		std::string_view recovery_id, bool should_remove_spool, bool preserve_spool,
-		bool session_strip_attempted, bool spool_session_stripped,
-		bool spool_removed_for_session_safety);
+	[[nodiscard]] static PostAttemptSpoolOutcome
+	finalize_after_delivery_attempt(const std::shared_ptr<SpoolBackend> &backend,
+									const std::string &spool_filename, std::string_view recovery_id,
+									bool should_remove_spool, bool preserve_spool,
+									bool session_strip_attempted, bool spool_session_stripped,
+									bool spool_removed_for_session_safety);
 
 private:
 	std::shared_ptr<SpoolBackend> backend_;

@@ -101,7 +101,8 @@ TEST_CASE("ShutdownPolicy elects a single join owner and coordinates concurrent 
 	CHECK(policy.shutdown_status().code == ErrorCode::SizeLimitExceeded);
 }
 
-TEST_CASE("ShutdownPolicy handles timeout==0 immediate cancellation and post-wait deadline expiry") {
+TEST_CASE(
+	"ShutdownPolicy handles timeout==0 immediate cancellation and post-wait deadline expiry") {
 	SUBCASE("timeout==0 cancels attempts immediately without drain wait") {
 		ShutdownPolicy policy;
 		policy.mark_running();

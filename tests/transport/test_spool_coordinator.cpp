@@ -285,7 +285,8 @@ TEST_CASE("SpoolCoordinator persists envelopes respecting pre-persist hooks, evi
 		CHECK(sync_cls.error_code == ErrorCode::IoError);
 		CHECK_FALSE(sync_cls.count_evicted_spool);
 		CHECK_FALSE(sync_cls.record_discard_and_dropped_outcome);
-		CHECK(sync_cls.detail_message.find("preserving committed spool file:") != std::string::npos);
+		CHECK(sync_cls.detail_message.find("preserving committed spool file:") !=
+			  std::string::npos);
 
 		PersistEnvelopeOutcome uncommitted_fail;
 		uncommitted_fail.status = Status::failure(ErrorCode::IoError, "write failed");

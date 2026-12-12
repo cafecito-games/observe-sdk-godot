@@ -94,11 +94,9 @@ bool ClientReportCoordinator::should_emit_standalone(
 		input.recovered_queue_empty && input.has_pending_discards &&
 		(input.flush_report_requested || input.background_flush_requested ||
 		 (input.shutting_down && !input.attempted_on_shutdown));
-	const bool need_persist_only_shutdown_report = input.cancel_or_deadline_expired &&
-												   input.shutting_down &&
-												   input.pending_queue_empty &&
-												   input.has_pending_discards &&
-												   !input.attempted_on_shutdown;
+	const bool need_persist_only_shutdown_report =
+		input.cancel_or_deadline_expired && input.shutting_down && input.pending_queue_empty &&
+		input.has_pending_discards && !input.attempted_on_shutdown;
 	return need_normal_report || need_persist_only_shutdown_report;
 }
 
@@ -108,9 +106,9 @@ bool ClientReportCoordinator::has_pending_shutdown_report(bool pending_queue_emp
 	return pending_queue_empty && has_pending_discards && !attempted_on_shutdown;
 }
 
-PendingClientReportLease
-ClientReportCoordinator::take_piggyback_report(DeliveryStatsTracker &stats, double sent_at_seconds,
-											   bool persist_only) {
+PendingClientReportLease ClientReportCoordinator::take_piggyback_report(DeliveryStatsTracker &stats,
+																		double sent_at_seconds,
+																		bool persist_only) {
 	if (persist_only || !stats.has_pending_discards()) {
 		return PendingClientReportLease{};
 	}

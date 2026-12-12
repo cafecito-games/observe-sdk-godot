@@ -96,7 +96,8 @@ ScheduleDecision decide_next_worker_action(const SchedulerConfig &config,
 
 	// 4. Clean exit once shutting down and all pending work is persisted/drained.
 	if (input.shutting_down) {
-		const bool recovery_finished_or_deferred = (input.recovered_count == 0U) || cancel_or_expired;
+		const bool recovery_finished_or_deferred =
+			(input.recovered_count == 0U) || cancel_or_expired;
 		const bool pending_shutdown_report = ClientReportCoordinator::has_pending_shutdown_report(
 			/*pending_queue_empty=*/true, input.has_pending_discards,
 			input.client_report_attempted_on_shutdown);

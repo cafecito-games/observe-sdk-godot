@@ -5784,8 +5784,9 @@ TEST_CASE("characterization: recovery lifecycle callbacks, session stripping, an
 		batch.sent_at_seconds = 1767225600.0;
 		batch.priority = PriorityClass::Crash;
 		batch.envelope_event_id = std::string(event_id);
-		EventRecord event = make_event(std::string(event_id), "crash-event-" + std::string(event_id),
-									   SeverityLevel::Fatal, true);
+		EventRecord event =
+			make_event(std::string(event_id), "crash-event-" + std::string(event_id),
+					   SeverityLevel::Fatal, true);
 		event.contexts["recovery"]["recovery_id"] = JsonValue(std::string(recovery_id));
 		batch.events.push_back(std::move(event));
 		if (include_session) {

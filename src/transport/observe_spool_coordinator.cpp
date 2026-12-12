@@ -165,8 +165,8 @@ PersistEnvelopeOutcome SpoolCoordinator::persist_envelope(
 	return outcome;
 }
 
-PersistFailureClassification
-SpoolCoordinator::classify_telemetry_persist_failure(const PersistEnvelopeOutcome &persist_outcome) {
+PersistFailureClassification SpoolCoordinator::classify_telemetry_persist_failure(
+	const PersistEnvelopeOutcome &persist_outcome) {
 	PersistFailureClassification classified;
 	classified.error_code = persist_outcome.rejected_due_to_cap ? core::ErrorCode::SizeLimitExceeded
 																: persist_outcome.status.code;

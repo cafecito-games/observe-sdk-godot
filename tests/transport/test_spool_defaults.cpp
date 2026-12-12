@@ -635,10 +635,10 @@ TEST_CASE("SpoolStore preserves recovery identity, session flags, replacement by
 
 		// Corrupt sibling file in the same spool must be quarantined without disturbing recovery.
 		{
-			std::ofstream corrupt(
-				spool_dir.path / format_spool_filename(PriorityClass::Standard, 8U,
-													   "61000000000000000000000000000002"),
-				std::ios::binary);
+			std::ofstream corrupt(spool_dir.path /
+									  format_spool_filename(PriorityClass::Standard, 8U,
+															"61000000000000000000000000000002"),
+								  std::ios::binary);
 			corrupt << "truncated-corrupt-envelope";
 		}
 

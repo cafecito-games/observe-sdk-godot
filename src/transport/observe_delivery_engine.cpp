@@ -427,7 +427,8 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 				return true;
 			}
 			const bool window_done = flush_tracker_.is_waiter_satisfied(waiter_id);
-			const bool report_done = !wait_for_client_report || client_report_coordinator_.is_idle();
+			const bool report_done =
+				!wait_for_client_report || client_report_coordinator_.is_idle();
 			return window_done && report_done;
 		};
 
