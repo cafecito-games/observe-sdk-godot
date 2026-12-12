@@ -77,9 +77,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/scons/core
-          key: core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'src/**', 'tests/**') }}
+          key: core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ hashFiles('SConstruct', 'src/**', 'tests/**') }}
           restore-keys: |
-            core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-
+            core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-
 
       - name: Fetch pinned doctest
         run: ./scripts/fetch-deps.sh doctest
@@ -454,9 +454,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/scons/android/${{ matrix.build_target }}-${{ matrix.build_variant }}
-          key: android-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.android-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'scripts/build-android-all.sh', 'scripts/extract-godot-lib.sh', 'src/**') }}
+          key: android-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.android-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-${{ hashFiles('SConstruct', 'scripts/build-android-all.sh', 'scripts/extract-godot-lib.sh', 'src/**') }}
           restore-keys: |
-            android-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.android-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-
+            android-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.android-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-
 
       - name: Fetch pinned Android native build dependencies
         run: ./scripts/fetch-deps.sh godot-cpp
@@ -654,9 +654,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/scons/apple/core-debug
-          key: apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-core-debug-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'src/**', 'tests/**') }}
+          key: apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-core-debug-${{ hashFiles('SConstruct', 'src/**', 'tests/**') }}
           restore-keys: |
-            apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-core-debug-
+            apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-core-debug-
 
       - name: Ensure SCons is installed
         run: command -v scons >/dev/null 2>&1 || brew install scons
@@ -753,9 +753,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/scons/apple/${{ matrix.build_target }}-${{ matrix.build_variant }}
-          key: apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'src/**') }}
+          key: apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-${{ hashFiles('SConstruct', 'src/**') }}
           restore-keys: |
-            apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-
+            apple-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-
 
       - name: Fetch pinned godot-cpp
         run: ./scripts/fetch-deps.sh godot-cpp

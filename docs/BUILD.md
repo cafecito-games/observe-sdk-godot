@@ -81,9 +81,9 @@ scons tests_only=yes use_tsan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
 ```
 
 SCons automatically emits `compile_commands.json` into `build/core-debug/` for `clang-tidy`.
-Core CI restores a toolchain- and source-specific SCons cache across the debug, AddressSanitizer,
-and ThreadSanitizer builds. SCons revalidates each restored output against its complete build
-signature, and every doctest binary still executes on every run.
+Core CI restores a toolchain-, dependency-pin-, and source-specific SCons cache across the debug,
+AddressSanitizer, and ThreadSanitizer builds. SCons revalidates each restored output against its
+complete build signature, and every doctest binary still executes on every run.
 
 ## 4. Platform builds
 
@@ -120,7 +120,8 @@ Swift tests, and direct iOS Swift builds run independently so they do not extend
 critical path. Pushes to `main` and manual qualification runs add `template_release` for every
 Apple lane, assemble both XCFramework variants, and enable full package reproducibility. CI caches
 SCons native and core-test compiler outputs, SwiftPM scratch data, and Xcode DerivedData under
-toolchain- and source-specific keys; restored SCons entries remain content-validated before use.
+toolchain-, dependency-pin-, and source-specific keys; restored SCons entries remain
+content-validated before use.
 Developers may opt into the same content-addressed compiler cache by setting
 `OBSERVE_SCONS_CACHE` to a writable directory before invoking SCons or
 `scripts/build-apple-xcframework.sh`.
