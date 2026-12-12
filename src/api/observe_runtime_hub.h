@@ -3,20 +3,22 @@
 
 #pragma once
 
+#include "api/observe_delivery_backend_sink.h"
+#include "api/observe_main_thread_dispatcher.h"
+#include "api/observe_producer_pipeline.h"
 #include "api/observe_scope_bridge.h"
+#include "api/observe_session_coordinator.h"
 #include "core/observe_config.h"
 #include "core/observe_error.h"
 #include "core/observe_hooks.h"
 #include "core/observe_lifecycle.h"
 #include "core/observe_records.h"
-#include "core/observe_validation.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -24,34 +26,7 @@
 #include <string>
 #include <vector>
 
-namespace observe::transport {
-class HttpTransportAdapter;
-struct DeliveryEngineHooks;
-} // namespace observe::transport
-
 namespace observe::api {
-
-/// Immutable point-in-time snapshot of cumulative admission, spool, retry, and delivery counters.
-struct DeliveryStatsSnapshot {
-	uint64_t accepted = 0U;
-	uint64_t sent = 0U;
-	uint64_t acknowledged = 0U;
-	uint64_t retried = 0U;
-	uint64_t rejected_invalid = 0U;
-	uint64_t rejected_queue_full = 0U;
-	uint64_t rejected_disabled = 0U;
-	uint64_t rejected_shutting_down = 0U;
-	uint64_t filtered_out = 0U;
-	uint64_t sampled_out = 0U;
-	uint64_t spooled = 0U;
-	uint64_t evicted_spool = 0U;
-	uint64_t quarantined = 0U;
-	uint64_t recovered = 0U;
-	uint64_t permanent_failures = 0U;
-	uint64_t client_reports_sent = 0U;
-	uint64_t dropped_delivery_outcomes = 0U;
-	uint64_t dropped_main_thread_events = 0U;
-};
 
 /// Pure-C++ asynchronous operation state decoupled from Godot RefCounted handles.
 /// Background threads update OperationState without ever touching Godot objects or signals.
@@ -121,119 +96,26 @@ struct OperationState {
 	}
 };
 
-/// Queued background notification marshaled onto Godot's main thread for signal emission.
-struct MainThreadEvent {
-	/// Discriminator identifying which ObserveSDK or ObserveOperation signal to emit.
-	enum class Kind : int32_t {
-		DeliverySucceeded = 0,
-		DeliveryFailed = 1,
-		TelemetryDropped = 2,
-		SdkDiagnostic = 3,
-		OperationCompleted = 4,
-	};
-
-	Kind kind = Kind::SdkDiagnostic;
-	std::string event_id;
-	core::ErrorCode error_code = core::ErrorCode::Ok;
-	std::string message;
-	core::DiscardReason discard_reason = core::DiscardReason::InvalidRecord;
-	core::TelemetryCategory category = core::TelemetryCategory::Error;
-	uint64_t count = 0U;
-	core::SeverityLevel diagnostic_level = core::SeverityLevel::Warning;
-	uint64_t operation_id = 0U;
-	uint64_t runtime_generation = 0U;
-};
-
-/// Callback invoked by a TelemetryBackendSink when an envelope reaches a terminal delivery outcome.
-using DeliveryOutcomeCallback = std::function<void(
-	const std::string &event_id, core::ErrorCode error_code, const std::string &message)>;
-
-/// Callback invoked by a TelemetryBackendSink when the backend drops telemetry asynchronously.
-using BackendDropCallback = std::function<void(core::DiscardReason reason,
-											   core::TelemetryCategory category, uint64_t count)>;
-
-/// Callback invoked by a TelemetryBackendSink when the backend emits an internal diagnostic.
-using BackendDiagnosticCallback =
-	std::function<void(core::SeverityLevel level, const std::string &message)>;
-
-/// Callback invoked when a non-blocking backend flush finishes.
-using AsyncFlushCompletionCallback = std::function<void(core::Status)>;
-
-/// Result of registering a non-blocking flush waiter on a TelemetryBackendSink.
-struct SinkAsyncFlushHandle {
-	uint64_t waiter_id = 0U;
-	bool completed_immediately = false;
-	core::Status immediate_status = core::Status::success();
-};
-
-/// Backend delivery seam consumed by ObserveRuntimeHub.
-/// Defaults to the durable DeliveryEngine backend sink.
-class TelemetryBackendSink {
-public:
-	virtual ~TelemetryBackendSink() = default;
-
-	/// Registers the callback invoked on terminal delivery acknowledgement or permanent failure.
-	virtual void set_delivery_callback(DeliveryOutcomeCallback callback) = 0;
-	/// Registers the callback invoked on asynchronous backend-originated telemetry drops.
-	virtual void set_drop_callback(BackendDropCallback /*callback*/) {}
-	/// Registers the callback invoked on backend-originated diagnostics.
-	virtual void set_diagnostic_callback(BackendDiagnosticCallback /*callback*/) {}
-	/// Registers a wakeup callback invoked outside backend locks when outcomes become available.
-	virtual void set_outcomes_available_callback(std::function<void()> /*callback*/) {}
-	/// Starts the delivery backend with validated `config`.
-	[[nodiscard]] virtual core::Status start(const core::ObserveConfig &config) = 0;
-	/// Non-blockingly admits an immutable event record; returns QueueFull when at capacity.
-	[[nodiscard]] virtual core::Status enqueue_event(core::EventRecord record) = 0;
-	/// Non-blockingly admits an immutable log record; returns QueueFull when at capacity.
-	[[nodiscard]] virtual core::Status enqueue_log(core::LogRecord record) = 0;
-	/// Non-blockingly admits an immutable metric record; returns QueueFull when at capacity.
-	[[nodiscard]] virtual core::Status enqueue_metric(core::MetricRecord record) = 0;
-	/// Non-blockingly admits an immutable transaction record; returns QueueFull when at capacity.
-	[[nodiscard]] virtual core::Status enqueue_transaction(core::TransactionRecord record) = 0;
-	/// Non-blockingly admits an immutable feedback record; returns QueueFull when at capacity.
-	[[nodiscard]] virtual core::Status enqueue_feedback(core::FeedbackRecord record) = 0;
-	/// Non-blockingly admits an immutable session record; returns QueueFull when at capacity.
-	[[nodiscard]] virtual core::Status enqueue_session(core::SessionRecord record) = 0;
-	/// Flushes accepted records up to the current sequence watermark within `timeout_ms`.
-	[[nodiscard]] virtual core::Status flush(uint32_t timeout_ms) = 0;
-	/// Registers a non-blocking flush waiter for the current accepted sequence watermark.
-	[[nodiscard]] virtual SinkAsyncFlushHandle
-	register_async_flush(AsyncFlushCompletionCallback callback) {
-		(void)callback;
-		return SinkAsyncFlushHandle{
-			.waiter_id = 0U,
-			.completed_immediately = true,
-			.immediate_status = flush(0U),
-		};
-	}
-	/// Cancels an active async flush waiter without deleting queued or spooled work.
-	virtual bool cancel_async_flush(uint64_t waiter_id) {
-		(void)waiter_id;
-		return false;
-	}
-	/// Persists pending records and stops background delivery workers within `timeout_ms`.
-	[[nodiscard]] virtual core::Status shutdown(uint32_t timeout_ms) = 0;
-	/// Notifies the backend that the host application entered the background to trigger flushing.
-	virtual void notify_background() {}
-	/// Polls any pending backend delivery outcomes and invokes the registered outcome callbacks.
-	virtual void poll_outcomes() {}
-	/// Polls pending backend delivery outcomes and returns the count of outcomes dropped due to
-	/// backend outcome-queue overflow since the previous poll.
-	[[nodiscard]] virtual uint64_t poll_outcomes_with_overflow() {
-		poll_outcomes();
-		return 0U;
-	}
-	/// Returns a thread-safe snapshot of backend delivery counters.
-	[[nodiscard]] virtual DeliveryStatsSnapshot stats() const = 0;
-};
-
-/// Creates a DeliveryEngine-backed sink using optional custom HTTP adapter and hooks (for tests).
-[[nodiscard]] std::shared_ptr<TelemetryBackendSink> create_delivery_engine_backend_sink(
-	std::shared_ptr<transport::HttpTransportAdapter> http_adapter = nullptr,
-	const transport::DeliveryEngineHooks *hooks = nullptr);
-
-/// Central C++ runtime hub wiring LifecycleManager, ScopeBridge, HookRegistry, validation,
-/// sampling, session tracking, main-thread event queueing, and the TelemetryBackendSink seam.
+/// Central C++ runtime hub facade and lifecycle orchestrator wiring LifecycleManager, ScopeBridge,
+/// HookRegistry, ProducerPipeline, SessionCoordinator, MainThreadDispatcher, and the
+/// TelemetryBackendSink seam.
+///
+/// Lock ownership and ordering:
+/// - Leaf locks (never held while acquiring another internal lock, invoking external callbacks,
+///   hooks, lifecycle observers, wakeup callbacks, or performing blocking sink calls):
+///   `CallbackBridge::mutex`, `sink_mutex_`, `integration_hooks_mutex_`,
+///   `MainThreadDispatcher::mutex_`, `SessionCoordinator::session_mutex_`,
+///   `DeliveryEngineBackendSink::mutex_`, `OperationState::mutex`.
+/// - `shutdown_mutex_` guards `shutdown_in_progress_`, `active_shutdown_waiters_`, and
+///   `last_shutdown_status_`. It may acquire `LifecycleManager::mutex_` internally, and is never
+///   held across `run_shutdown_preamble()`, `sink->shutdown()`, `complete_async_operation()`, or
+///   `stop_coordinator()`.
+/// - `AsyncCoordinator::lifecycle_mutex` serializes lazy coordinator worker startup against
+///   `stop_coordinator()` joins. When nested, lock order is strictly:
+///   `AsyncCoordinator::lifecycle_mutex` -> `AsyncCoordinator::timer_mutex` ->
+///   `OperationState::mutex`, or
+///   `AsyncCoordinator::lifecycle_mutex` -> `AsyncCoordinator::teardown_mutex`.
+///   Coordinator worker loops never acquire `AsyncCoordinator::lifecycle_mutex`.
 class ObserveRuntimeHub {
 public:
 	ObserveRuntimeHub();
@@ -246,8 +128,7 @@ public:
 
 	using LifecycleObserver =
 		std::function<void(bool initialized, const core::ObserveConfig &config)>;
-	using EventEnricher =
-		std::function<void(core::EventRecord &event, const core::ObserveConfig &config)>;
+	using EventEnricher = ProducerPipeline::EventEnricher;
 
 	/// Registers a callback invoked on initialization and shutdown transitions.
 	void add_lifecycle_observer(LifecycleObserver observer);
@@ -356,15 +237,9 @@ private:
 	struct CallbackBridge;
 
 	void wire_sink_callbacks(const std::shared_ptr<TelemetryBackendSink> &sink);
+	static void clear_sink_callbacks(const std::shared_ptr<TelemetryBackendSink> &sink);
 	[[nodiscard]] std::shared_ptr<TelemetryBackendSink> current_sink() const;
-	[[nodiscard]] core::CaptureResult check_accepting_state(core::TelemetryCategory category);
-	[[nodiscard]] core::ValidationLimits
-	validation_limits_for(const core::ObserveConfig &config) const;
-	void enqueue_main_thread_event(MainThreadEvent event);
-	void notify_backend_outcomes_available();
-	void on_delivery_outcome(const std::string &event_id, core::ErrorCode code,
-							 const std::string &message);
-	void increment_active_session_errors();
+	[[nodiscard]] std::vector<EventEnricher> snapshot_event_enrichers() const;
 	[[nodiscard]] std::shared_ptr<OperationState>
 	make_completed_operation(const core::Status &status) const;
 	[[nodiscard]] std::shared_ptr<OperationState> create_pending_operation_state();
@@ -387,6 +262,17 @@ private:
 	core::LifecycleManager lifecycle_;
 	ScopeBridge scope_bridge_;
 	core::HookRegistry hook_registry_;
+	MainThreadDispatcher dispatcher_;
+	SessionCoordinator session_coordinator_;
+
+	mutable std::mutex sink_mutex_;
+	std::shared_ptr<TelemetryBackendSink> sink_;
+
+	mutable std::mutex integration_hooks_mutex_;
+	std::vector<LifecycleObserver> lifecycle_observers_;
+	std::vector<EventEnricher> event_enrichers_;
+
+	ProducerPipeline producer_pipeline_;
 
 	std::shared_ptr<CallbackBridge> callback_bridge_;
 	std::shared_ptr<AsyncCoordinator> coordinator_;
@@ -397,34 +283,8 @@ private:
 	std::vector<std::shared_ptr<OperationState>> active_shutdown_waiters_;
 	core::Status last_shutdown_status_ = core::Status::success();
 
-	mutable std::mutex sink_mutex_;
-	std::shared_ptr<TelemetryBackendSink> sink_;
-
-	mutable std::mutex session_mutex_;
-	std::optional<core::SessionRecord> active_session_;
-
-	mutable std::mutex events_mutex_;
-	std::deque<MainThreadEvent> pending_events_;
-	std::vector<MainThreadEvent> pending_operation_completions_;
-	std::size_t max_pending_events_ = 4096U;
-	uint64_t pending_main_thread_overflow_ = 0U;
-	std::function<void()> main_thread_wakeup_;
-
-	mutable std::mutex integration_hooks_mutex_;
-	std::vector<LifecycleObserver> lifecycle_observers_;
-	std::vector<EventEnricher> event_enrichers_;
-
 	std::atomic<uint64_t> next_operation_id_{1U};
 	std::atomic<uint64_t> runtime_generation_{0U};
-
-	std::atomic<uint64_t> accepted_count_{0U};
-	std::atomic<uint64_t> rejected_invalid_count_{0U};
-	std::atomic<uint64_t> rejected_queue_full_count_{0U};
-	std::atomic<uint64_t> rejected_disabled_count_{0U};
-	std::atomic<uint64_t> rejected_shutting_down_count_{0U};
-	std::atomic<uint64_t> filtered_out_count_{0U};
-	std::atomic<uint64_t> sampled_out_count_{0U};
-	std::atomic<uint64_t> dropped_main_thread_events_{0U};
 };
 
 } // namespace observe::api
