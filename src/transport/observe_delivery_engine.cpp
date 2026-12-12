@@ -224,9 +224,10 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 				.sequence = 0U,
 			};
 		} else {
+			const auto now = std::chrono::steady_clock::now();
 			assigned_seq = ++last_accepted_seq_;
 			if (pending_queue_.empty()) {
-				oldest_pending_time_ = std::chrono::steady_clock::now();
+				oldest_pending_time_ = now;
 				should_notify = true;
 			}
 			pending_queue_.push_back(PendingRecord{
@@ -235,6 +236,7 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 				.category = category,
 				.event_id = std::move(event_id),
 				.payload = std::move(record),
+				.enqueued_at = now,
 			});
 			stats_.add_accepted(1U);
 			if (pending_queue_.size() >= config_.batch_size) {
@@ -1197,7 +1199,7 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 void DeliveryEngine::worker_main() {
 	std::unique_lock<std::mutex> lock(mutex_);
 	while (true) {
-		// 1. Drain startup-recovered spool entries in priority then FIFO order.
+		// 1. Drain startup-recovered spool entries in ascending persisted sequence (FIFO) order.
 		if (!recovered_queue_.empty() && !shutdown_deadline_expired_) {
 			RecoveredWorkItem work_item = std::move(recovered_queue_.front());
 			recovered_queue_.pop_front();
@@ -1244,7 +1246,7 @@ void DeliveryEngine::worker_main() {
 				select_next_batch(pending_queue_, config_.batch_size);
 			const std::size_t dispatched_record_count = batch_items.size();
 			if (!pending_queue_.empty()) {
-				oldest_pending_time_ = std::chrono::steady_clock::now();
+				oldest_pending_time_ = pending_queue_.front().enqueued_at;
 			} else {
 				background_flush_requested_ = false;
 			}

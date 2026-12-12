@@ -11,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <span>
 
 namespace observe::wire {
 namespace {
@@ -521,9 +522,94 @@ private:
 	return core::Status::success();
 }
 
+[[nodiscard]] core::Status validate_ordered_entries(const core::TelemetryBatch &batch) {
+	const std::size_t expected_total = batch.events.size() + batch.logs.size() +
+									   batch.metrics.size() + batch.transactions.size() +
+									   batch.feedbacks.size() + batch.sessions.size();
+	if (batch.ordered_entries.size() != expected_total) {
+		return core::Status::failure(
+			core::ErrorCode::InvalidArgument,
+			"telemetry batch ordered_entries count does not match typed record vectors");
+	}
+
+	std::vector<bool> seen_events(batch.events.size(), false);
+	std::vector<bool> seen_logs(batch.logs.size(), false);
+	std::vector<bool> seen_metrics(batch.metrics.size(), false);
+	std::vector<bool> seen_transactions(batch.transactions.size(), false);
+	std::vector<bool> seen_feedbacks(batch.feedbacks.size(), false);
+	std::vector<bool> seen_sessions(batch.sessions.size(), false);
+
+	const auto mark_seen = [](std::vector<bool> &seen, std::size_t index) -> bool {
+		if (index >= seen.size() || seen[index]) {
+			return false;
+		}
+		seen[index] = true;
+		return true;
+	};
+
+	for (const core::TelemetryBatchEntry &entry : batch.ordered_entries) {
+		bool valid = false;
+		switch (entry.kind) {
+		case core::TelemetryBatchRecordKind::Event:
+			valid = mark_seen(seen_events, entry.index);
+			break;
+		case core::TelemetryBatchRecordKind::Log:
+			valid = mark_seen(seen_logs, entry.index);
+			break;
+		case core::TelemetryBatchRecordKind::Metric:
+			valid = mark_seen(seen_metrics, entry.index);
+			break;
+		case core::TelemetryBatchRecordKind::Transaction:
+			valid = mark_seen(seen_transactions, entry.index);
+			break;
+		case core::TelemetryBatchRecordKind::Feedback:
+			valid = mark_seen(seen_feedbacks, entry.index);
+			break;
+		case core::TelemetryBatchRecordKind::Session:
+			valid = mark_seen(seen_sessions, entry.index);
+			break;
+		}
+		if (!valid) {
+			return core::Status::failure(
+				core::ErrorCode::InvalidArgument,
+				"telemetry batch ordered_entries contains an out-of-range or duplicate entry");
+		}
+	}
+	return core::Status::success();
+}
+
 [[nodiscard]] std::string resolve_envelope_event_id(const core::TelemetryBatch &batch) {
 	if (!batch.envelope_event_id.empty()) {
 		return batch.envelope_event_id;
+	}
+	if (!batch.ordered_entries.empty()) {
+		for (const core::TelemetryBatchEntry &entry : batch.ordered_entries) {
+			switch (entry.kind) {
+			case core::TelemetryBatchRecordKind::Event:
+				if (entry.index < batch.events.size() &&
+					!batch.events[entry.index].event_id.empty()) {
+					return batch.events[entry.index].event_id;
+				}
+				break;
+			case core::TelemetryBatchRecordKind::Feedback:
+				if (entry.index < batch.feedbacks.size() &&
+					!batch.feedbacks[entry.index].event_id.empty()) {
+					return batch.feedbacks[entry.index].event_id;
+				}
+				break;
+			case core::TelemetryBatchRecordKind::Transaction:
+				if (entry.index < batch.transactions.size() &&
+					!batch.transactions[entry.index].event_id.empty()) {
+					return batch.transactions[entry.index].event_id;
+				}
+				break;
+			case core::TelemetryBatchRecordKind::Log:
+			case core::TelemetryBatchRecordKind::Metric:
+			case core::TelemetryBatchRecordKind::Session:
+				break;
+			}
+		}
+		return {};
 	}
 	if (!batch.events.empty() && !batch.events.front().event_id.empty()) {
 		return batch.events.front().event_id;
@@ -537,7 +623,7 @@ private:
 	return {};
 }
 
-[[nodiscard]] core::Status encode_metrics_item(const std::vector<core::MetricRecord> &metrics,
+[[nodiscard]] core::Status encode_metrics_item(std::span<const core::MetricRecord *const> metrics,
 											   const EncodeOptions &options,
 											   EnvelopeBuilder &builder) {
 	JsonWriter writer(builder.remaining_bytes());
@@ -545,7 +631,8 @@ private:
 		return writer.status();
 	}
 
-	for (const core::MetricRecord &metric : metrics) {
+	for (const core::MetricRecord *metric_ptr : metrics) {
+		const core::MetricRecord &metric = *metric_ptr;
 		if (metric.name.empty()) {
 			return core::Status::failure(core::ErrorCode::InvalidArgument,
 										 "metric name must not be empty");
@@ -593,7 +680,7 @@ private:
 									metrics.size());
 }
 
-[[nodiscard]] core::Status encode_logs_item(const std::vector<core::LogRecord> &logs,
+[[nodiscard]] core::Status encode_logs_item(std::span<const core::LogRecord *const> logs,
 											const EncodeOptions &options,
 											EnvelopeBuilder &builder) {
 	JsonWriter writer(builder.remaining_bytes());
@@ -601,7 +688,8 @@ private:
 		return writer.status();
 	}
 
-	for (const core::LogRecord &log : logs) {
+	for (const core::LogRecord *log_ptr : logs) {
+		const core::LogRecord &log = *log_ptr;
 		if (!std::isfinite(log.timestamp_seconds)) {
 			return core::Status::failure(core::ErrorCode::NonFiniteNumber,
 										 "log timestamp must be finite");
@@ -1442,6 +1530,12 @@ std::pair<core::Status, EncodedEnvelope> encode_batch(const core::TelemetryBatch
 									  "batch sent_at timestamp must be finite"),
 				EncodedEnvelope{}};
 	}
+	if (!batch.ordered_entries.empty()) {
+		const core::Status order_status = validate_ordered_entries(batch);
+		if (!order_status.ok()) {
+			return {order_status, EncodedEnvelope{}};
+		}
+	}
 
 	const core::Status precheck_status = precheck_attachments(batch, options);
 	if (!precheck_status.ok()) {
@@ -1480,45 +1574,127 @@ std::pair<core::Status, EncodedEnvelope> encode_batch(const core::TelemetryBatch
 		}
 	}
 
-	if (!batch.metrics.empty()) {
-		const core::Status status = encode_metrics_item(batch.metrics, options, builder);
-		if (!status.ok()) {
-			return {status, EncodedEnvelope{}};
+	if (!batch.ordered_entries.empty()) {
+		std::size_t cursor = 0U;
+		while (cursor < batch.ordered_entries.size()) {
+			const core::TelemetryBatchEntry &entry = batch.ordered_entries[cursor];
+			switch (entry.kind) {
+			case core::TelemetryBatchRecordKind::Metric: {
+				std::vector<const core::MetricRecord *> metric_run;
+				while (cursor < batch.ordered_entries.size() &&
+					   batch.ordered_entries[cursor].kind ==
+						   core::TelemetryBatchRecordKind::Metric) {
+					metric_run.push_back(&batch.metrics[batch.ordered_entries[cursor].index]);
+					++cursor;
+				}
+				const core::Status status = encode_metrics_item(metric_run, options, builder);
+				if (!status.ok()) {
+					return {status, EncodedEnvelope{}};
+				}
+				break;
+			}
+			case core::TelemetryBatchRecordKind::Log: {
+				std::vector<const core::LogRecord *> log_run;
+				while (cursor < batch.ordered_entries.size() &&
+					   batch.ordered_entries[cursor].kind == core::TelemetryBatchRecordKind::Log) {
+					log_run.push_back(&batch.logs[batch.ordered_entries[cursor].index]);
+					++cursor;
+				}
+				const core::Status status = encode_logs_item(log_run, options, builder);
+				if (!status.ok()) {
+					return {status, EncodedEnvelope{}};
+				}
+				break;
+			}
+			case core::TelemetryBatchRecordKind::Event: {
+				const core::Status status =
+					encode_event_item(batch.events[entry.index], options, builder);
+				if (!status.ok()) {
+					return {status, EncodedEnvelope{}};
+				}
+				++cursor;
+				break;
+			}
+			case core::TelemetryBatchRecordKind::Feedback: {
+				const core::Status status =
+					encode_feedback_item(batch.feedbacks[entry.index], options, builder);
+				if (!status.ok()) {
+					return {status, EncodedEnvelope{}};
+				}
+				++cursor;
+				break;
+			}
+			case core::TelemetryBatchRecordKind::Transaction: {
+				const core::Status status =
+					encode_transaction_item(batch.transactions[entry.index], options, builder);
+				if (!status.ok()) {
+					return {status, EncodedEnvelope{}};
+				}
+				++cursor;
+				break;
+			}
+			case core::TelemetryBatchRecordKind::Session: {
+				const core::Status status =
+					encode_session_item(batch.sessions[entry.index], builder);
+				if (!status.ok()) {
+					return {status, EncodedEnvelope{}};
+				}
+				++cursor;
+				break;
+			}
+			}
 		}
-	}
-
-	if (!batch.logs.empty()) {
-		const core::Status status = encode_logs_item(batch.logs, options, builder);
-		if (!status.ok()) {
-			return {status, EncodedEnvelope{}};
+	} else {
+		if (!batch.metrics.empty()) {
+			std::vector<const core::MetricRecord *> metric_ptrs;
+			metric_ptrs.reserve(batch.metrics.size());
+			for (const core::MetricRecord &metric : batch.metrics) {
+				metric_ptrs.push_back(&metric);
+			}
+			const core::Status status = encode_metrics_item(metric_ptrs, options, builder);
+			if (!status.ok()) {
+				return {status, EncodedEnvelope{}};
+			}
 		}
-	}
 
-	for (const core::EventRecord &event : batch.events) {
-		const core::Status status = encode_event_item(event, options, builder);
-		if (!status.ok()) {
-			return {status, EncodedEnvelope{}};
+		if (!batch.logs.empty()) {
+			std::vector<const core::LogRecord *> log_ptrs;
+			log_ptrs.reserve(batch.logs.size());
+			for (const core::LogRecord &log : batch.logs) {
+				log_ptrs.push_back(&log);
+			}
+			const core::Status status = encode_logs_item(log_ptrs, options, builder);
+			if (!status.ok()) {
+				return {status, EncodedEnvelope{}};
+			}
 		}
-	}
 
-	for (const core::FeedbackRecord &feedback : batch.feedbacks) {
-		const core::Status status = encode_feedback_item(feedback, options, builder);
-		if (!status.ok()) {
-			return {status, EncodedEnvelope{}};
+		for (const core::EventRecord &event : batch.events) {
+			const core::Status status = encode_event_item(event, options, builder);
+			if (!status.ok()) {
+				return {status, EncodedEnvelope{}};
+			}
 		}
-	}
 
-	for (const core::TransactionRecord &transaction : batch.transactions) {
-		const core::Status status = encode_transaction_item(transaction, options, builder);
-		if (!status.ok()) {
-			return {status, EncodedEnvelope{}};
+		for (const core::FeedbackRecord &feedback : batch.feedbacks) {
+			const core::Status status = encode_feedback_item(feedback, options, builder);
+			if (!status.ok()) {
+				return {status, EncodedEnvelope{}};
+			}
 		}
-	}
 
-	for (const core::SessionRecord &session : batch.sessions) {
-		const core::Status status = encode_session_item(session, builder);
-		if (!status.ok()) {
-			return {status, EncodedEnvelope{}};
+		for (const core::TransactionRecord &transaction : batch.transactions) {
+			const core::Status status = encode_transaction_item(transaction, options, builder);
+			if (!status.ok()) {
+				return {status, EncodedEnvelope{}};
+			}
+		}
+
+		for (const core::SessionRecord &session : batch.sessions) {
+			const core::Status status = encode_session_item(session, builder);
+			if (!status.ok()) {
+				return {status, EncodedEnvelope{}};
+			}
 		}
 	}
 

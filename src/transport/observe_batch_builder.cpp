@@ -131,6 +131,7 @@ BuiltTelemetryBatch build_telemetry_batch(std::span<const PendingRecord> batch_i
 	std::map<core::TelemetryCategory, uint64_t> category_totals;
 	built.min_sequence = std::numeric_limits<uint64_t>::max();
 	built.max_sequence = 0U;
+	built.batch.ordered_entries.reserve(batch_items.size());
 
 	for (const PendingRecord &item : batch_items) {
 		built.batch.priority = higher_priority(built.batch.priority, item.priority);
@@ -144,32 +145,62 @@ BuiltTelemetryBatch build_telemetry_batch(std::span<const PendingRecord> batch_i
 			[&](const auto &value) {
 				using T = std::decay_t<decltype(value)>;
 				if constexpr (std::is_same_v<T, core::EventRecord>) {
+					const std::size_t index = built.batch.events.size();
 					built.batch.events.push_back(value);
+					built.batch.ordered_entries.push_back(core::TelemetryBatchEntry{
+						.kind = core::TelemetryBatchRecordKind::Event,
+						.index = index,
+					});
 					if (built.batch.trace_id.empty() && !value.trace_id.empty()) {
 						built.batch.trace_id = value.trace_id;
 					}
 				} else if constexpr (std::is_same_v<T, core::LogRecord>) {
+					const std::size_t index = built.batch.logs.size();
 					built.batch.logs.push_back(value);
+					built.batch.ordered_entries.push_back(core::TelemetryBatchEntry{
+						.kind = core::TelemetryBatchRecordKind::Log,
+						.index = index,
+					});
 					if (built.batch.trace_id.empty() && !value.trace_id.empty()) {
 						built.batch.trace_id = value.trace_id;
 					}
 				} else if constexpr (std::is_same_v<T, core::MetricRecord>) {
+					const std::size_t index = built.batch.metrics.size();
 					built.batch.metrics.push_back(value);
+					built.batch.ordered_entries.push_back(core::TelemetryBatchEntry{
+						.kind = core::TelemetryBatchRecordKind::Metric,
+						.index = index,
+					});
 					if (built.batch.trace_id.empty() && !value.trace_id.empty()) {
 						built.batch.trace_id = value.trace_id;
 					}
 				} else if constexpr (std::is_same_v<T, core::TransactionRecord>) {
+					const std::size_t index = built.batch.transactions.size();
 					built.batch.transactions.push_back(value);
+					built.batch.ordered_entries.push_back(core::TelemetryBatchEntry{
+						.kind = core::TelemetryBatchRecordKind::Transaction,
+						.index = index,
+					});
 					if (built.batch.trace_id.empty() && !value.trace_id.empty()) {
 						built.batch.trace_id = value.trace_id;
 					}
 				} else if constexpr (std::is_same_v<T, core::FeedbackRecord>) {
+					const std::size_t index = built.batch.feedbacks.size();
 					built.batch.feedbacks.push_back(value);
+					built.batch.ordered_entries.push_back(core::TelemetryBatchEntry{
+						.kind = core::TelemetryBatchRecordKind::Feedback,
+						.index = index,
+					});
 					if (built.batch.trace_id.empty() && !value.trace_id.empty()) {
 						built.batch.trace_id = value.trace_id;
 					}
 				} else if constexpr (std::is_same_v<T, core::SessionRecord>) {
+					const std::size_t index = built.batch.sessions.size();
 					built.batch.sessions.push_back(value);
+					built.batch.ordered_entries.push_back(core::TelemetryBatchEntry{
+						.kind = core::TelemetryBatchRecordKind::Session,
+						.index = index,
+					});
 				}
 			},
 			item.payload);

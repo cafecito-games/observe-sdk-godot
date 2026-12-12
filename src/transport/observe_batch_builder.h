@@ -7,6 +7,7 @@
 #include "core/observe_records.h"
 #include "transport/observe_spool.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -28,6 +29,7 @@ struct PendingRecord {
 	core::TelemetryCategory category = core::TelemetryCategory::Error;
 	std::string event_id;
 	TelemetryRecordVariant payload;
+	std::chrono::steady_clock::time_point enqueued_at{};
 };
 
 struct BuiltTelemetryBatch {
@@ -62,8 +64,9 @@ record_category(const TelemetryRecordVariant &record) noexcept;
 [[nodiscard]] std::vector<PendingRecord> select_next_batch(std::deque<PendingRecord> &pending_queue,
 														   std::size_t max_batch_size);
 
-// Builds an immutable `core::TelemetryBatch` together with deterministic category totals,
-// non-empty event IDs, promoted priority, first non-empty trace_id, and inclusive sequence bounds.
+// Builds an immutable `core::TelemetryBatch` preserving admission order via `ordered_entries`,
+// together with deterministic category totals, non-empty event IDs, promoted priority, first
+// non-empty trace_id, and inclusive sequence bounds.
 [[nodiscard]] BuiltTelemetryBatch build_telemetry_batch(std::span<const PendingRecord> batch_items,
 														double sent_at_seconds);
 

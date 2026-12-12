@@ -193,7 +193,9 @@ writes, quarantines malformed entries, and schedules valid entries oldest first.
 
 The spool uses explicit priority classes so crash/error evidence survives ordinary telemetry
 pressure. Any oldest-first eviction is counted and produces a later client report; nothing is
-deleted silently. A corrupt file is quarantined, bounded, and never interpreted as delivered.
+deleted silently. A corrupt file is quarantined, bounded, and never interpreted as delivered. See
+[ADR 0010](decisions/0010-fifo-batching-and-spool-replay-with-priority-eviction.md) for the exact
+separation between FIFO mixed-batch/replay ordering and priority-protected eviction.
 
 ### Retry classification
 

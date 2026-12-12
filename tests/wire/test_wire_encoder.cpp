@@ -6,6 +6,7 @@
 
 #include "wire/observe_wire.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -634,6 +635,236 @@ void test_negative_envelope_cases() {
 	}
 }
 
+struct DecodedEnvelopeItem {
+	std::string type;
+	std::string header_json;
+	std::string payload;
+	std::size_t item_count = 0U;
+};
+
+struct DecodedEnvelope {
+	std::string header_json;
+	std::vector<DecodedEnvelopeItem> items;
+};
+
+std::string extract_json_string_field(std::string_view json, std::string_view key) {
+	const std::string needle = "\"" + std::string(key) + "\":\"";
+	const std::size_t pos = json.find(needle);
+	if (pos == std::string_view::npos) {
+		return {};
+	}
+	const std::size_t value_start = pos + needle.size();
+	const std::size_t value_end = json.find('"', value_start);
+	if (value_end == std::string_view::npos) {
+		return {};
+	}
+	return std::string(json.substr(value_start, value_end - value_start));
+}
+
+std::size_t extract_json_uint_field(std::string_view json, std::string_view key) {
+	const std::string needle = "\"" + std::string(key) + "\":";
+	const std::size_t pos = json.find(needle);
+	if (pos == std::string_view::npos) {
+		return 0U;
+	}
+	const std::size_t start = pos + needle.size();
+	std::size_t end = start;
+	while (end < json.size() && json[end] >= '0' && json[end] <= '9') {
+		++end;
+	}
+	std::size_t value = 0U;
+	const auto [ptr, ec] = std::from_chars(json.data() + start, json.data() + end, value);
+	if (ec != std::errc{} || ptr != json.data() + end) {
+		return 0U;
+	}
+	return value;
+}
+
+DecodedEnvelope decode_envelope_bytes(const std::vector<uint8_t> &bytes) {
+	DecodedEnvelope decoded;
+	const std::string_view view(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+	const std::size_t header_end = view.find('\n');
+	REQUIRE(header_end != std::string_view::npos);
+	decoded.header_json = std::string(view.substr(0U, header_end));
+
+	std::size_t pos = header_end + 1U;
+	while (pos < view.size()) {
+		if (view[pos] == '\n') {
+			++pos;
+			continue;
+		}
+		const std::size_t item_header_end = view.find('\n', pos);
+		REQUIRE(item_header_end != std::string_view::npos);
+		const std::string_view item_header = view.substr(pos, item_header_end - pos);
+		pos = item_header_end + 1U;
+
+		DecodedEnvelopeItem item;
+		item.header_json = std::string(item_header);
+		item.type = extract_json_string_field(item_header, "type");
+		item.item_count = extract_json_uint_field(item_header, "item_count");
+		const std::size_t payload_length = extract_json_uint_field(item_header, "length");
+		REQUIRE(pos + payload_length <= view.size());
+		item.payload = std::string(view.substr(pos, payload_length));
+		pos += payload_length;
+		if (pos < view.size() && view[pos] == '\n') {
+			++pos;
+		}
+		decoded.items.push_back(std::move(item));
+	}
+	return decoded;
+}
+
+void test_ordered_entries_mixed_runs_and_validation() {
+	const observe::wire::EncodeOptions options = make_default_options();
+
+	observe::core::TelemetryBatch batch;
+	batch.sent_at_seconds = kDefaultFixtureTimestamp;
+	batch.trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+	observe::core::LogRecord log_a1;
+	log_a1.timestamp_seconds = kDefaultFixtureTimestamp;
+	log_a1.level = observe::core::SeverityLevel::Info;
+	log_a1.body = "log-A1";
+	log_a1.trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	batch.logs.push_back(log_a1);
+	batch.ordered_entries.push_back(observe::core::TelemetryBatchEntry{
+		.kind = observe::core::TelemetryBatchRecordKind::Log,
+		.index = 0U,
+	});
+
+	observe::core::LogRecord log_a2;
+	log_a2.timestamp_seconds = kDefaultFixtureTimestamp + 0.01;
+	log_a2.level = observe::core::SeverityLevel::Warning;
+	log_a2.body = "log-A2";
+	log_a2.trace_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+	batch.logs.push_back(log_a2);
+	batch.ordered_entries.push_back(observe::core::TelemetryBatchEntry{
+		.kind = observe::core::TelemetryBatchRecordKind::Log,
+		.index = 1U,
+	});
+
+	observe::core::EventRecord event_b;
+	event_b.event_id = std::string(kEventId);
+	event_b.timestamp_seconds = kDefaultFixtureTimestamp + 0.02;
+	event_b.level = observe::core::SeverityLevel::Error;
+	event_b.message = "event-B";
+	event_b.trace_id = "cccccccccccccccccccccccccccccccc";
+	batch.events.push_back(event_b);
+	batch.ordered_entries.push_back(observe::core::TelemetryBatchEntry{
+		.kind = observe::core::TelemetryBatchRecordKind::Event,
+		.index = 0U,
+	});
+
+	observe::core::MetricRecord metric_c1;
+	metric_c1.timestamp_seconds = kDefaultFixtureTimestamp + 0.03;
+	metric_c1.kind = observe::core::MetricKind::Counter;
+	metric_c1.name = "metric.C1";
+	metric_c1.value = 1.0;
+	metric_c1.trace_id = "dddddddddddddddddddddddddddddddd";
+	batch.metrics.push_back(metric_c1);
+	batch.ordered_entries.push_back(observe::core::TelemetryBatchEntry{
+		.kind = observe::core::TelemetryBatchRecordKind::Metric,
+		.index = 0U,
+	});
+
+	observe::core::MetricRecord metric_c2;
+	metric_c2.timestamp_seconds = kDefaultFixtureTimestamp + 0.04;
+	metric_c2.kind = observe::core::MetricKind::Gauge;
+	metric_c2.name = "metric.C2";
+	metric_c2.value = 2.0;
+	metric_c2.trace_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+	batch.metrics.push_back(metric_c2);
+	batch.ordered_entries.push_back(observe::core::TelemetryBatchEntry{
+		.kind = observe::core::TelemetryBatchRecordKind::Metric,
+		.index = 1U,
+	});
+
+	observe::core::LogRecord log_d;
+	log_d.timestamp_seconds = kDefaultFixtureTimestamp + 0.05;
+	log_d.level = observe::core::SeverityLevel::Error;
+	log_d.body = "log-D";
+	log_d.trace_id = "ffffffffffffffffffffffffffffffff";
+	batch.logs.push_back(log_d);
+	batch.ordered_entries.push_back(observe::core::TelemetryBatchEntry{
+		.kind = observe::core::TelemetryBatchRecordKind::Log,
+		.index = 2U,
+	});
+
+	observe::core::ClientReportRecord report;
+	report.timestamp_seconds = kDefaultFixtureTimestamp + 0.06;
+	report.discarded_events.push_back(
+		observe::core::DiscardedEventCount{observe::core::DiscardReason::QueueOverflow,
+										   observe::core::TelemetryCategory::LogItem, 1U});
+	batch.client_reports.push_back(report);
+
+	const auto [status, encoded] = observe::wire::encode_batch(batch, options);
+	REQUIRE(status.ok());
+	CHECK(encoded.envelope_event_id == kEventId);
+	CHECK(encoded.item_count == 5U);
+
+	const DecodedEnvelope decoded = decode_envelope_bytes(encoded.bytes);
+	REQUIRE(decoded.items.size() == 5U);
+
+	// 1. Contiguous logs A1, A2 batched together.
+	CHECK(decoded.items[0].type == "log");
+	CHECK(decoded.items[0].item_count == 2U);
+	const std::size_t a1_pos = decoded.items[0].payload.find("\"body\":\"log-A1\"");
+	const std::size_t a2_pos = decoded.items[0].payload.find("\"body\":\"log-A2\"");
+	CHECK(a1_pos != std::string::npos);
+	CHECK(a2_pos != std::string::npos);
+	CHECK(a1_pos < a2_pos);
+	CHECK(decoded.items[0].payload.find("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != std::string::npos);
+	CHECK(decoded.items[0].payload.find("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") != std::string::npos);
+
+	// 2. Event B.
+	CHECK(decoded.items[1].type == "event");
+	CHECK(decoded.items[1].payload.find("\"message\":\"event-B\"") != std::string::npos);
+	CHECK(decoded.items[1].payload.find("cccccccccccccccccccccccccccccccc") != std::string::npos);
+
+	// 3. Contiguous metrics C1, C2 batched together.
+	CHECK(decoded.items[2].type == "trace_metric");
+	CHECK(decoded.items[2].item_count == 2U);
+	const std::size_t c1_pos = decoded.items[2].payload.find("\"name\":\"metric.C1\"");
+	const std::size_t c2_pos = decoded.items[2].payload.find("\"name\":\"metric.C2\"");
+	CHECK(c1_pos != std::string::npos);
+	CHECK(c2_pos != std::string::npos);
+	CHECK(c1_pos < c2_pos);
+	CHECK(decoded.items[2].payload.find("dddddddddddddddddddddddddddddddd") != std::string::npos);
+	CHECK(decoded.items[2].payload.find("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") != std::string::npos);
+
+	// 4. Trailing log D emitted after metric C2, not merged into the earlier log run.
+	CHECK(decoded.items[3].type == "log");
+	CHECK(decoded.items[3].item_count == 1U);
+	CHECK(decoded.items[3].payload.find("\"body\":\"log-D\"") != std::string::npos);
+	CHECK(decoded.items[3].payload.find("ffffffffffffffffffffffffffffffff") != std::string::npos);
+
+	// 5. Attached client report remains at the end.
+	CHECK(decoded.items[4].type == "client_report");
+
+	// Fail-closed validation: mismatched count, out-of-range index, and duplicate index.
+	{
+		observe::core::TelemetryBatch short_order = batch;
+		short_order.ordered_entries.pop_back();
+		const auto [bad_status, bad_encoded] = observe::wire::encode_batch(short_order, options);
+		CHECK(bad_status.code == observe::core::ErrorCode::InvalidArgument);
+		CHECK(bad_encoded.bytes.empty());
+	}
+	{
+		observe::core::TelemetryBatch oob_order = batch;
+		oob_order.ordered_entries.back().index = 99U;
+		const auto [bad_status, bad_encoded] = observe::wire::encode_batch(oob_order, options);
+		CHECK(bad_status.code == observe::core::ErrorCode::InvalidArgument);
+		CHECK(bad_encoded.bytes.empty());
+	}
+	{
+		observe::core::TelemetryBatch dup_order = batch;
+		dup_order.ordered_entries.back().index = 0U;
+		const auto [bad_status, bad_encoded] = observe::wire::encode_batch(dup_order, options);
+		CHECK(bad_status.code == observe::core::ErrorCode::InvalidArgument);
+		CHECK(bad_encoded.bytes.empty());
+	}
+}
+
 void test_concurrent_encoding_determinism() {
 	const observe::wire::EncodeOptions options = make_default_options();
 	const observe::core::TelemetryBatch batch = make_event_with_attachment_batch();
@@ -688,6 +919,9 @@ TEST_CASE("Golden envelope fixtures match deterministically for all item types")
 }
 TEST_CASE("Envelope encoder rejects oversized attachments, oversized envelopes, and bad inputs") {
 	test_negative_envelope_cases();
+}
+TEST_CASE("Ordered telemetry batches preserve mixed admission order and coalesce contiguous runs") {
+	test_ordered_entries_mixed_runs_and_validation();
 }
 TEST_CASE("Concurrent envelope encoding is deterministic and race-free") {
 	test_concurrent_encoding_determinism();

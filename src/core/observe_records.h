@@ -5,6 +5,7 @@
 
 #include "core/observe_error.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -308,6 +309,24 @@ struct ClientReportRecord {
 	[[nodiscard]] bool operator==(const ClientReportRecord &) const = default;
 };
 
+/// Identifies which typed record vector holds a telemetry item inside `TelemetryBatch`.
+enum class TelemetryBatchRecordKind : int32_t {
+	Event = 0,
+	Log = 1,
+	Metric = 2,
+	Transaction = 3,
+	Feedback = 4,
+	Session = 5,
+};
+
+/// Admission-order index into the typed record vectors of `TelemetryBatch`.
+struct TelemetryBatchEntry {
+	TelemetryBatchRecordKind kind = TelemetryBatchRecordKind::Event;
+	std::size_t index = 0U;
+
+	[[nodiscard]] bool operator==(const TelemetryBatchEntry &) const = default;
+};
+
 /// Prioritized batch of immutable telemetry records encoded into a single outbound envelope.
 struct TelemetryBatch {
 	std::string envelope_event_id;
@@ -320,6 +339,7 @@ struct TelemetryBatch {
 	std::vector<FeedbackRecord> feedbacks;
 	std::vector<SessionRecord> sessions;
 	std::vector<ClientReportRecord> client_reports;
+	std::vector<TelemetryBatchEntry> ordered_entries;
 	PriorityClass priority = PriorityClass::Standard;
 
 	[[nodiscard]] bool empty() const noexcept {

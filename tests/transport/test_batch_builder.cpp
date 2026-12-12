@@ -5,10 +5,13 @@
 #include <doctest.h>
 
 #include "transport/observe_batch_builder.h"
+#include "wire/observe_envelope.h"
 
+#include <charconv>
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -292,6 +295,147 @@ TEST_CASE("build_telemetry_batch promotes priority and preserves totals, ids, tr
 	CHECK(find_category_count(TelemetryCategory::Transaction) == 1U);
 	CHECK(find_category_count(TelemetryCategory::Feedback) == 1U);
 	CHECK(find_category_count(TelemetryCategory::Session) == 1U);
+
+	REQUIRE(built.batch.ordered_entries.size() == 7U);
+	CHECK(built.batch.ordered_entries[0] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Log, .index = 0U});
+	CHECK(built.batch.ordered_entries[1] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Metric, .index = 0U});
+	CHECK(built.batch.ordered_entries[2] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Event, .index = 0U});
+	CHECK(built.batch.ordered_entries[3] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Log, .index = 1U});
+	CHECK(built.batch.ordered_entries[4] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Transaction, .index = 0U});
+	CHECK(built.batch.ordered_entries[5] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Feedback, .index = 0U});
+	CHECK(built.batch.ordered_entries[6] ==
+		  TelemetryBatchEntry{.kind = TelemetryBatchRecordKind::Session, .index = 0U});
+}
+
+TEST_CASE("build_telemetry_batch and wire encoder preserve mixed FIFO order and batch adjacent "
+		  "runs") {
+	using namespace observe::wire;
+
+	auto parse_items = [](const std::vector<uint8_t> &bytes) {
+		struct Item {
+			std::string type;
+			std::string payload;
+			std::size_t item_count = 0U;
+		};
+		std::vector<Item> items;
+		const std::string_view view(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+		const std::size_t header_end = view.find('\n');
+		REQUIRE(header_end != std::string_view::npos);
+		std::size_t pos = header_end + 1U;
+		while (pos < view.size()) {
+			if (view[pos] == '\n') {
+				++pos;
+				continue;
+			}
+			const std::size_t item_end = view.find('\n', pos);
+			REQUIRE(item_end != std::string_view::npos);
+			const std::string_view hdr = view.substr(pos, item_end - pos);
+			pos = item_end + 1U;
+
+			const auto get_str = [&](std::string_view key) -> std::string {
+				const std::string needle = "\"" + std::string(key) + "\":\"";
+				const std::size_t start = hdr.find(needle);
+				if (start == std::string_view::npos) {
+					return {};
+				}
+				const std::size_t val_start = start + needle.size();
+				const std::size_t val_end = hdr.find('"', val_start);
+				return val_end == std::string_view::npos
+						   ? std::string{}
+						   : std::string(hdr.substr(val_start, val_end - val_start));
+			};
+			const auto get_uint = [&](std::string_view key) -> std::size_t {
+				const std::string needle = "\"" + std::string(key) + "\":";
+				const std::size_t start = hdr.find(needle);
+				if (start == std::string_view::npos) {
+					return 0U;
+				}
+				const std::size_t val_start = start + needle.size();
+				std::size_t val_end = val_start;
+				while (val_end < hdr.size() && hdr[val_end] >= '0' && hdr[val_end] <= '9') {
+					++val_end;
+				}
+				std::size_t out = 0U;
+				(void)std::from_chars(hdr.data() + val_start, hdr.data() + val_end, out);
+				return out;
+			};
+
+			const std::size_t len = get_uint("length");
+			REQUIRE(pos + len <= view.size());
+			items.push_back(Item{
+				.type = get_str("type"),
+				.payload = std::string(view.substr(pos, len)),
+				.item_count = get_uint("item_count"),
+			});
+			pos += len;
+			if (pos < view.size() && view[pos] == '\n') {
+				++pos;
+			}
+		}
+		return items;
+	};
+
+	std::deque<PendingRecord> queue;
+	queue.push_back(make_pending(1U, make_log("log-A1", "11111111111111111111111111111111")));
+	queue.push_back(make_pending(2U, make_log("log-A2", "22222222222222222222222222222222")));
+	queue.push_back(
+		make_pending(3U, make_event("33333333333333333333333333333333", SeverityLevel::Error, false,
+									"33333333333333333333333333333333")));
+	queue.push_back(make_pending(4U, make_metric("metric.C1", "44444444444444444444444444444444")));
+	queue.push_back(make_pending(5U, make_metric("metric.C2", "55555555555555555555555555555555")));
+	queue.push_back(make_pending(6U, make_log("log-D", "66666666666666666666666666666666")));
+
+	const std::vector<PendingRecord> selected = select_next_batch(queue, 10U);
+	REQUIRE(selected.size() == 6U);
+	CHECK(queue.empty());
+
+	const BuiltTelemetryBatch built = build_telemetry_batch(selected, 1767225620.0);
+	EncodeOptions options;
+	options.sdk_name = "observe-godot";
+	options.sdk_version = "0.1.0-dev";
+	const auto [status, encoded] = encode_batch(built.batch, options);
+	REQUIRE(status.ok());
+
+	const auto items = parse_items(encoded.bytes);
+	REQUIRE(items.size() == 4U);
+	CHECK(items[0].type == "log");
+	CHECK(items[0].item_count == 2U);
+	CHECK(items[0].payload.find("log-A1") < items[0].payload.find("log-A2"));
+	CHECK(items[1].type == "event");
+	CHECK(items[1].payload.find("33333333333333333333333333333333") != std::string::npos);
+	CHECK(items[2].type == "trace_metric");
+	CHECK(items[2].item_count == 2U);
+	CHECK(items[2].payload.find("metric.C1") < items[2].payload.find("metric.C2"));
+	CHECK(items[3].type == "log");
+	CHECK(items[3].item_count == 1U);
+	CHECK(items[3].payload.find("log-D") != std::string::npos);
+
+	// Splitting preserves exact FIFO order across halves.
+	auto [left, right] = split_batch_in_half(selected);
+	const BuiltTelemetryBatch built_left = build_telemetry_batch(left, 1767225620.0);
+	const BuiltTelemetryBatch built_right = build_telemetry_batch(right, 1767225620.0);
+	const auto [left_status, left_encoded] = encode_batch(built_left.batch, options);
+	const auto [right_status, right_encoded] = encode_batch(built_right.batch, options);
+	REQUIRE(left_status.ok());
+	REQUIRE(right_status.ok());
+
+	const auto left_items = parse_items(left_encoded.bytes);
+	const auto right_items = parse_items(right_encoded.bytes);
+	REQUIRE(left_items.size() == 2U);
+	CHECK(left_items[0].type == "log");
+	CHECK(left_items[0].item_count == 2U);
+	CHECK(left_items[1].type == "event");
+	REQUIRE(right_items.size() == 2U);
+	CHECK(right_items[0].type == "trace_metric");
+	CHECK(right_items[0].item_count == 2U);
+	CHECK(right_items[1].type == "log");
+	CHECK(right_items[1].item_count == 1U);
 }
 
 TEST_CASE("split_batch_in_half deterministically partitions while preserving sequence order") {
