@@ -1,0 +1,17 @@
+; Engine configuration file.
+; Fixture consumer project for scripts/test-android-export.sh --editor-only.
+config_version=5
+
+[application]
+
+config/name="Observe Android Export Check"
+config/features=PackedStringArray("4.7")
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/observe/plugin.cfg", "res://addons/observe_export_check/plugin.cfg")
+
+[observe]
+
+limits/batch_size=42
+common/environment="fixture-env"

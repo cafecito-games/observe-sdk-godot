@@ -477,6 +477,11 @@ jobs:
             grep -Eq '[[:space:]]t[[:space:]]+_ULx86_64_step$' <<< "${syms}"
           done
 
+      - name: Verify Android export registration (editor-only)
+        run: |
+          ./scripts/test-android-export.sh --editor-only \
+            --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+
       - name: Check generated Godot XML docs drift
         run: |
           if find addons/observe/doc_classes -maxdepth 1 -type f -name 'Observe*.xml' 2>/dev/null | grep -q .; then

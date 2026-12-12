@@ -1,0 +1,19 @@
+; Engine configuration file.
+; Clean Gradle-export consumer for scripts/test-android-export.sh --gradle. Observe is
+; installed by gpm and enabled here exactly as a game would enable it.
+config_version=5
+
+[application]
+
+config/name="Observe Android Export Consumer"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7")
+config/icon="res://addons/observe/icons/observe.svg"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/observe/plugin.cfg")
+
+[rendering]
+
+textures/vram_compression/import_etc2_astc=true

@@ -89,6 +89,12 @@ Every item below must pass on the exact release-candidate commit before tagging 
 - [ ] Android `arm64-v8a` & `x86_64`: `./scripts/build-android-all.sh` passes (`llvm-readelf`
       confirms AArch64 + X86-64 only, `NT_GNU_BUILD_ID` present, zero 32-bit libs, shared AAR clean
       of `godot-lib` and Sentry, JUnit4 + Android Lint green).
+- [ ] Android Gradle export: `./scripts/test-android-export.sh --gradle` passes on a host with the
+      toolchain pins in `docs/BUILD.md` (clean `gpm`-installed consumer, release AAB and debug APK
+      for `arm64-v8a` + `x86_64`, exactly one DEX definition of
+      `Lgames/cafecito/observe/ObserveGodotPlugin;` and one
+      `org.godotengine.plugin.v2.ObserveAndroidPlugin` metadata entry per artifact, matching native
+      library per ABI, and a disabled-plugin control export with both indicators absent).
 - [ ] Debug symbols extracted via `scripts/extract-debug-symbols.sh` before stripping release
       binaries; symbols archived alongside the release for DIF upload.
 - [ ] `gpm >= 0.6.1` packaging verification (`./scripts/test-package-addon <version>`) passes:

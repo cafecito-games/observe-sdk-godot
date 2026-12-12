@@ -32,6 +32,23 @@ Run the pinned Cafecito Linux editor/runtime:
 - screenshot/scene-tree/feedback resources where headless behavior permits;
 - automatic metrics lifecycle.
 
+### Android export registration tests
+
+`scripts/test-android-export.sh --editor-only` runs the shipped editor plugin inside a real
+headless editor session and asserts the Android export contract: one registration per enable,
+Android-only platform support, the exact one-element library array for both debug flags, and
+present -> absent -> restored resolution of the installed AAR. A host-only install and a
+disabled-plugin control prove nothing is contributed without the Android slice or without the
+plugin.
+
+`scripts/test-android-export.sh --gradle` proves the final app contents. It packages the candidate
+addon, installs it into clean consumer projects with `gpm`, exports a release AAB and a debug APK
+with the pinned Android build template, and inspects the compiled manifests and every
+`classes*.dex`. Each artifact must contain exactly one DEX definition of
+`Lgames/cafecito/observe/ObserveGodotPlugin;`, exactly one application metadata entry mapping
+`org.godotengine.plugin.v2.ObserveAndroidPlugin` to that class, and the matching Observe native
+library for both supported ABIs. A disabled-plugin control export must show both indicators absent.
+
 ### Live Observe black-box tests
 
 Start a pinned Observe server, configure a project, run a standalone fixture game, flush, then query

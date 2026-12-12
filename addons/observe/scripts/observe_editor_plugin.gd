@@ -8,17 +8,71 @@ extends EditorPlugin
 ##
 ## Registers all [code]observe/*[/code] Project Settings with their defaults and
 ## Inspector property hints when the plugin enters the editor scene tree,
-## preserving any values already configured by the project.
+## preserving any values already configured by the project. While enabled it also
+## contributes the installed Android bridge AAR to Gradle-based Android exports so
+## games need no export code of their own.
+
+
+## Contributes the installed Observe Android bridge AAR to Gradle-based Android
+## exports.
+##
+## Godot's Android Gradle exporter resolves local plugin libraries relative to
+## [code]res://addons/[/code], so the contributed entry is the addon-relative path of
+## the AAR staged by the shared Android artifact. The same release AAR serves debug
+## and release exports and both supported ABIs; its Godot v2 plugin binding lives
+## inside the archive, so no manifest injection or Gradle dependency is declared here.
+class _ObserveAndroidExportPlugin extends EditorExportPlugin:
+	## Path of the installed AAR relative to [code]res://addons/[/code], as Godot's
+	## Android Gradle exporter resolves local plugin libraries.
+	const _AAR_RELATIVE_PATH := "observe/bin/android/observe-android-plugin-release.aar"
+
+	## Resource path of the same AAR, used only for the existence check.
+	const _AAR_RESOURCE_PATH := "res://addons/" + _AAR_RELATIVE_PATH
+
+	func _get_name() -> String:
+		return "ObserveAndroidPlugin"
+
+	func _supports_platform(platform: EditorExportPlatform) -> bool:
+		return platform is EditorExportPlatformAndroid
+
+	## Returns the single installed AAR, or nothing when the Android slice is not
+	## installed. The result is never cached, so installing or removing the slice takes
+	## effect on the next export without restarting the editor.
+	func _get_android_libraries(_platform: EditorExportPlatform, _debug: bool) -> PackedStringArray:
+		if FileAccess.file_exists(_AAR_RESOURCE_PATH):
+			return PackedStringArray([_AAR_RELATIVE_PATH])
+		return PackedStringArray()
+
 
 var _registered_keys: PackedStringArray = PackedStringArray()
+var _android_export_plugin: _ObserveAndroidExportPlugin = null
 
 
 func _enter_tree() -> void:
 	_register_project_settings()
+	_register_android_export_plugin()
 
 
 func _exit_tree() -> void:
+	_unregister_android_export_plugin()
 	_registered_keys.clear()
+
+
+## Registers exactly one Android export plugin instance. Calling this again while an
+## instance is live is a no-op, so repeated enables never accumulate registrations.
+func _register_android_export_plugin() -> void:
+	if _android_export_plugin != null:
+		return
+	_android_export_plugin = _ObserveAndroidExportPlugin.new()
+	add_export_plugin(_android_export_plugin)
+
+
+## Removes the live Android export plugin instance, if any, and clears the reference.
+func _unregister_android_export_plugin() -> void:
+	if _android_export_plugin == null:
+		return
+	remove_export_plugin(_android_export_plugin)
+	_android_export_plugin = null
 
 
 func _define_setting(

@@ -136,6 +136,16 @@ tasks:
             -derivedDataPath "${tmp_dd}/simulator" \
             CODE_SIGNING_ALLOWED=NO
 
+  test:android-export:
+    desc: Verify the editor plugin's Android export registration without an Android SDK
+    cmds:
+      - ./scripts/test-android-export.sh --editor-only {{.CLI_ARGS}}
+
+  test:android-export:gradle:
+    desc: Verify real Gradle APK/AAB exports include the Android bridge exactly once
+    cmds:
+      - ./scripts/test-android-export.sh --gradle {{.CLI_ARGS}}
+
   docs:check:
     desc: Verify checked-in Godot XML docs match regenerated GDExtension docs
     cmds:
