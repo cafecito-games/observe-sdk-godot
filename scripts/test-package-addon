@@ -438,7 +438,7 @@ for sid, sdata in data["slices"].items():
 PY
 echo "[ok] gpm-index.toml format=2, exact 6 slices, and shared android artifact verified"
 
-echo "==> [4/12] Asserting pairwise case-insensitive archive path disjointness"
+echo "==> [4/12] Checking gpm size limits and case-insensitive archive path disjointness"
 python3 - "${RUN1_DIR}" "${VERSION}" <<'PY'
 import os
 import sys
@@ -455,13 +455,21 @@ component_archives = [
     f"observe-{version}-shared-android.zip",
 ]
 
+# gpm 0.6.1 limits each download and the merged --all-platforms tree.
+max_download = 512 << 20
+max_extracted = 1 << 30
+extracted = 0
 seen = {}
 for archive_name in component_archives:
     archive_path = os.path.join(dist_dir, archive_name)
     if not os.path.isfile(archive_path):
         sys.exit(f"error: expected component archive missing: {archive_path}")
+    size = os.path.getsize(archive_path)
+    if size > max_download:
+        sys.exit(f"error: {archive_name} is {size} bytes, above gpm download limit {max_download}")
     with zipfile.ZipFile(archive_path, "r") as zf:
         entries = sorted(info.filename for info in zf.infolist() if not info.is_dir())
+        extracted += sum(info.file_size for info in zf.infolist() if not info.is_dir())
     if not entries:
         sys.exit(f"error: archive is empty: {archive_name}")
     for rel_path in entries:
@@ -472,6 +480,9 @@ for archive_name in component_archives:
             )
         seen[folded] = archive_name
 
+if extracted > max_extracted:
+    sys.exit(f"error: all platforms expand to {extracted} bytes, above gpm extraction limit {max_extracted}")
+print(f"[ok] all platforms expand to {extracted} of {max_extracted} bytes")
 print(f"[ok] verified {len(seen)} unique file paths across {len(component_archives)} component archives")
 PY
 
@@ -933,7 +944,7 @@ url = "${BASE_URL}/observe-${VERSION}-core.zip"
 index = "${BASE_URL}/gpm-index.toml"
 EOF
 
-"${GPM_BIN}" --json install --all-platforms --dir "${SCRATCH_ALL}" > "${TMP_ROOT}/install-all.json"
+"${GPM_BIN}" --json install --all-platforms --dir "${SCRATCH_ALL}"
 validate_reassembled_gdextension "${SCRATCH_ALL}" "observe" 12
 if [[ ! -f "${SCRATCH_ALL}/addons/observe/bin/android/observe-android-plugin-release.aar" ]]; then
     echo "error: shared Android AAR missing after --all-platforms install" >&2

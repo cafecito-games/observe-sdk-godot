@@ -225,7 +225,13 @@ task docs:update  # Synchronize option schema artifacts and regenerate addons/ob
 
 ## 6. Debug symbol extraction and Observe DIF upload
 
-Release builds keep DWARF debug info (`debug_symbols=yes optimize=speed_trace`) so split symbols
+The iOS static archives keep DWARF line tables for Observe and godot-cpp in both variants.
+Clang's `-gline-tables-only` preserves source locations for crash reports and omits full
+type and variable information. Keep the archives intact until the game is linked and upload
+the final game's dSYM. The Apple build links each slice and checks that the resulting dSYM
+resolves `observe_library_init` to a line in `register_types.cpp`.
+
+For shared libraries, release builds keep DWARF debug info (`debug_symbols=yes optimize=speed_trace`) so split symbols
 can be extracted before stripping the shipped binary:
 
 ```bash

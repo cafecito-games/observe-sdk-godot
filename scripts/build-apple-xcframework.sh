@@ -297,7 +297,7 @@ for pin in data.get("pins", []):
 # Force the extension entry point into a real consumer link. An empty main
 # alone would let the linker ignore every object in a broken static archive.
 verify_ios_link() (
-    local archive="$1" sdk="$2" target="$3" scratch
+    local archive="$1" sdk="$2" target="$3" scratch address location
     scratch="$(mktemp -d)"
     trap 'rm -rf "${scratch}"' EXIT
     echo 'int main() { return 0; }' > "${scratch}/main.cpp"
@@ -305,6 +305,21 @@ verify_ios_link() (
         -isysroot "$(xcrun --sdk "${sdk}" --show-sdk-path)" \
         "${scratch}/main.cpp" -Wl,-u,_observe_library_init "${archive}" \
         -framework Foundation -framework Security -o "${scratch}/probe"
+
+    # Static archives contribute DWARF to the game's dSYM at link time.
+    # Resolve the actual entry point so unrelated line tables cannot pass.
+    xcrun dsymutil "${scratch}/probe" -o "${scratch}/probe.dSYM"
+    address="$(xcrun nm "${scratch}/probe" | awk '$NF == "_observe_library_init" { print $1 }')"
+    if [[ -z "${address}" ]]; then
+        echo "error: missing observe_library_init in probe linked with ${archive}" >&2
+        exit 1
+    fi
+    if ! location="$(xcrun dwarfdump --lookup "0x${address}" "${scratch}/probe.dSYM")" ||
+        ! grep -Eq "Line info: file '([^']*/)?register_types[.]cpp', line [1-9][0-9]*" <<< "${location}"; then
+        echo "error: cannot resolve observe_library_init to register_types.cpp in ${archive}" >&2
+        exit 1
+    fi
+    echo "[ok] ${archive}: $(grep 'Line info:' <<< "${location}")"
 )
 
 inspect_xcframework() {
