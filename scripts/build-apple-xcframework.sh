@@ -294,6 +294,19 @@ for pin in data.get("pins", []):
     echo "[ok] apple/Package.resolved pinned strictly to kscrash==2.6.1"
 }
 
+# Force the extension entry point into a real consumer link. An empty main
+# alone would let the linker ignore every object in a broken static archive.
+verify_ios_link() (
+    local archive="$1" sdk="$2" target="$3" scratch
+    scratch="$(mktemp -d)"
+    trap 'rm -rf "${scratch}"' EXIT
+    echo 'int main() { return 0; }' > "${scratch}/main.cpp"
+    xcrun --sdk "${sdk}" clang++ -target "${target}" \
+        -isysroot "$(xcrun --sdk "${sdk}" --show-sdk-path)" \
+        "${scratch}/main.cpp" -Wl,-u,_observe_library_init "${archive}" \
+        -framework Foundation -framework Security -o "${scratch}/probe"
+)
+
 inspect_xcframework() {
     local xcframework_path="$1"
     if [[ ! -d "${xcframework_path}" || ! -f "${xcframework_path}/Info.plist" ]]; then
@@ -326,6 +339,8 @@ inspect_xcframework() {
     inspect_lipo_arm64_only "${sim_lib}"
     inspect_macho_minos_and_platform "${sim_lib}" "7" "IOSSIMULATOR" "17.0"
 
+    verify_ios_link "${device_lib}" iphoneos arm64-apple-ios17.0
+    verify_ios_link "${sim_lib}" iphonesimulator arm64-apple-ios17.0-simulator
     echo "[ok] verified XCFramework ${xcframework_path}"
 }
 
