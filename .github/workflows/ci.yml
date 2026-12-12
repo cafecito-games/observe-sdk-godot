@@ -64,7 +64,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            binutils \
             build-essential \
+            file \
             python3 \
             scons
 
@@ -81,31 +83,66 @@ jobs:
           test -n "${toolchain_cache_key}"
           echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
 
+      - name: Fingerprint libunwind build toolchain
+        id: libunwind-toolchain
+        run: |
+          toolchain_cache_key="$({
+            gcc --version
+            ar --version
+            ld --version
+          } | sha256sum | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
       - name: Fingerprint core dependency pins
         id: dependency-pins
         run: |
           dependency_cache_key="$(
-            python3 scripts/dependency_fingerprint.py doctest
+            python3 scripts/dependency_fingerprint.py \
+              doctest \
+              libunwind
           )"
           test -n "${dependency_cache_key}"
           echo "cache-key=${dependency_cache_key}" >> "${GITHUB_OUTPUT}"
+
+      - name: Fingerprint libunwind pin
+        id: libunwind-pin
+        run: |
+          libunwind_cache_key="$(
+            python3 scripts/dependency_fingerprint.py libunwind
+          )"
+          test -n "${libunwind_cache_key}"
+          echo "cache-key=${libunwind_cache_key}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache built static libunwind
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps/build/libunwind-linux-x86_64
+          key: libunwind-linux-x86_64-${{ runner.os }}-${{ runner.arch }}-${{ steps.libunwind-toolchain.outputs.cache-key }}-${{ steps.libunwind-pin.outputs.cache-key }}-${{ hashFiles('scripts/build-libunwind-linux.sh') }}
 
       - name: Cache core and sanitizer compiler outputs
         uses: actions/cache@v4
         with:
           path: .cache/scons/core
-          key: core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ steps.dependency-pins.outputs.cache-key }}-${{ hashFiles('SConstruct', 'src/**', 'tests/**') }}
+          key: core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ steps.dependency-pins.outputs.cache-key }}-${{ hashFiles('SConstruct', 'scripts/build-libunwind-linux.sh', 'src/**', 'tests/**') }}
           restore-keys: |
             core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ steps.dependency-pins.outputs.cache-key }}-
 
-      - name: Fetch pinned doctest
-        run: ./scripts/fetch-deps.sh doctest
+      - name: Fetch pinned doctest and libunwind
+        run: ./scripts/fetch-deps.sh doctest libunwind
+
+      - name: Build static libunwind for Linux x86_64
+        run: |
+          ./scripts/build-libunwind-linux.sh
+          test -s .cache/deps/build/libunwind-linux-x86_64/include/libunwind.h
+          test -s .cache/deps/build/libunwind-linux-x86_64/lib/libunwind.a
+          test -s .cache/deps/build/libunwind-linux-x86_64/lib/libunwind-x86_64.a
 
       - name: Build and test core-debug
         env:
           OBSERVE_SCONS_CACHE: .cache/scons/core
         run: |
-          scons tests_only=yes -j"$(nproc)"
+          scons tests_only=yes require_libunwind=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-debug/bin
 
       - name: Upload black-box core artifacts
@@ -126,14 +163,14 @@ jobs:
         env:
           OBSERVE_SCONS_CACHE: .cache/scons/core
         run: |
-          scons tests_only=yes use_asan=yes -j"$(nproc)"
+          scons tests_only=yes use_asan=yes require_libunwind=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-asan/bin
 
       - name: Build and test core-tsan
         env:
           OBSERVE_SCONS_CACHE: .cache/scons/core
         run: |
-          scons tests_only=yes use_tsan=yes -j"$(nproc)"
+          scons tests_only=yes use_tsan=yes require_libunwind=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-tsan/bin
 
   extension-api:
@@ -227,6 +264,17 @@ jobs:
           test -n "${toolchain_cache_key}"
           echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
 
+      - name: Fingerprint libunwind build toolchain
+        id: libunwind-toolchain
+        run: |
+          toolchain_cache_key="$({
+            gcc --version
+            ar --version
+            ld --version
+          } | sha256sum | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
       - name: Fingerprint Linux native dependency pins
         id: dependency-pins
         run: |
@@ -239,17 +287,35 @@ jobs:
           test -n "${dependency_cache_key}"
           echo "cache-key=${dependency_cache_key}" >> "${GITHUB_OUTPUT}"
 
+      - name: Fingerprint libunwind pin
+        id: libunwind-pin
+        run: |
+          libunwind_cache_key="$(
+            python3 scripts/dependency_fingerprint.py libunwind
+          )"
+          test -n "${libunwind_cache_key}"
+          echo "cache-key=${libunwind_cache_key}" >> "${GITHUB_OUTPUT}"
+
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
         with:
-          path: .cache/deps
+          path: |
+            .cache/deps
+            !.cache/deps/build/libunwind-linux-x86_64
+            !.cache/deps/build/libunwind-linux-x86_64-obj
           key: deps-linux-native-${{ steps.dependency-pins.outputs.cache-key }}
+
+      - name: Cache built static libunwind
+        uses: actions/cache@v4
+        with:
+          path: .cache/deps/build/libunwind-linux-x86_64
+          key: libunwind-linux-x86_64-${{ runner.os }}-${{ runner.arch }}-${{ steps.libunwind-toolchain.outputs.cache-key }}-${{ steps.libunwind-pin.outputs.cache-key }}-${{ hashFiles('scripts/build-libunwind-linux.sh') }}
 
       - name: Cache Linux native compiler outputs
         uses: actions/cache@v4
         with:
           path: .cache/scons/linux/${{ matrix.build_variant }}
-          key: linux-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-toolchain.outputs.cache-key }}-${{ steps.dependency-pins.outputs.cache-key }}-${{ matrix.build_variant }}-${{ hashFiles('SConstruct', 'src/**') }}
+          key: linux-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-toolchain.outputs.cache-key }}-${{ steps.dependency-pins.outputs.cache-key }}-${{ matrix.build_variant }}-${{ hashFiles('SConstruct', 'scripts/build-libunwind-linux.sh', 'src/**') }}
           restore-keys: |
             linux-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-toolchain.outputs.cache-key }}-${{ steps.dependency-pins.outputs.cache-key }}-${{ matrix.build_variant }}-
 
@@ -258,6 +324,13 @@ jobs:
           ./scripts/fetch-deps.sh \
             godot-cpp \
             libunwind
+
+      - name: Build static libunwind for Linux x86_64
+        run: |
+          ./scripts/build-libunwind-linux.sh
+          test -s .cache/deps/build/libunwind-linux-x86_64/include/libunwind.h
+          test -s .cache/deps/build/libunwind-linux-x86_64/lib/libunwind.a
+          test -s .cache/deps/build/libunwind-linux-x86_64/lib/libunwind-x86_64.a
 
       - name: Download verified Godot extension API
         uses: actions/download-artifact@v4
@@ -273,6 +346,7 @@ jobs:
             platform=linux
             arch=x86_64
             target="${{ matrix.build_variant }}"
+            require_libunwind=yes
           )
           if [ "${{ matrix.build_variant }}" = "template_release" ]; then
             scons_args+=(debug_symbols=yes optimize=speed_trace)
@@ -286,6 +360,24 @@ jobs:
           file "${so_file}"
           readelf -h "${so_file}" | grep -Eq 'Class:[[:space:]]+ELF64'
           readelf -h "${so_file}" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
+          needed_out="$(readelf -d "${so_file}" | grep NEEDED || true)"
+          if grep -qiE 'libunwind|liblzma|sentry' <<< "${needed_out}"; then
+            echo "error: forbidden DT_NEEDED dependency in ${so_file}: ${needed_out}" >&2
+            exit 1
+          fi
+          ldd_out="$(ldd "${so_file}")"
+          if grep -qiE 'not found|libunwind|liblzma|sentry' <<< "${ldd_out}"; then
+            echo "error: forbidden or unresolved dynamic dependency in ${so_file}: ${ldd_out}" >&2
+            exit 1
+          fi
+          syms="$(nm "${so_file}")"
+          grep -Eq '[[:space:]]t[[:space:]]+_ULx86_64_init_local2$' <<< "${syms}"
+          grep -Eq '[[:space:]]t[[:space:]]+_ULx86_64_step$' <<< "${syms}"
+          dyn_syms="$(nm -D --defined-only "${so_file}")"
+          if grep -qiE 'unwind|sentry' <<< "${dyn_syms}"; then
+            echo "error: forbidden exported dynamic symbol in ${so_file}" >&2
+            exit 1
+          fi
 
       - name: Stage linux-x86_64 ${{ matrix.build_variant }} artifact
         run: |
@@ -375,6 +467,14 @@ jobs:
             file "${so_file}"
             readelf -h "${so_file}" | grep -Eq 'Class:[[:space:]]+ELF64'
             readelf -h "${so_file}" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
+            needed_out="$(readelf -d "${so_file}" | grep NEEDED || true)"
+            if grep -qiE 'libunwind|liblzma|sentry' <<< "${needed_out}"; then
+              echo "error: forbidden DT_NEEDED dependency in ${so_file}: ${needed_out}" >&2
+              exit 1
+            fi
+            syms="$(nm "${so_file}")"
+            grep -Eq '[[:space:]]t[[:space:]]+_ULx86_64_init_local2$' <<< "${syms}"
+            grep -Eq '[[:space:]]t[[:space:]]+_ULx86_64_step$' <<< "${syms}"
           done
 
       - name: Check generated Godot XML docs drift

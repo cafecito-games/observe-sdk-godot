@@ -22,6 +22,7 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -468,6 +469,151 @@ TEST_CASE("Linux crash handler supports clean install, uninstall, and reinstall 
 	CHECK_FALSE(is_linux_crash_handler_installed());
 }
 
+TEST_CASE("Linux frame-pointer fallback safely handles unmapped, PROT_NONE, and malformed frames") {
+	const long raw_page_size = ::sysconf(_SC_PAGESIZE);
+	REQUIRE(raw_page_size > 0);
+	const std::size_t page_size = static_cast<std::size_t>(raw_page_size);
+
+	SUBCASE("null output buffer or zero max_frames") {
+		uint64_t frames[4] = {};
+		CHECK(unwind_linux_frame_pointer_fallback(0x1234U, 0U, nullptr, 4U) == 0U);
+		CHECK(unwind_linux_frame_pointer_fallback(0x1234U, 0U, frames, 0U) == 0U);
+	}
+
+	SUBCASE("null, low, and misaligned initial_fp preserve faulting_ip") {
+		uint64_t frames[4] = {};
+		CHECK(unwind_linux_frame_pointer_fallback(0xABCD0001ULL, 0U, frames, 4U) == 1U);
+		CHECK(frames[0] == 0xABCD0001ULL);
+
+		CHECK(unwind_linux_frame_pointer_fallback(0xABCD0002ULL, 0x800U, frames, 4U) == 1U);
+		CHECK(frames[0] == 0xABCD0002ULL);
+
+		alignas(16) uintptr_t stack_buf[4] = {};
+		const uintptr_t misaligned_fp = reinterpret_cast<uintptr_t>(stack_buf) + 4U;
+		CHECK(unwind_linux_frame_pointer_fallback(0xABCD0003ULL, misaligned_fp, frames, 4U) == 1U);
+		CHECK(frames[0] == 0xABCD0003ULL);
+	}
+
+	SUBCASE("PROT_NONE guard page as initial_fp and as next_fp within step bound") {
+		void *mapping = ::mmap(nullptr, page_size * 2U, PROT_READ | PROT_WRITE,
+							   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		REQUIRE(mapping != MAP_FAILED);
+
+		auto *page0 = static_cast<uint8_t *>(mapping);
+		auto *page1 = page0 + page_size;
+		REQUIRE(::mprotect(page1, page_size, PROT_NONE) == 0);
+
+		const uintptr_t guard_fp = reinterpret_cast<uintptr_t>(page1);
+		uint64_t frames[8] = {};
+		CHECK(unwind_linux_frame_pointer_fallback(0x11110001ULL, guard_fp, frames, 8U) == 1U);
+		CHECK(frames[0] == 0x11110001ULL);
+
+		// Two valid frames in page0 chained into PROT_NONE page1 (within kMaxFrameStepBytes).
+		auto *slot0 = reinterpret_cast<uintptr_t *>(page0 + 64U);
+		auto *slot1 = reinterpret_cast<uintptr_t *>(page0 + 128U);
+		slot0[0] = reinterpret_cast<uintptr_t>(slot1);
+		slot0[1] = 0x22220002ULL;
+		slot1[0] = guard_fp;
+		slot1[1] = 0x33330003ULL;
+
+		const uint32_t count = unwind_linux_frame_pointer_fallback(
+			0x11110001ULL, reinterpret_cast<uintptr_t>(slot0), frames, 8U);
+		REQUIRE(count == 3U);
+		CHECK(frames[0] == 0x11110001ULL);
+		CHECK(frames[1] == 0x22220002ULL);
+		CHECK(frames[2] == 0x33330003ULL);
+
+		// Frame pointer straddling the page boundary (slot[0] readable, slot[1] in PROT_NONE).
+		const uintptr_t straddle_fp = reinterpret_cast<uintptr_t>(page1) - sizeof(uintptr_t);
+		auto *straddle_slot = reinterpret_cast<uintptr_t *>(straddle_fp);
+		*straddle_slot = 0U;
+		slot1[0] = straddle_fp;
+
+		const uint32_t straddle_count = unwind_linux_frame_pointer_fallback(
+			0x11110001ULL, reinterpret_cast<uintptr_t>(slot0), frames, 8U);
+		REQUIRE(straddle_count == 3U);
+		CHECK(frames[0] == 0x11110001ULL);
+		CHECK(frames[1] == 0x22220002ULL);
+		CHECK(frames[2] == 0x33330003ULL);
+
+		REQUIRE(::munmap(mapping, page_size * 2U) == 0);
+	}
+
+	SUBCASE("unmapped page as initial_fp and as next_fp within step bound") {
+		void *mapping = ::mmap(nullptr, page_size * 2U, PROT_READ | PROT_WRITE,
+							   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		REQUIRE(mapping != MAP_FAILED);
+
+		auto *page0 = static_cast<uint8_t *>(mapping);
+		auto *page1 = page0 + page_size;
+		// Unmap only page1 while keeping page0 mapped so page1 stays adjacent within step bound.
+		REQUIRE(::munmap(page1, page_size) == 0);
+
+		const uintptr_t unmapped_fp = reinterpret_cast<uintptr_t>(page1);
+		uint64_t frames[8] = {};
+		CHECK(unwind_linux_frame_pointer_fallback(0x44440001ULL, unmapped_fp, frames, 8U) == 1U);
+		CHECK(frames[0] == 0x44440001ULL);
+
+		auto *slot0 = reinterpret_cast<uintptr_t *>(page0 + 64U);
+		slot0[0] = unmapped_fp;
+		slot0[1] = 0x55550002ULL;
+
+		const uint32_t count = unwind_linux_frame_pointer_fallback(
+			0x44440001ULL, reinterpret_cast<uintptr_t>(slot0), frames, 8U);
+		REQUIRE(count == 2U);
+		CHECK(frames[0] == 0x44440001ULL);
+		CHECK(frames[1] == 0x55550002ULL);
+
+		REQUIRE(::munmap(page0, page_size) == 0);
+	}
+
+	SUBCASE("non-increasing, oversized-step, misaligned next_fp, and max_frames cap") {
+		alignas(16) std::array<uintptr_t, 16> chain{};
+		uint64_t frames[8] = {};
+
+		// Non-increasing (self-loop): stops cleanly after recording return address once.
+		chain[0] = reinterpret_cast<uintptr_t>(&chain[0]);
+		chain[1] = 0x66660001ULL;
+		CHECK(unwind_linux_frame_pointer_fallback(
+				  0x66660000ULL, reinterpret_cast<uintptr_t>(&chain[0]), frames, 8U) == 2U);
+		CHECK(frames[0] == 0x66660000ULL);
+		CHECK(frames[1] == 0x66660001ULL);
+
+		// Decreasing frame pointer: stops cleanly after recording current return address.
+		chain[4] = reinterpret_cast<uintptr_t>(&chain[0]);
+		chain[5] = 0x77770001ULL;
+		CHECK(unwind_linux_frame_pointer_fallback(
+				  0x77770000ULL, reinterpret_cast<uintptr_t>(&chain[4]), frames, 8U) == 2U);
+		CHECK(frames[1] == 0x77770001ULL);
+
+		// Oversized step (> 16 MiB): stops cleanly without dereferencing target.
+		chain[0] = reinterpret_cast<uintptr_t>(&chain[0]) + (uintptr_t{32} * 1024U * 1024U);
+		chain[1] = 0x88880001ULL;
+		CHECK(unwind_linux_frame_pointer_fallback(
+				  0x88880000ULL, reinterpret_cast<uintptr_t>(&chain[0]), frames, 8U) == 2U);
+		CHECK(frames[1] == 0x88880001ULL);
+
+		// Misaligned next_fp stops cleanly while keeping prior valid frame.
+		chain[0] = reinterpret_cast<uintptr_t>(&chain[2]) + 4U;
+		chain[1] = 0x99990001ULL;
+		CHECK(unwind_linux_frame_pointer_fallback(
+				  0x99990000ULL, reinterpret_cast<uintptr_t>(&chain[0]), frames, 8U) == 2U);
+		CHECK(frames[1] == 0x99990001ULL);
+
+		// Valid 3-frame chain respects max_frames bound.
+		chain[0] = reinterpret_cast<uintptr_t>(&chain[4]);
+		chain[1] = 0xAAAA0001ULL;
+		chain[4] = reinterpret_cast<uintptr_t>(&chain[8]);
+		chain[5] = 0xAAAA0002ULL;
+		chain[8] = 0U;
+		chain[9] = 0xAAAA0003ULL;
+		CHECK(unwind_linux_frame_pointer_fallback(
+				  0xAAAA0000ULL, reinterpret_cast<uintptr_t>(&chain[0]), frames, 2U) == 2U);
+		CHECK(frames[0] == 0xAAAA0000ULL);
+		CHECK(frames[1] == 0xAAAA0001ULL);
+	}
+}
+
 #if defined(OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS)
 
 TEST_CASE("Linux subprocess SIGSEGV recovers unwound frames, ELF UUIDs, and persists offline") {
@@ -534,13 +680,17 @@ TEST_CASE("Linux subprocess SIGSEGV recovers unwound frames, ELF UUIDs, and pers
 		CHECK(image.image_size > 0U);
 	}
 
-#if defined(OBSERVE_HAS_LIBUNWIND)
-	CHECK(has_libunwind_support());
 	LinuxCrashRawArtifact raw_copy{};
 	std::memcpy(static_cast<void *>(&raw_copy), artifact.raw_attachment_bytes.data(),
 				sizeof(raw_copy));
 	CHECK(raw_copy.stage == kLinuxCrashStageUnwound);
+	CHECK(raw_copy.frame_count >= 2U);
+#if defined(OBSERVE_HAS_LIBUNWIND)
+	CHECK(has_libunwind_support());
 	CHECK((raw_copy.flags & kLinuxCrashFlagUnwoundLibunwind) != 0U);
+#else
+	CHECK_FALSE(has_libunwind_support());
+	CHECK((raw_copy.flags & kLinuxCrashFlagUnwoundFramePointer) != 0U);
 #endif
 
 	// Verify artifact survives simulated offline relaunch without being deleted during discovery.

@@ -48,7 +48,13 @@ tasks:
     desc: Build and run core C++ doctest unit tests (and Apple Swift tests on macOS)
     cmds:
       - ./scripts/fetch-deps.sh doctest
-      - scons tests_only=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+      - |
+        extra_scons_args=""
+        if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+            ./scripts/build-libunwind-linux.sh
+            extra_scons_args="require_libunwind=yes"
+        fi
+        scons tests_only=yes ${extra_scons_args} -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
       - ./scripts/run-cpp-tests.sh build/core-debug/bin
       - |
         if [ "$(uname -s)" = "Darwin" ] && [ -f apple/Package.swift ]; then
@@ -59,10 +65,17 @@ tasks:
     desc: Build and run core C++ doctest unit tests under AddressSanitizer and ThreadSanitizer
     cmds:
       - ./scripts/fetch-deps.sh doctest
-      - scons tests_only=yes use_asan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
-      - ./scripts/run-cpp-tests.sh build/core-asan/bin
-      - scons tests_only=yes use_tsan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
-      - ./scripts/run-cpp-tests.sh build/core-tsan/bin
+      - |
+        extra_scons_args=""
+        if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+            ./scripts/build-libunwind-linux.sh
+            extra_scons_args="require_libunwind=yes"
+        fi
+        jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+        scons tests_only=yes use_asan=yes ${extra_scons_args} -j"${jobs}"
+        ./scripts/run-cpp-tests.sh build/core-asan/bin
+        scons tests_only=yes use_tsan=yes ${extra_scons_args} -j"${jobs}"
+        ./scripts/run-cpp-tests.sh build/core-tsan/bin
 
   build:macos:
     desc: Dump verified Godot extension API and build the macOS arm64 GDExtension
@@ -78,6 +91,9 @@ tasks:
       - |
         if [ "$(uname -s)" = "Linux" ]; then
             ./scripts/fetch-deps.sh godot-cpp
+            if [ "$(uname -m)" = "x86_64" ]; then
+                ./scripts/build-libunwind-linux.sh
+            fi
             if [ ! -f .cache/deps/src/godot-api/extension_api.json ]; then
                 if command -v godot >/dev/null 2>&1; then
                     ./scripts/dump-extension-api.sh
@@ -86,7 +102,7 @@ tasks:
                     ./scripts/dump-extension-api.sh --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
                 fi
             fi
-            scons platform=linux arch=x86_64 target=template_debug -j"$(nproc)"
+            scons platform=linux arch=x86_64 target=template_debug require_libunwind=yes -j"$(nproc)"
         else
             ./scripts/build-linux-docker.sh --preset linux-x86_64-debug
         fi

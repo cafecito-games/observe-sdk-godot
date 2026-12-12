@@ -215,6 +215,17 @@ update_linux_crash_frozen_metadata(const core::FrozenSessionMetadata &metadata);
 /// Returns true when the Linux crash handler is currently installed in this process. Thread-safe.
 [[nodiscard]] bool is_linux_crash_handler_installed() noexcept;
 
+/// Walks a frame-pointer chain using async-signal-safe memory probing on Linux, recording
+/// `faulting_ip` (when non-zero) followed by caller return addresses up to `max_frames`.
+/// Stops cleanly without faulting on unmapped, `PROT_NONE`, page-straddling unreadable,
+/// misaligned, null, non-increasing, or oversized frame steps while preserving prior valid frames.
+/// On non-Linux hosts, records at most `faulting_ip` when non-zero.
+/// Async-signal-safe on Linux; zero heap allocation.
+[[nodiscard]] uint32_t unwind_linux_frame_pointer_fallback(uint64_t faulting_ip,
+														   uint64_t initial_fp,
+														   uint64_t *out_frames,
+														   uint32_t max_frames) noexcept;
+
 /// Validates and parses raw Linux crash artifact bytes into a `core::CrashArtifactRecord`.
 /// Emits stack frames oldest-to-newest with unmodified raw `"0x..."` instruction addresses,
 /// canonical 36-character lowercase ELF UUIDs in `debug_images`, frozen session metadata, and

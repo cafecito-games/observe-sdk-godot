@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -99,8 +100,67 @@ bool g_previous_action_valid[kHandledSignals.size()] = {};
 
 std::atomic<int> g_handler_reentry_guard{0};
 std::atomic<bool> g_handler_installed{false};
+std::atomic<int> g_probe_pipe_read_fd{-1};
+std::atomic<int> g_probe_pipe_write_fd{-1};
 LinuxCrashRawArtifact g_signal_artifact = {};
 std::mutex g_writer_mutex;
+
+void close_probe_pipe_fds() noexcept {
+	const int read_fd = g_probe_pipe_read_fd.exchange(-1, std::memory_order_acq_rel);
+	const int write_fd = g_probe_pipe_write_fd.exchange(-1, std::memory_order_acq_rel);
+	if (read_fd >= 0) {
+		::close(read_fd);
+	}
+	if (write_fd >= 0) {
+		::close(write_fd);
+	}
+}
+
+[[nodiscard]] bool safe_copy_from_address(int pipe_read_fd, int pipe_write_fd,
+										  uintptr_t source_address, void *destination,
+										  std::size_t length) noexcept {
+	if (pipe_read_fd < 0 || pipe_write_fd < 0 || destination == nullptr || length == 0U ||
+		source_address == 0U || source_address > std::numeric_limits<uintptr_t>::max() - length) {
+		return false;
+	}
+
+	const auto *source_bytes = reinterpret_cast<const uint8_t *>(source_address);
+	std::size_t written_total = 0U;
+	bool write_failed = false;
+	while (written_total < length) {
+		// Use the raw SYS_write syscall so the kernel copy_from_user path validates mapping and
+		// read permissions (returning EFAULT for unmapped or PROT_NONE pages without raising
+		// SIGSEGV) while bypassing sanitizer libc write() interceptors on untrusted addresses.
+		const long written = ::syscall(SYS_write, pipe_write_fd, source_bytes + written_total,
+									   length - written_total);
+		if (written > 0) {
+			written_total += static_cast<std::size_t>(written);
+			continue;
+		}
+		if (written == -1 && errno == EINTR) {
+			continue;
+		}
+		write_failed = true;
+		break;
+	}
+
+	auto *dest_bytes = static_cast<uint8_t *>(destination);
+	std::size_t read_total = 0U;
+	while (read_total < written_total) {
+		const ssize_t count =
+			::read(pipe_read_fd, dest_bytes + read_total, written_total - read_total);
+		if (count > 0) {
+			read_total += static_cast<std::size_t>(count);
+			continue;
+		}
+		if (count == -1 && errno == EINTR) {
+			continue;
+		}
+		return false;
+	}
+
+	return !write_failed && written_total == length && read_total == length;
+}
 
 void write_all_raw(int fd, const void *buffer, std::size_t length) noexcept {
 	const auto *bytes = static_cast<const uint8_t *>(buffer);
@@ -319,20 +379,43 @@ void capture_registers_from_ucontext(const ucontext_t *context,
 #endif
 }
 
-uint32_t unwind_frame_pointer_fallback(uint64_t faulting_ip, uint64_t initial_fp,
-									   uint64_t *out_frames, uint32_t max_frames) noexcept {
-	uint32_t count = 0U;
-	if (max_frames == 0U) {
+[[nodiscard]] uint32_t unwind_frame_pointer_chain(uint64_t faulting_ip, uint64_t initial_fp,
+												  uint64_t *out_frames, uint32_t max_frames,
+												  int fallback_read_fd,
+												  int fallback_write_fd) noexcept {
+	if (out_frames == nullptr || max_frames == 0U) {
 		return 0U;
 	}
+	uint32_t count = 0U;
 	if (faulting_ip != 0U) {
 		out_frames[count++] = faulting_ip;
+	}
+	if (count >= max_frames ||
+		initial_fp > static_cast<uint64_t>(std::numeric_limits<uintptr_t>::max())) {
+		return count;
+	}
+
+	const int saved_errno = errno;
+	int local_pipe_fds[2] = {-1, -1};
+	int probe_read_fd = -1;
+	int probe_write_fd = -1;
+	if (::pipe2(local_pipe_fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+		probe_read_fd = local_pipe_fds[0];
+		probe_write_fd = local_pipe_fds[1];
+	} else {
+		probe_read_fd = fallback_read_fd;
+		probe_write_fd = fallback_write_fd;
 	}
 
 	constexpr uint64_t kMaxFrameStepBytes = uint64_t{16} * 1024U * 1024U;
 	uintptr_t current_fp = static_cast<uintptr_t>(initial_fp);
-	while (count < max_frames && current_fp >= 0x1000U && (current_fp & 0x7U) == 0U) {
-		const auto *frame_slot = reinterpret_cast<const uintptr_t *>(current_fp);
+	while (probe_read_fd >= 0 && probe_write_fd >= 0 && count < max_frames &&
+		   current_fp >= 0x1000U && (current_fp & (alignof(uintptr_t) - 1U)) == 0U) {
+		uintptr_t frame_slot[2] = {};
+		if (!safe_copy_from_address(probe_read_fd, probe_write_fd, current_fp, frame_slot,
+									sizeof(frame_slot))) {
+			break;
+		}
 		const uintptr_t next_fp = frame_slot[0];
 		const uintptr_t return_address = frame_slot[1];
 		if (return_address == 0U) {
@@ -344,6 +427,14 @@ uint32_t unwind_frame_pointer_fallback(uint64_t faulting_ip, uint64_t initial_fp
 		}
 		current_fp = next_fp;
 	}
+
+	if (local_pipe_fds[0] >= 0) {
+		::close(local_pipe_fds[0]);
+	}
+	if (local_pipe_fds[1] >= 0) {
+		::close(local_pipe_fds[1]);
+	}
+	errno = saved_errno;
 	return count;
 }
 
@@ -424,11 +515,16 @@ void crash_signal_handler(int signal_number, siginfo_t *signal_info, void *raw_u
 #endif
 
 	if (unwound_count <= 1U) {
-		const uint32_t fp_count = unwind_frame_pointer_fallback(
-			g_signal_artifact.registers.instruction_pointer,
-			g_signal_artifact.registers.frame_pointer, g_signal_artifact.frames,
-			static_cast<uint32_t>(kLinuxCrashMaxFrames));
+		uint64_t fp_frames[kLinuxCrashMaxFrames] = {};
+		const uint32_t fp_count =
+			unwind_frame_pointer_chain(g_signal_artifact.registers.instruction_pointer,
+									   g_signal_artifact.registers.frame_pointer, fp_frames,
+									   static_cast<uint32_t>(kLinuxCrashMaxFrames),
+									   g_probe_pipe_read_fd.load(std::memory_order_acquire),
+									   g_probe_pipe_write_fd.load(std::memory_order_acquire));
 		if (fp_count > unwound_count) {
+			std::memcpy(g_signal_artifact.frames, fp_frames,
+						sizeof(uint64_t) * static_cast<std::size_t>(fp_count));
 			unwound_count = fp_count;
 			g_signal_artifact.flags |= kLinuxCrashFlagUnwoundFramePointer;
 		}
@@ -811,11 +907,19 @@ core::Status install_linux_crash_handler(const LinuxCrashHandlerConfig &config) 
 		g_alt_stack_installed = true;
 	}
 
+	close_probe_pipe_fds();
+	int probe_pipe_fds[2] = {-1, -1};
+	if (::pipe2(probe_pipe_fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+		g_probe_pipe_read_fd.store(probe_pipe_fds[0], std::memory_order_release);
+		g_probe_pipe_write_fd.store(probe_pipe_fds[1], std::memory_order_release);
+	}
+
 	g_handler_reentry_guard.store(0, std::memory_order_release);
 
 	struct sigaction action {};
 	action.sa_sigaction = crash_signal_handler;
 	::sigemptyset(&action.sa_mask);
+	::sigaddset(&action.sa_mask, SIGPIPE);
 	action.sa_flags = SA_SIGINFO | SA_ONSTACK;
 
 	for (std::size_t index = 0U; index < kHandledSignals.size(); ++index) {
@@ -827,6 +931,7 @@ core::Status install_linux_crash_handler(const LinuxCrashHandlerConfig &config) 
 					g_previous_action_valid[rollback] = false;
 				}
 			}
+			close_probe_pipe_fds();
 			if (g_alt_stack_installed) {
 				if (::pthread_equal(::pthread_self(), g_alt_stack_owner_thread) != 0) {
 					(void)::sigaltstack(&g_previous_alt_stack, nullptr);
@@ -902,6 +1007,7 @@ core::Status uninstall_linux_crash_handler() noexcept {
 	}
 	g_handler_installed.store(false, std::memory_order_release);
 	g_handler_reentry_guard.store(0, std::memory_order_release);
+	close_probe_pipe_fds();
 	return core::Status::success();
 #endif
 }
@@ -911,6 +1017,23 @@ bool is_linux_crash_handler_installed() noexcept {
 	return g_handler_installed.load(std::memory_order_acquire);
 #else
 	return false;
+#endif
+}
+
+uint32_t unwind_linux_frame_pointer_fallback(uint64_t faulting_ip, uint64_t initial_fp,
+											 uint64_t *out_frames, uint32_t max_frames) noexcept {
+#if !defined(__linux__)
+	if (out_frames == nullptr || max_frames == 0U) {
+		return 0U;
+	}
+	(void)initial_fp;
+	if (faulting_ip != 0U) {
+		out_frames[0] = faulting_ip;
+		return 1U;
+	}
+	return 0U;
+#else
+	return unwind_frame_pointer_chain(faulting_ip, initial_fp, out_frames, max_frames, -1, -1);
 #endif
 }
 
