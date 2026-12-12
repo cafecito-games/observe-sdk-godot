@@ -420,6 +420,8 @@ core::Status DeliveryEngine::start() {
 		.max_spool_bytes = config_.max_spool_bytes,
 		.max_envelope_bytes = config_.max_envelope_bytes,
 		.max_quarantine_bytes = 0U,
+		.atomic_write_override = hooks_.spool_write_override,
+		.rollback_unlink_override = hooks_.spool_rollback_unlink_override,
 	});
 	const SpoolReconcileResult reconcile_result = spool_->reconcile();
 	if (!reconcile_result.status.ok()) {
@@ -603,6 +605,7 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 		const uint64_t watermark = last_accepted_seq_;
 		result.watermark = watermark;
 		const uint64_t waiter_id = flush_tracker_.register_waiter(watermark);
+		const uint64_t recovery_watermark = flush_tracker_.recovered_total_enqueued();
 		flush_requested_watermark_ = std::max(flush_requested_watermark_, watermark);
 		if (stats_.has_pending_discards()) {
 			flush_client_report_requested_ = true;
@@ -611,6 +614,12 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 			wait_for_client_report = true;
 		}
 		worker_cv_.notify_all();
+
+		if (hooks_.on_flush_waiter_registered_hook) {
+			lock.unlock();
+			hooks_.on_flush_waiter_registered_hook(watermark, recovery_watermark);
+			lock.lock();
+		}
 
 		const auto deadline =
 			std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -1025,13 +1034,19 @@ DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
 	}
 
 	const SpoolPersistResult persist_result =
-		spool_->persist(spool_sequence, priority, event_id, bytes, categories);
+		spool_->persist(spool_sequence, priority, event_id, bytes, categories,
+						/*allow_eviction=*/!is_client_report);
 	if (!persist_result.evicted.empty()) {
 		record_evicted_entries(persist_result.evicted);
 	}
+	outcome.committed_on_disk = persist_result.committed_on_disk;
 	if (!persist_result.status.ok()) {
 		outcome.status = persist_result.status;
 		outcome.rejected_due_to_cap = persist_result.rejected_due_to_cap;
+		if (persist_result.committed_on_disk) {
+			stats_.add_spooled(1U);
+			outcome.entry = persist_result.entry;
+		}
 		return outcome;
 	}
 
@@ -1178,7 +1193,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		persist_encoded_envelope(encoded.priority, encoded.envelope_event_id, encoded.bytes,
 								 categories, /*is_client_report=*/false);
 	if (!persist_outcome.status.ok()) {
-		if (attached_report.has_value()) {
+		if (attached_report.has_value() && !persist_outcome.committed_on_disk) {
 			stats_.restore_discards(*attached_report);
 			attached_report.reset();
 		}
@@ -1192,8 +1207,11 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		if (persist_outcome.rejected_due_to_cap) {
 			stats_.add_evicted_spool(1U);
 		}
-		for (const CategoryCount &cat : categories) {
-			stats_.record_discard(core::DiscardReason::SpoolOverflow, cat.category, cat.quantity);
+		if (!persist_outcome.committed_on_disk) {
+			for (const CategoryCount &cat : categories) {
+				stats_.record_discard(core::DiscardReason::SpoolOverflow, cat.category,
+									  cat.quantity);
+			}
 		}
 		const core::ErrorCode failure_code = persist_outcome.rejected_due_to_cap
 												 ? core::ErrorCode::SizeLimitExceeded
@@ -1202,7 +1220,10 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			persist_outcome.rejected_due_to_cap
 				? "envelope failed permanently because spool cap is occupied by higher-priority "
 				  "work"
-				: "spool persist failed: " + persist_outcome.status.message;
+				: (persist_outcome.committed_on_disk
+					   ? "spool sync failed after file commit; preserving committed spool file: " +
+							 persist_outcome.status.message
+					   : "spool persist failed: " + persist_outcome.status.message);
 		if (result.persistence_failure_status.ok()) {
 			result.persistence_failure_status = core::Status::failure(failure_code, detail);
 		}
@@ -1255,6 +1276,9 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 	uint64_t record_count = 0U;
 	if (!entry.is_client_report_only) {
 		for (const CategoryCount &cat : entry.categories) {
+			if (cat.category == core::TelemetryCategory::Attachment) {
+				continue;
+			}
 			record_count += cat.quantity;
 		}
 		if (record_count == 0U) {
@@ -1282,6 +1306,10 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		});
 		if (!entry.is_client_report_only) {
 			stats_.add_permanent_failures(record_count);
+			for (const CategoryCount &cat : entry.categories) {
+				stats_.record_discard(core::DiscardReason::InvalidRecord, cat.category,
+									  cat.quantity);
+			}
 			push_outcome(DeliveryOutcome{
 				.kind = DeliveryOutcome::Kind::PermanentFailure,
 				.error_code = core::ErrorCode::PermanentFailure,
@@ -1349,7 +1377,9 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 		persist_encoded_envelope(core::PriorityClass::Standard, "client_report", encoded.bytes, {},
 								 /*is_client_report=*/true);
 	if (!persist_outcome.status.ok()) {
-		stats_.restore_discards(*report);
+		if (!persist_outcome.committed_on_disk) {
+			stats_.restore_discards(*report);
+		}
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Diagnostic,
 			.error_code = persist_outcome.rejected_due_to_cap ? core::ErrorCode::SizeLimitExceeded
@@ -1357,8 +1387,12 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 			.http_status_code = 0,
 			.sequence = 0U,
 			.event_ids = {},
-			.message = "standalone client report spool persist failed; discards restored: " +
-					   persist_outcome.status.message,
+			.message = persist_outcome.committed_on_disk
+						   ? ("standalone client report spool sync failed after file commit; "
+							  "preserving committed spool file without restoring discards: " +
+							  persist_outcome.status.message)
+						   : ("standalone client report spool persist failed; discards restored: " +
+							  persist_outcome.status.message),
 		});
 		return;
 	}

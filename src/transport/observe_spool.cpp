@@ -1357,7 +1357,7 @@ SpoolReconcileResult SpoolStore::reconcile() {
 
 SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass priority,
 									   std::string_view event_id, std::span<const uint8_t> bytes,
-									   std::vector<CategoryCount> categories) {
+									   std::vector<CategoryCount> categories, bool allow_eviction) {
 	SpoolPersistResult result;
 	if (config_.directory.empty()) {
 		result.status = core::Status::failure(core::ErrorCode::InvalidConfiguration,
@@ -1393,6 +1393,12 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 	// Check whether evicting lower-or-equal priority entries can satisfy max_spool_bytes.
 	const int incoming_rank = priority_rank(priority);
 	if (current_bytes_ + bytes.size() > config_.max_spool_bytes) {
+		if (!allow_eviction) {
+			result.rejected_due_to_cap = true;
+			result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
+												  "spool cap reached and eviction is disabled");
+			return result;
+		}
 		std::size_t evictable_bytes = 0U;
 		for (const auto &[filename, entry] : entries_) {
 			(void)filename;
@@ -1451,10 +1457,61 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 		return result;
 	}
 
-	const core::Status write_status =
-		platform::atomic_write_file(config_.directory / filename, bytes);
+	const std::filesystem::path target_path = config_.directory / filename;
+	struct stat pre_stat {};
+	const bool existed_before = (::lstat(target_path.c_str(), &pre_stat) == 0);
+
+	const core::Status write_status = config_.atomic_write_override
+										  ? config_.atomic_write_override(target_path, bytes)
+										  : platform::atomic_write_file(target_path, bytes);
 	if (!write_status.ok()) {
 		result.status = write_status;
+		struct stat landed_stat {};
+		const bool target_present = (::lstat(target_path.c_str(), &landed_stat) == 0);
+		const bool newly_landed =
+			target_present && (!existed_before || landed_stat.st_ino != pre_stat.st_ino);
+		if (newly_landed) {
+			bool rolled_back = false;
+			if (!existed_before) {
+				if (config_.rollback_unlink_override) {
+					rolled_back = config_.rollback_unlink_override(target_path);
+				} else {
+					rolled_back = (::unlink(target_path.c_str()) == 0 || errno == ENOENT);
+				}
+			}
+			if (rolled_back) {
+				(void)sync_directory(config_.directory);
+				result.committed_on_disk = false;
+				return result;
+			}
+			// Rename landed on disk and rollback did not remove the file; ownership transferred to
+			// disk, so register the entry to keep spool accounting consistent.
+			bool has_client_report = false;
+			bool is_client_report_only = false;
+			(void)validate_envelope_structure(bytes, config_.max_envelope_bytes, nullptr,
+											  &has_client_report, &is_client_report_only);
+
+			SpoolEntry stored = *parsed;
+			stored.size_bytes = bytes.size();
+			stored.categories = std::move(categories);
+			stored.has_client_report = has_client_report;
+			stored.is_client_report_only = is_client_report_only;
+
+			if (const auto existing_it = entries_.find(filename); existing_it != entries_.end()) {
+				current_bytes_ = current_bytes_ >= existing_it->second.size_bytes
+									 ? current_bytes_ - existing_it->second.size_bytes
+									 : 0U;
+				existing_it->second = stored;
+			} else {
+				entries_.emplace(filename, stored);
+			}
+			current_bytes_ += stored.size_bytes;
+
+			result.entry = std::move(stored);
+			result.committed_on_disk = true;
+			return result;
+		}
+		result.committed_on_disk = false;
 		return result;
 	}
 
@@ -1480,6 +1537,7 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 	current_bytes_ += stored.size_bytes;
 
 	result.entry = std::move(stored);
+	result.committed_on_disk = true;
 	result.status = core::Status::success();
 	return result;
 }

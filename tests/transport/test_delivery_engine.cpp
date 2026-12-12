@@ -196,6 +196,32 @@ std::string body_as_string(const std::vector<uint8_t> &bytes) {
 	return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 }
 
+struct FlushRegistrationLatch {
+	std::mutex mutex;
+	std::condition_variable cv;
+	std::vector<std::pair<uint64_t, uint64_t>> registrations;
+
+	void record(uint64_t live_watermark, uint64_t recovery_watermark) {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			registrations.emplace_back(live_watermark, recovery_watermark);
+		}
+		cv.notify_all();
+	}
+
+	bool wait_for_count(std::size_t expected, uint32_t timeout_ms = 2000U) {
+		std::unique_lock<std::mutex> lock(mutex);
+		return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+						   [&]() { return registrations.size() >= expected; });
+	}
+
+	std::pair<uint64_t, uint64_t> at(std::size_t index) {
+		std::lock_guard<std::mutex> lock(mutex);
+		REQUIRE(index < registrations.size());
+		return registrations[index];
+	}
+};
+
 DeliveryEngineHooks make_fast_hooks(std::vector<uint64_t> *recorded_delays = nullptr,
 									double fixed_epoch = 1767225600.0) {
 	DeliveryEngineHooks hooks;
@@ -497,9 +523,21 @@ TEST_CASE("spool filenames, atomic persist, quarantine, deduplication, and prior
 	const auto p1 = cap_spool.persist(1U, PriorityClass::Standard, "std1", valid_std,
 									  {CategoryCount{TelemetryCategory::Error, 1U}});
 	REQUIRE(p1.status.ok());
+	CHECK(p1.committed_on_disk);
 	const auto p2 = cap_spool.persist(2U, PriorityClass::Standard, "std2", valid_std,
 									  {CategoryCount{TelemetryCategory::Error, 1U}});
 	REQUIRE(p2.status.ok());
+	CHECK(p2.committed_on_disk);
+	CHECK(cap_spool.entry_count() == 2U);
+
+	// With allow_eviction=false, even equal-priority incoming entries must NOT evict existing work.
+	const auto p_no_evict = cap_spool.persist(99U, PriorityClass::Standard, "report", valid_std, {},
+											  /*allow_eviction=*/false);
+	CHECK(!p_no_evict.status.ok());
+	CHECK(p_no_evict.status.code == ErrorCode::SizeLimitExceeded);
+	CHECK(p_no_evict.rejected_due_to_cap);
+	CHECK(!p_no_evict.committed_on_disk);
+	CHECK(p_no_evict.evicted.empty());
 	CHECK(cap_spool.entry_count() == 2U);
 
 	// Incoming Crash must evict oldest Standard (seq 1)
@@ -930,7 +968,12 @@ TEST_CASE("flush timeout, flush cancellation preserving work, and repeatable ide
 
 	ObserveConfig config = make_test_config(tmp.path);
 	config.batch_size = 1U;
-	DeliveryEngine engine(config, gated_http, make_fast_hooks());
+	FlushRegistrationLatch flush_latch;
+	auto hooks = make_fast_hooks();
+	hooks.on_flush_waiter_registered_hook = [&](uint64_t live_wm, uint64_t recovery_wm) {
+		flush_latch.record(live_wm, recovery_wm);
+	};
+	DeliveryEngine engine(config, gated_http, hooks);
 	REQUIRE(engine.start().ok());
 
 	REQUIRE(
@@ -948,7 +991,7 @@ TEST_CASE("flush timeout, flush cancellation preserving work, and repeatable ide
 	// Flush cancellation must return Cancelled promptly WITHOUT deleting work
 	std::atomic<bool> flush_cancel{false};
 	std::thread canceller([&]() {
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		REQUIRE(flush_latch.wait_for_count(2U));
 		flush_cancel.store(true, std::memory_order_release);
 	});
 	const FlushResult cancelled = engine.flush(5000U, &flush_cancel);
@@ -1778,7 +1821,12 @@ TEST_CASE(
 
 		ObserveConfig config = make_test_config(tmp.path);
 		config.batch_size = 1U;
-		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		FlushRegistrationLatch flush_latch;
+		auto hooks = make_fast_hooks();
+		hooks.on_flush_waiter_registered_hook = [&](uint64_t live_wm, uint64_t recovery_wm) {
+			flush_latch.record(live_wm, recovery_wm);
+		};
+		DeliveryEngine engine(config, fake_http, hooks);
 		REQUIRE(engine.start().ok());
 
 		{
@@ -1799,7 +1847,7 @@ TEST_CASE(
 		// Cancelled flush MUST NOT consume failures either!
 		std::atomic<bool> cancel_flag{false};
 		std::thread canceller([&]() {
-			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			REQUIRE(flush_latch.wait_for_count(2U));
 			cancel_flag.store(true, std::memory_order_release);
 		});
 		const FlushResult cancelled = engine.flush(5000U, &cancel_flag);
@@ -1852,7 +1900,12 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 
 		ObserveConfig config = make_test_config(tmp.path);
 		config.batch_size = 1U;
-		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		FlushRegistrationLatch flush_latch;
+		auto hooks = make_fast_hooks();
+		hooks.on_flush_waiter_registered_hook = [&](uint64_t live_wm, uint64_t recovery_wm) {
+			flush_latch.record(live_wm, recovery_wm);
+		};
+		DeliveryEngine engine(config, fake_http, hooks);
 		REQUIRE(engine.start().ok());
 
 		REQUIRE(engine.enqueue_event(make_event("70000000000000000000000000000001", "shared-fail"))
@@ -1863,22 +1916,14 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return http_entered; }));
 		}
 
-		std::atomic<int> ready_waiters{0};
 		FlushResult res1;
 		FlushResult res2;
-		std::thread t1([&]() {
-			ready_waiters.fetch_add(1, std::memory_order_release);
-			res1 = engine.flush(5000U);
-		});
-		std::thread t2([&]() {
-			ready_waiters.fetch_add(1, std::memory_order_release);
-			res2 = engine.flush(5000U);
-		});
+		std::thread t1([&]() { res1 = engine.flush(5000U); });
+		std::thread t2([&]() { res2 = engine.flush(5000U); });
 
-		while (ready_waiters.load(std::memory_order_acquire) < 2) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		REQUIRE(flush_latch.wait_for_count(2U));
+		CHECK(flush_latch.at(0U) == std::pair<uint64_t, uint64_t>{1U, 0U});
+		CHECK(flush_latch.at(1U) == std::pair<uint64_t, uint64_t>{1U, 0U});
 
 		{
 			std::lock_guard<std::mutex> lock(gate_mutex);
@@ -1926,7 +1971,12 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 		ObserveConfig config = make_test_config(tmp.path);
 		config.batch_size = 2U;
 		config.flush_interval_ms = 5U;
-		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		FlushRegistrationLatch flush_latch;
+		auto hooks = make_fast_hooks();
+		hooks.on_flush_waiter_registered_hook = [&](uint64_t live_wm, uint64_t recovery_wm) {
+			flush_latch.record(live_wm, recovery_wm);
+		};
+		DeliveryEngine engine(config, fake_http, hooks);
 		REQUIRE(engine.start().ok());
 
 		// Seq 1: blocker that keeps worker busy in HTTP so [seq 2, seq 3] batch together.
@@ -1944,29 +1994,17 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 		REQUIRE(enq2.accepted());
 		REQUIRE(enq2.sequence == 2U);
 
-		std::atomic<bool> waiter_a_started{false};
 		FlushResult result_a;
-		std::thread thread_a([&]() {
-			waiter_a_started.store(true, std::memory_order_release);
-			result_a = engine.flush(5000U);
-		});
-		while (!waiter_a_started.load(std::memory_order_acquire)) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		std::thread thread_a([&]() { result_a = engine.flush(5000U); });
+		REQUIRE(flush_latch.wait_for_count(1U));
+		CHECK(flush_latch.at(0U) == std::pair<uint64_t, uint64_t>{2U, 0U});
 
 		// Also start a cancellable waiter C at watermark == 2 and cancel it before release!
 		std::atomic<bool> cancel_c{false};
-		std::atomic<bool> waiter_c_started{false};
 		FlushResult result_c;
-		std::thread thread_c([&]() {
-			waiter_c_started.store(true, std::memory_order_release);
-			result_c = engine.flush(5000U, &cancel_c);
-		});
-		while (!waiter_c_started.load(std::memory_order_acquire)) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		std::thread thread_c([&]() { result_c = engine.flush(5000U, &cancel_c); });
+		REQUIRE(flush_latch.wait_for_count(2U));
+		CHECK(flush_latch.at(1U) == std::pair<uint64_t, uint64_t>{2U, 0U});
 		cancel_c.store(true, std::memory_order_release);
 		thread_c.join();
 		CHECK(result_c.status.code == ErrorCode::Cancelled);
@@ -1977,16 +2015,10 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 		REQUIRE(enq3.accepted());
 		REQUIRE(enq3.sequence == 3U);
 
-		std::atomic<bool> waiter_b_started{false};
 		FlushResult result_b;
-		std::thread thread_b([&]() {
-			waiter_b_started.store(true, std::memory_order_release);
-			result_b = engine.flush(5000U);
-		});
-		while (!waiter_b_started.load(std::memory_order_acquire)) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		std::thread thread_b([&]() { result_b = engine.flush(5000U); });
+		REQUIRE(flush_latch.wait_for_count(3U));
+		CHECK(flush_latch.at(2U) == std::pair<uint64_t, uint64_t>{3U, 0U});
 
 		// Release blocker -> worker dispatches [seq 2, seq 3] as one 2-record batch returning 400!
 		{
@@ -2094,7 +2126,12 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 
 		ObserveConfig config = make_test_config(tmp.path);
 		config.batch_size = 1U;
-		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		FlushRegistrationLatch flush_latch;
+		auto hooks = make_fast_hooks();
+		hooks.on_flush_waiter_registered_hook = [&](uint64_t live_wm, uint64_t recovery_wm) {
+			flush_latch.record(live_wm, recovery_wm);
+		};
+		DeliveryEngine engine(config, fake_http, hooks);
 		REQUIRE(engine.start().ok());
 
 		{
@@ -2103,30 +2140,18 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 		}
 
 		// Waiter A registers before live enqueue -> covers recovery only (2 failures).
-		std::atomic<bool> waiter_a_started{false};
 		FlushResult res_a;
-		std::thread thread_a([&]() {
-			waiter_a_started.store(true, std::memory_order_release);
-			res_a = engine.flush(5000U);
-		});
-		while (!waiter_a_started.load(std::memory_order_acquire)) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		std::thread thread_a([&]() { res_a = engine.flush(5000U); });
+		REQUIRE(flush_latch.wait_for_count(1U));
+		CHECK(flush_latch.at(0U) == std::pair<uint64_t, uint64_t>{0U, 1U});
 
 		// Enqueue 1 live record that also fails -> Waiter B covers recovery + live (3 failures).
 		REQUIRE(engine.enqueue_event(make_event("72100000000000000000000000000001", "live-rec-mix"))
 					.accepted());
-		std::atomic<bool> waiter_b_started{false};
 		FlushResult res_b;
-		std::thread thread_b([&]() {
-			waiter_b_started.store(true, std::memory_order_release);
-			res_b = engine.flush(5000U);
-		});
-		while (!waiter_b_started.load(std::memory_order_acquire)) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		std::thread thread_b([&]() { res_b = engine.flush(5000U); });
+		REQUIRE(flush_latch.wait_for_count(2U));
+		CHECK(flush_latch.at(1U) == std::pair<uint64_t, uint64_t>{1U, 1U});
 
 		{
 			std::lock_guard<std::mutex> lock(gate_mutex);
@@ -2167,7 +2192,12 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 
 		ObserveConfig config = make_test_config(tmp.path);
 		config.batch_size = 1U;
-		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		FlushRegistrationLatch flush_latch;
+		auto hooks = make_fast_hooks();
+		hooks.on_flush_waiter_registered_hook = [&](uint64_t live_wm, uint64_t recovery_wm) {
+			flush_latch.record(live_wm, recovery_wm);
+		};
+		DeliveryEngine engine(config, fake_http, hooks);
 		REQUIRE(engine.start().ok());
 		REQUIRE(engine.enqueue_event(make_event("73000000000000000000000000000001", "interrupted"))
 					.accepted());
@@ -2177,16 +2207,10 @@ TEST_CASE("concurrent and overlapping flush windows isolate failure counts accur
 				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return http_entered; }));
 		}
 
-		std::atomic<bool> flush_started{false};
 		FlushResult flush_res;
-		std::thread flush_thread([&]() {
-			flush_started.store(true, std::memory_order_release);
-			flush_res = engine.flush(5000U);
-		});
-		while (!flush_started.load(std::memory_order_acquire)) {
-			std::this_thread::yield();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		std::thread flush_thread([&]() { flush_res = engine.flush(5000U); });
+		REQUIRE(flush_latch.wait_for_count(1U));
+		CHECK(flush_latch.at(0U) == std::pair<uint64_t, uint64_t>{1U, 0U});
 
 		REQUIRE(engine.shutdown(0U).ok());
 		flush_thread.join();
@@ -2426,6 +2450,515 @@ TEST_CASE("standalone client reports restore counts on encode/persist failures w
 			CHECK(engine2.stats().acknowledged == 0U);
 			REQUIRE(engine2.shutdown(2000U).ok());
 		}
+	}
+}
+
+TEST_CASE("shutdown(0) standalone client report never evicts cancelled Standard event") {
+	ScopedTempDir tmp("observe_shutdown_report_no_evict");
+
+	const std::string standard_event_id = "80000000000000000000000000000001";
+	const EventRecord standard_event =
+		make_event(standard_event_id, "preserve this standard event", SeverityLevel::Info, false);
+
+	// Measure exact sizes of both envelopes so max_spool_bytes fits either alone, but NOT both.
+	std::size_t event_envelope_bytes = 0U;
+	{
+		TelemetryBatch event_batch;
+		event_batch.sent_at_seconds = 1767225600.0;
+		event_batch.priority = PriorityClass::Standard;
+		event_batch.events.push_back(standard_event);
+		EncodeOptions opts;
+		opts.sdk_name = "observe-godot";
+		opts.sdk_version = "0.1.0-dev";
+		auto [status, encoded] = encode_batch(event_batch, opts);
+		REQUIRE(status.ok());
+		event_envelope_bytes = encoded.bytes.size();
+	}
+	std::size_t report_envelope_bytes = 0U;
+	{
+		TelemetryBatch report_batch;
+		report_batch.sent_at_seconds = 1767225600.0;
+		report_batch.priority = PriorityClass::Standard;
+		ClientReportRecord report;
+		report.timestamp_seconds = 1767225600.0;
+		report.discarded_events.push_back(DiscardedEventCount{
+			.reason = DiscardReason::QueueOverflow,
+			.category = TelemetryCategory::Error,
+			.quantity = 1U,
+		});
+		report_batch.client_reports.push_back(report);
+		EncodeOptions opts;
+		opts.sdk_name = "observe-godot";
+		opts.sdk_version = "0.1.0-dev";
+		auto [status, encoded] = encode_batch(report_batch, opts);
+		REQUIRE(status.ok());
+		report_envelope_bytes = encoded.bytes.size();
+	}
+
+	const std::size_t tight_cap = std::max(event_envelope_bytes, report_envelope_bytes) + 16U;
+	REQUIRE(tight_cap < event_envelope_bytes + report_envelope_bytes);
+
+	std::vector<uint8_t> first_attempt_bytes;
+	{
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool entered_http = false;
+		auto blocked_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &req, const std::atomic<bool> &cancel_flag,
+				std::size_t) -> HttpResponse {
+				{
+					std::lock_guard<std::mutex> lock(gate_mutex);
+					first_attempt_bytes = req.body;
+					entered_http = true;
+				}
+				gate_cv.notify_all();
+				while (!cancel_flag.load(std::memory_order_acquire)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
+				return make_http_cancelled();
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.max_queue_capacity = 1U;
+		config.batch_size = 1U;
+		config.max_spool_bytes = tight_cap;
+
+		DeliveryEngine engine1(config, blocked_http, make_fast_hooks());
+		REQUIRE(engine1.start().ok());
+
+		// 1st Standard event commits to spool and enters blocked HTTP attempt.
+		REQUIRE(engine1.enqueue_event(standard_event).accepted());
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(
+				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return entered_http; }));
+		}
+
+		// 2nd enqueue overflows queue (capacity 1), recording a pending QueueOverflow discard.
+		const EnqueueResult overflow = engine1.enqueue_event(
+			make_event("80000000000000000000000000000002", "overflows queue", SeverityLevel::Info));
+		CHECK(!overflow.accepted());
+		CHECK(overflow.status.code == ErrorCode::QueueFull);
+		REQUIRE(engine1.stats_tracker().has_pending_discards());
+
+		// shutdown(0) cancels HTTP and attempts persist-only standalone client report; it MUST
+		// NOT evict the Standard event, must restore discards, emit a Diagnostic, and return Ok.
+		REQUIRE(engine1.shutdown(0U).ok());
+		CHECK(engine1.stats().evicted_spool == 0U);
+		CHECK(engine1.stats().acknowledged == 0U);
+		CHECK(engine1.stats_tracker().has_pending_discards());
+
+		bool saw_report_cap_diagnostic = false;
+		for (const DeliveryOutcome &outcome : engine1.drain_outcomes()) {
+			if (outcome.kind == DeliveryOutcome::Kind::Diagnostic &&
+				outcome.error_code == ErrorCode::SizeLimitExceeded) {
+				saw_report_cap_diagnostic = true;
+			}
+		}
+		CHECK(saw_report_cap_diagnostic);
+	}
+
+	// Verify exactly 1 .env file survived on disk and it is the cancelled Standard event.
+	std::size_t env_count = 0U;
+	for (const auto &entry : std::filesystem::directory_iterator(tmp.path)) {
+		if (entry.path().extension() == ".env") {
+			++env_count;
+		}
+	}
+	REQUIRE(env_count == 1U);
+
+	// Second engine recovers and delivers the exact cancelled Standard event untouched.
+	{
+		auto ok_http = std::make_shared<FakeHttpTransportAdapter>();
+		ObserveConfig config = make_test_config(tmp.path);
+		config.max_spool_bytes = tight_cap;
+		DeliveryEngine engine2(config, ok_http, make_fast_hooks());
+		REQUIRE(engine2.start().ok());
+		const FlushResult flush = engine2.flush(5000U);
+		CHECK(flush.completed);
+		CHECK(flush.status.ok());
+		CHECK(engine2.stats().recovered == 1U);
+		CHECK(engine2.stats().acknowledged == 1U);
+		REQUIRE(ok_http->requests().size() == 1U);
+		CHECK(ok_http->requests()[0].body == first_attempt_bytes);
+		CHECK(body_as_string(ok_http->requests()[0].body).find(standard_event_id) !=
+			  std::string::npos);
+		REQUIRE(engine2.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE("post-rename spool sync failure preserves single ownership for client reports and "
+		  "batches") {
+	// 1. Post-rename dir-sync failure where rollback unlink succeeds -> committed_on_disk=false,
+	//    file removed, discards restored and sent once, restart sees 0 files.
+	{
+		ScopedTempDir tmp("observe_post_rename_rollback");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		std::atomic<bool> inject_sync_fail{true};
+
+		auto hooks = make_fast_hooks();
+		hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+										 std::span<const uint8_t> bytes) -> Status {
+			const Status write_status = atomic_write_file(target_path, bytes);
+			if (!write_status.ok()) {
+				return write_status;
+			}
+			if (inject_sync_fail.load(std::memory_order_acquire)) {
+				return Status::failure(ErrorCode::IoError,
+									   "simulated post-rename parent dir fsync failure");
+			}
+			return Status::success();
+		};
+
+		ObserveConfig config = make_test_config(tmp.path);
+		DeliveryEngine engine1(config, fake_http, hooks);
+		REQUIRE(engine1.start().ok());
+		engine1.stats_tracker().record_discard(DiscardReason::QueueOverflow,
+											   TelemetryCategory::Error, 4U);
+
+		REQUIRE(engine1.flush(5000U).status.ok());
+		CHECK(fake_http->requests().empty());
+		CHECK(engine1.stats().spooled == 0U);
+		CHECK(engine1.stats_tracker().has_pending_discards());
+
+		std::size_t env_files = 0U;
+		for (const auto &entry : std::filesystem::directory_iterator(tmp.path)) {
+			if (entry.path().extension() == ".env") {
+				++env_files;
+			}
+		}
+		CHECK(env_files == 0U);
+
+		// Recovery of sync: next flush ships restored counts exactly once.
+		inject_sync_fail.store(false, std::memory_order_release);
+		REQUIRE(engine1.flush(5000U).status.ok());
+		REQUIRE(fake_http->requests().size() == 1U);
+		CHECK(body_as_string(fake_http->requests()[0].body)
+				  .find("\"reason\":\"queue_overflow\",\"category\":\"error\",\"quantity\":4") !=
+			  std::string::npos);
+		CHECK(engine1.stats().client_reports_sent == 1U);
+		CHECK(!engine1.stats_tracker().has_pending_discards());
+		REQUIRE(engine1.shutdown(2000U).ok());
+
+		// Restart finds nothing left on disk -> zero duplicate replay.
+		auto restart_http = std::make_shared<FakeHttpTransportAdapter>();
+		DeliveryEngine engine2(config, restart_http, make_fast_hooks());
+		REQUIRE(engine2.start().ok());
+		REQUIRE(engine2.flush(5000U).status.ok());
+		CHECK(restart_http->requests().empty());
+		CHECK(engine2.stats().recovered == 0U);
+		REQUIRE(engine2.shutdown(2000U).ok());
+	}
+
+	// 2. Post-rename dir-sync failure where rollback unlink ALSO fails -> committed_on_disk=true,
+	//    discards NOT restored in memory, no send in engine1, restart replays exact counts once.
+	{
+		ScopedTempDir tmp("observe_post_rename_committed");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			std::atomic<bool> inject_sync_fail{true};
+
+			auto hooks = make_fast_hooks();
+			hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+											 std::span<const uint8_t> bytes) -> Status {
+				const Status write_status = atomic_write_file(target_path, bytes);
+				if (!write_status.ok()) {
+					return write_status;
+				}
+				if (inject_sync_fail.load(std::memory_order_acquire)) {
+					return Status::failure(ErrorCode::IoError,
+										   "simulated post-rename parent dir fsync failure");
+				}
+				return Status::success();
+			};
+			hooks.spool_rollback_unlink_override = [](const std::filesystem::path &) -> bool {
+				return false; // Simulate unlink failure leaving landed file on disk.
+			};
+
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine1(config, fake_http, hooks);
+			REQUIRE(engine1.start().ok());
+			engine1.stats_tracker().record_discard(DiscardReason::QueueOverflow,
+												   TelemetryCategory::Error, 7U);
+
+			REQUIRE(engine1.flush(5000U).status.ok());
+			CHECK(fake_http->requests().empty());
+			CHECK(engine1.stats().spooled == 1U);
+			CHECK(engine1.stats().client_reports_sent == 0U);
+			// Ownership transferred to disk: MUST NOT restore discards in memory!
+			CHECK(!engine1.stats_tracker().has_pending_discards());
+
+			// Even after fault clears, engine1 does not double-send the already-committed counts.
+			inject_sync_fail.store(false, std::memory_order_release);
+			REQUIRE(engine1.flush(5000U).status.ok());
+			CHECK(fake_http->requests().empty());
+			REQUIRE(engine1.shutdown(2000U).ok());
+			CHECK(fake_http->requests().empty());
+		}
+
+		// File remained on disk; fresh engine replays quantity 7 exactly once.
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+			REQUIRE(engine2.flush(5000U).status.ok());
+			REQUIRE(replay_http->requests().size() == 1U);
+			CHECK(
+				body_as_string(replay_http->requests()[0].body)
+					.find("\"reason\":\"queue_overflow\",\"category\":\"error\",\"quantity\":7") !=
+				std::string::npos);
+			CHECK(engine2.stats().client_reports_sent == 1U);
+			CHECK(engine2.stats().acknowledged == 0U);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+
+	// 3. Batch carrying an attached client report hitting committed-on-disk sync failure does NOT
+	//    restore the attached report or fabricate SpoolOverflow discards; restart replays once.
+	{
+		ScopedTempDir tmp("observe_post_rename_batch_committed");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			std::atomic<bool> inject_sync_fail{true};
+
+			auto hooks = make_fast_hooks();
+			hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+											 std::span<const uint8_t> bytes) -> Status {
+				const Status write_status = atomic_write_file(target_path, bytes);
+				if (!write_status.ok()) {
+					return write_status;
+				}
+				if (inject_sync_fail.load(std::memory_order_acquire)) {
+					return Status::failure(ErrorCode::IoError,
+										   "simulated batch post-rename dir fsync failure");
+				}
+				return Status::success();
+			};
+			hooks.spool_rollback_unlink_override = [](const std::filesystem::path &) -> bool {
+				return false;
+			};
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			DeliveryEngine engine1(config, fake_http, hooks);
+			REQUIRE(engine1.start().ok());
+			engine1.stats_tracker().record_discard(DiscardReason::SampleRate,
+												   TelemetryCategory::LogItem, 3U);
+			REQUIRE(engine1
+						.enqueue_event(make_event("81000000000000000000000000000001",
+												  "batch committed on sync error"))
+						.accepted());
+
+			const FlushResult flush1 = engine1.flush(5000U);
+			CHECK(flush1.completed);
+			CHECK(flush1.status.code == ErrorCode::PermanentFailure);
+			CHECK(fake_http->requests().empty());
+			// Attached report is inside the committed spool file: never restored or duplicated.
+			CHECK(!engine1.stats_tracker().has_pending_discards());
+
+			inject_sync_fail.store(false, std::memory_order_release);
+			REQUIRE(engine1.flush(5000U).status.ok());
+			CHECK(fake_http->requests().empty());
+			REQUIRE(engine1.shutdown(2000U).ok());
+		}
+
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+			REQUIRE(engine2.flush(5000U).status.ok());
+			REQUIRE(replay_http->requests().size() == 1U);
+			const std::string body = body_as_string(replay_http->requests()[0].body);
+			CHECK(body.find("81000000000000000000000000000001") != std::string::npos);
+			CHECK(
+				body.find("\"reason\":\"sample_rate\",\"category\":\"log_item\",\"quantity\":3") !=
+				std::string::npos);
+			CHECK(engine2.stats().acknowledged == 1U);
+			CHECK(engine2.stats().client_reports_sent == 1U);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+}
+
+TEST_CASE("recovered events with attachments count accepted records without attachment inflation") {
+	const auto make_event_with_two_attachments = [](const std::string &event_id,
+													const std::string &message) {
+		EventRecord event = make_event(event_id, message);
+		AttachmentRecord first;
+		first.filename = "a.bin";
+		first.content_type = "application/octet-stream";
+		first.bytes = {0x01U, 0x02U, 0x03U};
+		AttachmentRecord second;
+		second.filename = "b.txt";
+		second.content_type = "text/plain";
+		second.bytes = {'h', 'i'};
+		event.attachments.push_back(std::move(first));
+		event.attachments.push_back(std::move(second));
+		return event;
+	};
+
+	// 1. Recovered event with 2 attachments returning HTTP 400 counts 1 permanent failure (not 3),
+	//    while preserving both error (1) and attachment (2) categories in discard reporting.
+	{
+		ScopedTempDir tmp("observe_rec_attach_400");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			DeliveryEngine engine1(config, fake_http, make_fast_hooks());
+			REQUIRE(engine1.start().ok());
+			REQUIRE(engine1
+						.enqueue_event(make_event_with_two_attachments(
+							"82000000000000000000000000000001", "attached 400"))
+						.accepted());
+			REQUIRE(engine1.shutdown(0U).ok());
+			CHECK(fake_http->requests().empty());
+		}
+
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			replay_http->enqueue_response(make_http_status(400, {}, "bad attached event"));
+			replay_http->enqueue_response(make_http_status(200));
+
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+
+			const FlushResult flush1 = engine2.flush(5000U);
+			CHECK(flush1.completed);
+			CHECK(flush1.status.code == ErrorCode::PermanentFailure);
+			CHECK(flush1.permanent_failures_in_watermark == 1U);
+			CHECK(engine2.stats().permanent_failures == 1U);
+			CHECK(engine2.stats().acknowledged == 0U);
+
+			const FlushResult flush2 = engine2.flush(5000U);
+			CHECK(flush2.completed);
+			CHECK(flush2.status.ok());
+			REQUIRE(replay_http->requests().size() == 2U);
+			const std::string report_body = body_as_string(replay_http->requests()[1].body);
+			CHECK(report_body.find("\"type\":\"client_report\"") != std::string::npos);
+			CHECK(report_body.find("\"category\":\"error\",\"quantity\":1") != std::string::npos);
+			CHECK(report_body.find("\"category\":\"attachment\",\"quantity\":2") !=
+				  std::string::npos);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+
+	// 2. Recovered event with 2 attachments succeeding with HTTP 200 counts 1 acknowledged (not 3).
+	{
+		ScopedTempDir tmp("observe_rec_attach_200");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			DeliveryEngine engine1(config, fake_http, make_fast_hooks());
+			REQUIRE(engine1.start().ok());
+			REQUIRE(engine1
+						.enqueue_event(make_event_with_two_attachments(
+							"83000000000000000000000000000001", "attached 200"))
+						.accepted());
+			REQUIRE(engine1.shutdown(0U).ok());
+			CHECK(fake_http->requests().empty());
+		}
+
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+
+			const FlushResult flush = engine2.flush(5000U);
+			CHECK(flush.completed);
+			CHECK(flush.status.ok());
+			CHECK(flush.permanent_failures_in_watermark == 0U);
+			CHECK(engine2.stats().acknowledged == 1U);
+			CHECK(engine2.stats().permanent_failures == 0U);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+
+	// 3. Unreadable recovered event with 2 attachments counts 1 permanent failure (not 3) and
+	//    preserves error + attachment discard accounting.
+	{
+		ScopedTempDir tmp("observe_rec_attach_unreadable");
+		const std::string gate_filename =
+			format_spool_filename(PriorityClass::Crash, 1U, "84000000000000000000000000000001");
+		const std::string target_filename =
+			format_spool_filename(PriorityClass::Standard, 2U, "84000000000000000000000000000002");
+
+		REQUIRE(atomic_write_file(tmp.path / gate_filename,
+								  make_encoded_event_bytes("84000000000000000000000000000001",
+														   "gate", PriorityClass::Crash))
+					.ok());
+		{
+			TelemetryBatch attached_batch;
+			attached_batch.sent_at_seconds = 1767225600.0;
+			attached_batch.priority = PriorityClass::Standard;
+			attached_batch.events.push_back(make_event_with_two_attachments(
+				"84000000000000000000000000000002", "attached unreadable"));
+			EncodeOptions opts;
+			opts.sdk_name = "observe-godot";
+			opts.sdk_version = "0.1.0-dev";
+			auto [status, encoded] = encode_batch(attached_batch, opts);
+			REQUIRE(status.ok());
+			REQUIRE(atomic_write_file(tmp.path / target_filename, encoded.bytes).ok());
+		}
+
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool gate_entered = false;
+		bool release_gate = false;
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &, const std::atomic<bool> &, std::size_t idx) -> HttpResponse {
+				if (idx == 0U) {
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					gate_entered = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lock, [&]() { return release_gate; });
+				}
+				return make_http_status(200);
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(
+				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return gate_entered; }));
+		}
+
+		{
+			std::ofstream corrupt(tmp.path / target_filename, std::ios::binary | std::ios::trunc);
+			corrupt << "corrupted-attached-envelope";
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mutex);
+			release_gate = true;
+		}
+		gate_cv.notify_all();
+
+		const FlushResult flush1 = engine.flush(5000U);
+		CHECK(flush1.completed);
+		CHECK(flush1.status.code == ErrorCode::PermanentFailure);
+		CHECK(flush1.permanent_failures_in_watermark == 1U);
+		CHECK(engine.stats().permanent_failures == 1U);
+		CHECK(engine.stats().quarantined == 1U);
+		CHECK(engine.stats().acknowledged == 1U);
+
+		const FlushResult flush2 = engine.flush(5000U);
+		CHECK(flush2.completed);
+		CHECK(flush2.status.ok());
+		REQUIRE(fake_http->requests().size() == 2U);
+		const std::string report_body = body_as_string(fake_http->requests()[1].body);
+		CHECK(report_body.find("\"category\":\"error\",\"quantity\":1") != std::string::npos);
+		CHECK(report_body.find("\"category\":\"attachment\",\"quantity\":2") != std::string::npos);
+		REQUIRE(engine.shutdown(2000U).ok());
 	}
 }
 

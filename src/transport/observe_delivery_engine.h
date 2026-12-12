@@ -75,6 +75,15 @@ struct DeliveryEngineHooks {
 	// Optional fault-injection hook invoked immediately before persisting an envelope to spool.
 	// Returning a non-OK status simulates a spool write failure without issuing HTTP.
 	std::function<core::Status(uint64_t sequence, bool is_client_report)> before_spool_persist_hook;
+	// Optional atomic file writer override forwarded to SpoolStore for deterministic fault testing.
+	std::function<core::Status(const std::filesystem::path &, std::span<const uint8_t>)>
+		spool_write_override;
+	// Optional rollback unlink override forwarded to SpoolStore for deterministic fault testing.
+	std::function<bool(const std::filesystem::path &)> spool_rollback_unlink_override;
+	// Optional synchronization hook invoked right after a flush() waiter registers its live and
+	// recovery watermarks, with no internal locks held.
+	std::function<void(uint64_t live_watermark, uint64_t recovery_watermark)>
+		on_flush_waiter_registered_hook;
 	// Invoked right after durable spool persistence and before the first HTTP attempt.
 	std::function<void(const SpoolEntry &entry)> after_spool_persist_hook;
 	// Invoked right after HTTP acknowledgement and before atomic spool removal.
@@ -197,6 +206,7 @@ private:
 		core::Status status;
 		SpoolEntry entry;
 		bool rejected_due_to_cap = false;
+		bool committed_on_disk = false;
 	};
 
 	// Caller-locked (DeliveryEngine::mutex_) two-axis flush watermark and failure tracker.

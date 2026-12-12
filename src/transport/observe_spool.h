@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,12 @@ struct SpoolConfig {
 	std::size_t max_spool_bytes = core::kDefaultMaxSpoolBytes;
 	std::size_t max_envelope_bytes = core::kDefaultMaxEnvelopeBytes;
 	std::size_t max_quarantine_bytes = 0U; // 0 derives a bounded default from max_spool_bytes.
+	// Optional file write override for deterministic fault testing. Leave unset in production.
+	std::function<core::Status(const std::filesystem::path &, std::span<const uint8_t>)>
+		atomic_write_override = {};
+	// Optional rollback unlink override for deterministic fault testing. Returning false simulates
+	// an unlink failure that leaves the landed file on disk. Leave unset in production.
+	std::function<bool(const std::filesystem::path &)> rollback_unlink_override = {};
 };
 
 struct SpoolPersistResult {
@@ -61,6 +68,7 @@ struct SpoolPersistResult {
 	SpoolEntry entry;
 	std::vector<SpoolEntry> evicted;
 	bool rejected_due_to_cap = false;
+	bool committed_on_disk = false;
 };
 
 struct SpoolReconcileResult {
@@ -111,11 +119,13 @@ public:
 
 	// Atomically persists an encoded envelope before its first network attempt, enforcing
 	// `max_spool_bytes` by evicting oldest lower-or-equal-priority entries while protecting higher
-	// priority entries (`Crash > Error > Standard`).
+	// priority entries (`Crash > Error > Standard`). When `allow_eviction` is false, any cap
+	// overflow rejects the incoming envelope without evicting existing entries.
 	[[nodiscard]] SpoolPersistResult persist(uint64_t sequence, core::PriorityClass priority,
 											 std::string_view event_id,
 											 std::span<const uint8_t> bytes,
-											 std::vector<CategoryCount> categories = {});
+											 std::vector<CategoryCount> categories = {},
+											 bool allow_eviction = true);
 
 	// Reads and validates a spooled envelope by basename without following symlinks.
 	[[nodiscard]] core::Status read_entry(const std::string &filename,
