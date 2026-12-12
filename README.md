@@ -321,7 +321,7 @@ task build:macos      # Verified extension_api.json dump + macOS arm64 GDExtensi
 task build:android    # Pinned godot-lib AAR extraction + Android Java plugin
 task build:ios        # ObserveApple Swift package for iOS device and simulator
 task docs:check       # Verify doc_classes/*.xml matches regenerated GDExtension docs
-task integration      # Live Observe v0.11.1 black-box conformance and demo suites
+task integration      # Live pinned Observe black-box conformance and demo suites
 task package:test     # gpm packaging reproducibility and scratch-install verification
 ```
 

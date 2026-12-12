@@ -2,9 +2,9 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# Unified live Observe v0.13.0 black-box conformance runner.
+# Unified live Observe black-box conformance runner.
 # Executes all eight SDK conformance suites plus the standalone demo/ headless
-# smoke test against live pinned Observe v0.13.0 servers and prints a summary.
+# smoke test against live pinned Observe servers and prints a summary.
 
 set -euo pipefail
 
@@ -22,7 +22,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-integration.sh [--godot <path>] [--binary <path>]
 
-Runs the complete live Observe v0.13.0 black-box conformance matrix sequentially:
+Runs the complete live pinned Observe black-box conformance matrix sequentially:
   1. wire-blackbox        (all 8 wire item types via Observe Query API)
   2. godot-api            (16 Observe* classes, Project Settings, hooks, HTTP delivery)
   3. godot-logger         (logger masks, source context, locals, throttling, Query API)
@@ -31,7 +31,7 @@ Runs the complete live Observe v0.13.0 black-box conformance matrix sequentially
   6. godot-tracing        (W3C traceparent, lifecycle spans, sessions, /v1/traces/{id})
   7. crash-symbolication  (stripped native crash + DIF upload -> symbolicated + 1 crashed session)
   8. godot-crash-recovery (real GDExtension subprocess SIGSEGV + relaunch recovery + Query API)
-  9. demo-smoke           (standalone demo/ project headless smoke against Observe v0.13.0)
+  9. demo-smoke           (standalone demo/ project headless smoke against live Observe)
 
 Options:
   --godot <path>   Path to the Godot editor binary (or set GODOT_BIN)
@@ -175,6 +175,45 @@ resolve_observe_server() {
     printf '%s\n' "${server_bin}"
 }
 
+resolve_observe_version() {
+    if [[ -n "${OBSERVE_SERVER_BIN:-}" && -x "${OBSERVE_SERVER_BIN}" ]]; then
+        local detected=""
+        detected="$("${OBSERVE_SERVER_BIN}" version 2>/dev/null | awk 'NR==1 && $2 != "" {print $2}' || true)"
+        if [[ -n "${detected}" ]]; then
+            printf 'v%s\n' "${detected#v}"
+        else
+            printf 'custom\n'
+        fi
+        return 0
+    fi
+
+    local os_name arch_name dep_name=""
+    os_name="$(uname -s)"
+    arch_name="$(uname -m)"
+    case "${os_name}:${arch_name}" in
+        Darwin:arm64)
+            dep_name="observe-server-darwin-arm64"
+            ;;
+        Linux:x86_64)
+            dep_name="observe-server-linux-amd64"
+            ;;
+    esac
+
+    python3 -c '
+import json, sys
+manifest_path, preferred = sys.argv[1], sys.argv[2]
+with open(manifest_path, "r", encoding="utf-8") as handle:
+    deps = json.load(handle)["dependencies"]
+candidates = [preferred] if preferred else []
+candidates.extend(["observe-server-linux-amd64", "observe-server-darwin-arm64"])
+for key in candidates:
+    if key in deps and deps[key].get("version"):
+        print(deps[key]["version"])
+        sys.exit(0)
+print("pinned")
+' "${REPO_ROOT}/scripts/deps-manifest.json" "${dep_name}"
+}
+
 resolve_manifest_library_relpath() {
     local host_os="$1"
     python3 -c '
@@ -299,7 +338,7 @@ projects:
     strip_ip: true
 EOF
 
-    echo "[server] starting Observe v0.13.0 for demo smoke on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
+    echo "[server] starting pinned Observe server for demo smoke on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
     OBSERVE_DEMO_SMOKE_QUERY_TOKEN="${query_token}" \
     OBSERVE_DEMO_SMOKE_PROJECT_KEY="${project_key}" \
     "${observe_server}" serve --config "${config_file}" >"${server_log}" 2>&1 &
@@ -390,7 +429,7 @@ EOF
         return 1
     fi
 
-    echo "[verify] querying live Observe v0.13.0 Query API for demo event, attachment, logs, metrics, trace, feedback, and sessions"
+    echo "[verify] querying live Observe Query API for demo event, attachment, logs, metrics, trace, feedback, and sessions"
     local verify_status=0
     set +e
     python3 - "${query_port}" "${query_token}" "${project_slug}" "${result_file}" <<'PY'
@@ -535,7 +574,7 @@ assert len(demo_sessions) == 1, sessions_resp
 assert demo_sessions[0]["crashed"] == 0, demo_sessions[0]
 
 print(
-    "[ok] Verified live Observe v0.13.0 demo/ smoke telemetry "
+    "[ok] Verified live Observe demo/ smoke telemetry "
     "(events, binary + view-hierarchy attachments, logs, metrics, trace, feedback, sessions)."
 )
 PY
@@ -628,9 +667,11 @@ run_suite 9 "${TOTAL_SUITES}" "demo-smoke" \
 TOTAL_END="$(date +%s)"
 TOTAL_ELAPSED=$((TOTAL_END - TOTAL_START))
 
+OBSERVE_VERSION="$(resolve_observe_version)"
+
 echo ""
 echo "================================================================================"
-echo "Observe v0.13.0 Live Black-Box Conformance Summary"
+echo "Observe (${OBSERVE_VERSION}) Live Black-Box Conformance Summary"
 echo "================================================================================"
 printf '%-24s %-8s %s\n' "Suite" "Result" "Duration"
 printf '%-24s %-8s %s\n' "------------------------" "--------" "--------"

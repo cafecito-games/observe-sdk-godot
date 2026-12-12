@@ -2,10 +2,10 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# End-to-end live native crash symbolication proof against Observe v0.13.0:
+# End-to-end live native crash symbolication proof against the pinned Observe server:
 # 1. Compiles a standalone C++ crash fixture linking observe_{core,wire,transport,platform}.
 # 2. Extracts split debug symbols (.dSYM on macOS, .debug on Linux) and strips the binary.
-# 3. Starts pinned Observe v0.13.0 on ephemeral loopback ports with an upload key.
+# 3. Starts the pinned Observe server on ephemeral loopback ports with an upload key.
 # 4. Uploads symbols via scripts/upload-difs.sh (pinned observe difs upload).
 # 5. Runs the stripped crash fixture to capture real unwound frames + Mach-O/ELF debug images.
 # 6. Exercises offline relaunch, live RecoveryLedger + DeliveryEngine upload, lost-ack retry,
@@ -26,7 +26,7 @@ usage() {
 Usage: scripts/test-crash-symbolication.sh
 
 Proves live native crash symbolication and once-only crashed-session recovery
-against a pinned Observe v0.13.0 server using a stripped C++ fixture binary.
+against the pinned Observe server using a stripped C++ fixture binary.
 EOF
 }
 
@@ -504,7 +504,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting pinned Observe v0.13.0 on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
+echo "[server] starting pinned Observe server on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
 OBSERVE_SYM_QUERY_TOKEN="${QUERY_TOKEN}" \
 OBSERVE_SYM_PROJECT_KEY="${PROJECT_KEY}" \
 OBSERVE_SYM_UPLOAD_TOKEN="${UPLOAD_TOKEN}" \
@@ -582,7 +582,7 @@ echo "[recover] step 4: post-ack relaunch emits 0 new events"
 "${FIXTURE_BIN}" --recover post-ack "${RECOVERY_DIR}" "${SPOOL_BASE}/s3" \
     "http://127.0.0.1:${INGEST_PORT}" "${PROJECT_ID}" "${PROJECT_KEY}"
 
-echo "[verify] querying live Observe v0.13.0 Query API for symbolicated frames, attachment, and sessions"
+echo "[verify] querying live Observe Query API for symbolicated frames, attachment, and sessions"
 python3 - "${QUERY_PORT}" "${QUERY_TOKEN}" "${PROJECT_SLUG}" "${EVENT_ID}" "${SELF_DEBUG_ID}" \
     "${EXPECTED_PHYSICS_LINE}" "${EXPECTED_TICK_LINE}" <<'PY'
 import hashlib
@@ -691,7 +691,7 @@ assert sess["crashed"] == 1, f"expected strictly 1 crashed session across retrie
 assert sess["total"] == 1, f"expected total == 1 session, got: {sess}"
 
 print(
-    "[ok] Live Observe v0.13.0 native symbolication verified: "
+    "[ok] Live Observe native symbolication verified: "
     f"status={event_resp['symbolication_status']}, "
     f"frame={physics_matches[0]['function']}@{physics_matches[0]['filename']}:{physics_matches[0]['lineno']}, "
     f"crashed_sessions={sess['crashed']}"

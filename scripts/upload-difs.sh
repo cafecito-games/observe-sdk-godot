@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Uploads debug symbol files (.dSYM bundles, ELF .debug pairs, or directories)
-# to an Observe server using the SHA-256 verified pinned Observe v0.13.0 CLI.
+# to an Observe server using the SHA-256 verified pinned Observe CLI.
 # Never prints the upload token to stdout, stderr, or process arguments.
 
 set -euo pipefail
@@ -16,7 +16,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/upload-difs.sh --url <observe-url> --project <project> --token <upload-token> [--release <release>] [--jobs <n>] [--json] <symbol-paths...>
 
-Fetches the SHA-256 verified pinned Observe v0.13.0 CLI (if not already cached)
+Fetches the SHA-256 verified pinned Observe CLI (if not already cached)
 and runs `observe difs upload` with the project-scoped upload token supplied via
 OBSERVE_DIF_UPLOAD_TOKEN so the token is never echoed or exposed in argv.
 EOF

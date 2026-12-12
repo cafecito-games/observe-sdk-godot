@@ -4,7 +4,7 @@
 #
 # Stages addons/observe and the built host GDExtension library into a temporary
 # Godot fixture project, runs the headless GDScript API conformance suite, and
-# verifies default-spool two-launch durability against a live Observe v0.11.1 server.
+# verifies default-spool two-launch durability against a live pinned Observe server.
 
 set -euo pipefail
 
@@ -24,7 +24,7 @@ Usage: scripts/test-godot-api.sh [--godot <path>] [--binary <path>]
 
 Stages addons/observe with the built host GDExtension binary into a temporary
 project copy, runs the headless Godot API conformance test suite, and verifies
-two-launch default-spool durability and destination isolation against Observe v0.11.1.
+two-launch default-spool durability and destination isolation against the pinned Observe server.
 
 Options:
   --godot <path>   Path to the Godot editor binary (or set GODOT_BIN)
@@ -423,7 +423,7 @@ fi
 
 echo "[ok] headless Godot API conformance suite passed cleanly with real HTTP delivery verified"
 
-# --- Two-launch default-storage durability and destination isolation against Observe v0.11.1 ---
+# --- Two-launch default-storage durability and destination isolation against live Observe ---
 
 observe_data_dir="${tmp_dir}/observe_data"
 observe_config_file="${tmp_dir}/observe.yaml"
@@ -476,7 +476,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting Observe v0.11.1 for two-launch default-spool fixture (ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port})"
+echo "[server] starting pinned Observe server for two-launch default-spool fixture (ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port})"
 OBSERVE_API_TWO_LAUNCH_QUERY_TOKEN="${query_token}" \
 OBSERVE_API_TWO_LAUNCH_KEY_A="${project_a_key}" \
 OBSERVE_API_TWO_LAUNCH_KEY_B="${project_b_key}" \
@@ -706,7 +706,7 @@ stats = fetch_json("/v1/stats")
 assert stats["envelopes_rejected"] == 0, stats
 assert stats["unknown_items"] == 0, stats
 
-print(f"[ok] launch2 recovered and delivered exact launch1 event {event_id} to live Observe v0.11.1 and removed committed spool file")
+print(f"[ok] launch2 recovered and delivered exact launch1 event {event_id} to live Observe and removed committed spool file")
 PY
 
 echo "[ok] two-launch default-storage Godot durability fixture passed cleanly"

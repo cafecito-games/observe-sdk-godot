@@ -69,7 +69,7 @@ func _run_all_async() -> void:
 	test_scene_root.add_child(player_node)
 	get_root().add_child(test_scene_root)
 
-	# Initialize ObserveSDK pointing at the live Observe v0.11.1 server
+	# Initialize ObserveSDK pointing at the live Observe server
 	var options := ObserveOptions.new()
 	options.endpoint = endpoint
 	options.project_id = project_id
