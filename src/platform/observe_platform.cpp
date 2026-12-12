@@ -3,46 +3,26 @@
 
 #include "platform/observe_platform.h"
 
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#endif
+#include "core/observe_capabilities.h"
 
 namespace observe::platform {
 
-namespace {
-
-constexpr std::string_view detect_platform_name() noexcept {
-#ifdef __ANDROID__
-	return "android";
-#elif defined(__APPLE__)
-#if TARGET_OS_IPHONE
-	return "ios";
-#else
-	return "macos";
-#endif
-#elif defined(__linux__)
-	return "linux";
-#else
-	return "unknown";
-#endif
-}
-
-constexpr std::string_view detect_architecture() noexcept {
-#if defined(__aarch64__) || defined(_M_ARM64)
-	return "arm64";
-#elif defined(__x86_64__) || defined(_M_X64)
-	return "x86_64";
-#else
-	return "unknown";
-#endif
-}
-
-} // namespace
-
 PlatformCapabilities query_host_capabilities() noexcept {
+	if (const std::shared_ptr<const core::RuntimeCapabilitySnapshot> snapshot =
+			core::load_active_capability_snapshot();
+		snapshot != nullptr) {
+		return PlatformCapabilities{
+			.platform_name = snapshot->host_os_name,
+			.architecture = snapshot->host_architecture,
+			.has_native_bridge = snapshot->has_native_bridge,
+			.has_crash_backend = snapshot->has_crash_backend,
+		};
+	}
+
+	const HostPlatformFacts host = detect_host_platform_facts();
 	return PlatformCapabilities{
-		.platform_name = detect_platform_name(),
-		.architecture = detect_architecture(),
+		.platform_name = host.os_name,
+		.architecture = host.architecture,
 		.has_native_bridge = false,
 		.has_crash_backend = false,
 	};

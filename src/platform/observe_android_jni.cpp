@@ -29,6 +29,7 @@ struct BridgeState {
 	std::mutex mutex;
 	AndroidBridgeSnapshot snapshot;
 	AndroidBridgeCallbacks callbacks;
+	AndroidBridgeStateObserver state_observer;
 };
 
 BridgeState &bridge_state() {
@@ -416,15 +417,42 @@ void set_android_bridge_callbacks(AndroidBridgeCallbacks callbacks) {
 	bridge_state().callbacks = std::move(callbacks);
 }
 
+void set_android_bridge_state_observer(AndroidBridgeStateObserver observer) {
+	std::lock_guard<std::mutex> lock(bridge_state().mutex);
+	bridge_state().state_observer = std::move(observer);
+}
+
 AndroidBridgeSnapshot get_android_bridge_snapshot() {
 	std::lock_guard<std::mutex> lock(bridge_state().mutex);
 	return bridge_state().snapshot;
+}
+
+void update_android_bridge_registration(bool registered) {
+	AndroidBridgeSnapshot snapshot_copy;
+	AndroidBridgeStateObserver observer_copy;
+	{
+		std::lock_guard<std::mutex> lock(bridge_state().mutex);
+		bridge_state().snapshot.bridge_registered = registered;
+		snapshot_copy = bridge_state().snapshot;
+		observer_copy = bridge_state().state_observer;
+	}
+	if (observer_copy) {
+		try {
+			observer_copy(snapshot_copy);
+		} catch (...) {
+		}
+	}
+}
+
+void notify_android_bridge_registration_for_tests(bool registered) {
+	update_android_bridge_registration(registered);
 }
 
 void reset_android_bridge_state_for_tests() {
 	std::lock_guard<std::mutex> lock(bridge_state().mutex);
 	bridge_state().snapshot = AndroidBridgeSnapshot{};
 	bridge_state().callbacks = AndroidBridgeCallbacks{};
+	bridge_state().state_observer = {};
 }
 
 AndroidLifecycleState decode_android_lifecycle_state(int32_t raw_state) noexcept {
@@ -451,16 +479,26 @@ AndroidLifecycleState decode_android_lifecycle_state(int32_t raw_state) noexcept
 void notify_android_lifecycle_state(int32_t raw_state) {
 	const AndroidLifecycleState state = decode_android_lifecycle_state(raw_state);
 	std::function<void(AndroidLifecycleState)> callback;
+	AndroidBridgeSnapshot snapshot_copy;
+	AndroidBridgeStateObserver observer_copy;
 	{
 		std::lock_guard<std::mutex> lock(bridge_state().mutex);
 		bridge_state().snapshot.lifecycle_state = state;
 		callback = bridge_state().callbacks.on_lifecycle_changed;
+		snapshot_copy = bridge_state().snapshot;
+		observer_copy = bridge_state().state_observer;
 	}
 	if (callback) {
 		try {
 			callback(state);
 		} catch (...) {
 			// Never allow callback exceptions to escape JNI or platform hooks.
+		}
+	}
+	if (observer_copy) {
+		try {
+			observer_copy(snapshot_copy);
+		} catch (...) {
 		}
 	}
 }
@@ -709,14 +747,11 @@ JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeRegi
 		observe::platform::jni_handle().field_diagnostic = f_diag;
 	}
 
-	{
-		std::lock_guard<std::mutex> lock(observe::platform::bridge_state().mutex);
-		observe::platform::bridge_state().snapshot.bridge_registered = true;
-	}
-
 	observe::transport::set_platform_http_adapter(observe::platform::create_android_http_adapter(
 		&observe::platform::invoke_java_http_request,
 		&observe::platform::cancel_java_http_request));
+
+	observe::platform::update_android_bridge_registration(true);
 }
 
 JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeUnregisterBridge(
@@ -738,10 +773,7 @@ JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeUnre
 		observe::platform::jni_handle().execute_http_method = nullptr;
 		observe::platform::jni_handle().cancel_http_method = nullptr;
 	}
-	{
-		std::lock_guard<std::mutex> lock(observe::platform::bridge_state().mutex);
-		observe::platform::bridge_state().snapshot.bridge_registered = false;
-	}
+	observe::platform::update_android_bridge_registration(false);
 }
 
 JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeOnLifecycleStateChanged(

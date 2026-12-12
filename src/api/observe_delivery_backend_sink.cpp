@@ -3,6 +3,7 @@
 
 #include "api/observe_delivery_backend_sink.h"
 
+#include "platform/observe_platform.h"
 #include "transport/observe_delivery_engine.h"
 
 #include <utility>
@@ -139,6 +140,7 @@ core::Status DeliveryEngineBackendSink::start(const core::ObserveConfig &config)
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		old_engine = std::move(engine_);
+		active_transport_capabilities_ = BackendTransportCapabilities{};
 		outcomes_wakeup_copy = outcomes_available_callback_;
 		recovery_callback_copy = recovery_lifecycle_callback_;
 	}
@@ -146,7 +148,15 @@ core::Status DeliveryEngineBackendSink::start(const core::ObserveConfig &config)
 		(void)old_engine->shutdown(0U);
 	}
 
-	auto new_engine = std::make_shared<transport::DeliveryEngine>(config, http_adapter_, *hooks_);
+	std::shared_ptr<transport::HttpTransportAdapter> resolved_adapter = http_adapter_;
+	bool adapter_from_default = false;
+	if (config.enabled && !resolved_adapter) {
+		resolved_adapter = transport::get_default_http_adapter();
+		adapter_from_default = (resolved_adapter != nullptr);
+	}
+
+	auto new_engine =
+		std::make_shared<transport::DeliveryEngine>(config, resolved_adapter, *hooks_);
 	if (outcomes_wakeup_copy) {
 		new_engine->set_outcomes_available_callback(outcomes_wakeup_copy);
 	}
@@ -159,10 +169,16 @@ core::Status DeliveryEngineBackendSink::start(const core::ObserveConfig &config)
 		new_engine->set_recovery_lifecycle_callback({});
 		return start_status;
 	}
+	const bool native_http_active = config.enabled && (resolved_adapter != nullptr);
+	const bool provided_by_bridge =
+		adapter_from_default && platform::detect_host_platform_facts().android_bridge_supported;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		engine_ = std::move(new_engine);
 		last_shutdown_status_ = core::Status::success();
+		active_transport_capabilities_.native_http_active = native_http_active;
+		active_transport_capabilities_.provided_by_platform_bridge =
+			native_http_active && provided_by_bridge;
 	}
 	pending_stage1_overflow_.store(0U, std::memory_order_relaxed);
 	return core::Status::success();
@@ -301,6 +317,7 @@ core::Status DeliveryEngineBackendSink::shutdown(uint32_t timeout_ms) {
 		std::lock_guard<std::mutex> lock(mutex_);
 		old_engine = std::move(engine_);
 		shutting_down_engine_ = old_engine;
+		active_transport_capabilities_ = BackendTransportCapabilities{};
 		callback_copy = callback_;
 		drop_callback_copy = drop_callback_;
 		diagnostic_callback_copy = diagnostic_callback_;
@@ -380,6 +397,11 @@ DeliveryStatsSnapshot DeliveryEngineBackendSink::stats() const {
 		return to_snapshot(engine_copy->stats());
 	}
 	return fallback;
+}
+
+BackendTransportCapabilities DeliveryEngineBackendSink::transport_capabilities() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return active_transport_capabilities_;
 }
 
 std::shared_ptr<transport::DeliveryEngine> DeliveryEngineBackendSink::current_engine() const {

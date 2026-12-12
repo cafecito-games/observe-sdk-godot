@@ -259,10 +259,50 @@ crashed even when upload is retried.
 
 The C++ platform interface exposes capabilities such as secure randomness, clocks, lifecycle
 notifications, metadata, crash evidence discovery, and optional platform-specific attachment
-capture. Capability availability is explicit.
+capture. Capability availability is explicit and derived from a single generation-gated C++
+runtime capability registry (`src/core/observe_capabilities.h`) combined with compile-time host
+facts (`src/platform/observe_host_facts.h`).
 
-- Linux: core runtime, device/OS metadata, Crashpad or a proven pinned alternative, handler
-  packaging, ELF debug image enumeration, next-launch minidump recovery.
+### Capability and identity semantics
+
+`ObserveSDK.get_platform_capabilities()`, `ObserveSDK.get_version_info()`, `LifecycleManager`, and
+`observe::platform::query_host_capabilities()` all read from the same atomically published
+per-generation snapshot:
+
+- **Compile-time host facts** (always reported, independent of SDK initialization state):
+  - `os_name`: `"linux"`, `"macos"`, `"ios"`, `"android"`, or `"unknown"`.
+  - `architecture`: `"x86_64"`, `"arm64"`, or `"unknown"`.
+  - `secure_random`: `true` when the build target provides OS cryptographic randomness.
+  - `atomic_fs`: `true` when the build target provides durable atomic file replacement.
+  - `ObserveVersionInfo` build metadata (`get_version()`, `get_commit()`, `get_build_variant()`):
+    immutable SDK build metadata.
+- **Runtime provider availability** (`false` while `STATE_UNINITIALIZED`, `STATE_DISABLED`,
+  `STATE_INITIALIZING`, `STATE_SHUTTING_DOWN`, `STATE_STOPPED`, or after initialization failure;
+  `true` only while `STATE_RUNNING` with an initialized, host-supported provider):
+  - `native_http`: `true` once the active delivery backend starts a usable native/platform HTTP
+    transport adapter (independent of network reachability, so offline games still report `true`).
+  - `native_crash_capture`: `true` only while the native crash handler is actively armed for the
+    current runtime generation. Always paired atomically with `ObserveVersionInfo.get_crash_backend()`.
+  - `hang_or_anr_detection`: `true` only while a platform hang watchdog or Android ANR detector is
+    active on a supported host (always `false` on Linux).
+  - `metrickit`: `true` only while an Apple MetricKit diagnostic subscriber is actively running
+    (never inferred from static platform support metadata; always `false` on Linux and Android).
+  - `debug_image_enumeration`: `true` while the runtime is running on a host with active binary
+    debug image enumeration (`dl_iterate_phdr` ELF on Linux/Android, `dyld` Mach-O on Apple).
+- **Active provider identities** in `ObserveVersionInfo`:
+  - `platform_bridge`: `"core"` when running without an attached external bridge (including when
+    inactive/stopped), `"apple_swift"` when the validated `ObserveApple` Swift bridge is loaded and
+    active on Apple targets, or `"android_jni"` when the Godot Android v2 JNI bridge is registered
+    and active on Android.
+  - `crash_backend`: `"none"` whenever native crash capture is disabled, suppressed, unavailable,
+    failed, or stopped; otherwise the active backend identifier (`"posix_libunwind"` or
+    `"posix_fp"` on Linux, `"kscrash"` on Apple, `"android_posix"` on Android).
+
+Invalid or host-conflicting bridge/provider claims fail closed to unavailable and emit a bounded
+warning diagnostic. Stale generation callbacks cannot repopulate a stopped or newer runtime.
+
+- Linux: core runtime, device/OS metadata, POSIX + static `libunwind` crash handler, ELF debug
+  image enumeration, next-launch recovery.
 - macOS: SwiftGodot bridge, lifecycle, Apple metadata, crash/hang backend, MetricKit where
   applicable, Mach-O image enumeration, arm64 only.
 - Android: Java Godot v2 plugin, lifecycle, metadata, JVM uncaught exceptions, ANR detector,

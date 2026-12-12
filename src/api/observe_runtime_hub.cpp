@@ -4,6 +4,8 @@
 #include "api/observe_runtime_hub.h"
 
 #include "api/observe_span_collector.h"
+#include "platform/observe_android_jni.h"
+#include "platform/observe_apple_bridge.h"
 
 #include <chrono>
 #include <set>
@@ -27,6 +29,57 @@ std::string redact_project_key(std::string message, std::string_view project_key
 		pos += kReplacement.size();
 	}
 	return message;
+}
+
+bool is_android_anr_lifecycle_active(platform::AndroidLifecycleState state) noexcept {
+	switch (state) {
+	case platform::AndroidLifecycleState::MainLoopStarted:
+	case platform::AndroidLifecycleState::Resumed:
+	case platform::AndroidLifecycleState::Paused:
+	case platform::AndroidLifecycleState::Stopped:
+		return true;
+	case platform::AndroidLifecycleState::Created:
+	case platform::AndroidLifecycleState::Destroyed:
+	case platform::AndroidLifecycleState::Terminating:
+		return false;
+	}
+	return false;
+}
+
+core::PlatformBridgeRegistration probe_default_platform_bridge(const core::ObserveConfig &config) {
+	core::PlatformBridgeRegistration reg{};
+#if defined(__ANDROID__)
+	const platform::AndroidBridgeSnapshot snapshot = platform::get_android_bridge_snapshot();
+	if (snapshot.bridge_registered) {
+		reg.attached = true;
+		reg.bridge_id = "android_jni";
+		reg.supports_native_http = true;
+		reg.hang_or_anr_active = config.android_anr_detection_enabled &&
+								 is_android_anr_lifecycle_active(snapshot.lifecycle_state);
+		reg.metrickit_active = false;
+		reg.debug_image_enumeration_active = false;
+	}
+#elif defined(__APPLE__)
+	(void)config;
+	const platform::AppleBridgeRuntimeStatus status = platform::query_apple_bridge_runtime_status();
+	if (status.loaded && status.valid) {
+		reg.attached = true;
+		reg.bridge_id = "apple_swift";
+		reg.supports_native_http = false;
+		reg.hang_or_anr_active = false;
+		reg.metrickit_active = false;
+		reg.debug_image_enumeration_active = true;
+	} else if (status.loaded && !status.valid) {
+		reg.attached = false;
+		reg.invalid_evidence_reason = status.diagnostic.empty()
+										  ? "ObserveApple runtime bridge failed validation"
+										  : status.diagnostic;
+	}
+#else
+	(void)config;
+	(void)is_android_anr_lifecycle_active;
+#endif
+	return reg;
 }
 
 } // namespace
@@ -122,10 +175,22 @@ struct ObserveRuntimeHub::AsyncCoordinator {
 };
 
 ObserveRuntimeHub::ObserveRuntimeHub()
+	: ObserveRuntimeHub(/*bind_process_active_registry=*/false) {}
+
+ObserveRuntimeHub::ObserveRuntimeHub(bool bind_process_active_registry)
 	: session_coordinator_(&ObserveRuntimeHub::current_unix_timestamp_seconds),
 	  crash_coordinator_(std::make_unique<CrashRecoveryCoordinator>(
 		  [this](core::SeverityLevel level, std::string message) {
 			  record_diagnostic(level, std::move(message));
+		  },
+		  [this](const CrashProviderUpdate &update) {
+			  core::CrashProviderRegistration reg{};
+			  reg.active = update.active;
+			  reg.backend_id = update.backend_id;
+			  reg.hang_or_anr_active = update.hang_or_anr_active;
+			  reg.metrickit_active = update.metrickit_active;
+			  (void)lifecycle_.capability_registry().update_crash_provider(
+				  update.lifecycle_generation, reg);
 		  })),
 	  sink_(create_delivery_engine_backend_sink()),
 	  producer_pipeline_(ProducerPipeline::Dependencies{
@@ -139,10 +204,27 @@ ObserveRuntimeHub::ObserveRuntimeHub()
 		  .clock = &ObserveRuntimeHub::current_unix_timestamp_seconds,
 	  }),
 	  callback_bridge_(std::make_shared<CallbackBridge>()),
-	  coordinator_(std::make_shared<AsyncCoordinator>()) {
+	  coordinator_(std::make_shared<AsyncCoordinator>()),
+	  process_active_registry_bound_(bind_process_active_registry) {
 	{
 		std::lock_guard<std::mutex> lock(callback_bridge_->mutex);
 		callback_bridge_->hub = this;
+	}
+	lifecycle_.capability_registry().set_diagnostic_callback(
+		[this](core::SeverityLevel level, std::string message) {
+			record_diagnostic(level, std::move(message));
+		});
+	if (process_active_registry_bound_) {
+		active_capability_binding_ = std::make_unique<core::ScopedActiveCapabilityRegistry>(
+			lifecycle_.capability_registry());
+		std::shared_ptr<CallbackBridge> bridge = callback_bridge_;
+		platform::set_android_bridge_state_observer(
+			[bridge](const platform::AndroidBridgeSnapshot & /*snapshot*/) {
+				const CallbackBridge::Scope guard(bridge);
+				if (guard.hub != nullptr) {
+					guard.hub->refresh_platform_bridge_capabilities();
+				}
+			});
 	}
 	wire_sink_callbacks(sink_);
 	session_coordinator_.set_session_changed_callback(
@@ -158,6 +240,9 @@ ObserveRuntimeHub::ObserveRuntimeHub()
 }
 
 ObserveRuntimeHub::~ObserveRuntimeHub() {
+	if (process_active_registry_bound_) {
+		platform::set_android_bridge_state_observer({});
+	}
 	dispatcher_.clear_wakeup();
 	session_coordinator_.set_session_changed_callback({});
 	hook_registry_.clear_all();
@@ -169,6 +254,8 @@ ObserveRuntimeHub::~ObserveRuntimeHub() {
 	if (callback_bridge_) {
 		callback_bridge_->detach();
 	}
+	lifecycle_.capability_registry().set_diagnostic_callback({});
+	active_capability_binding_.reset();
 	if (std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink(); sink_copy) {
 		clear_sink_callbacks(sink_copy);
 	}
@@ -177,7 +264,7 @@ ObserveRuntimeHub::~ObserveRuntimeHub() {
 }
 
 ObserveRuntimeHub &ObserveRuntimeHub::instance() {
-	static ObserveRuntimeHub hub;
+	static ObserveRuntimeHub hub(/*bind_process_active_registry=*/true);
 	return hub;
 }
 
@@ -257,6 +344,7 @@ void ObserveRuntimeHub::set_backend_sink(std::shared_ptr<TelemetryBackendSink> s
 		return;
 	}
 	const TelemetryBackendSink *new_sink_ptr = sink.get();
+	const BackendTransportCapabilities replacement_caps = sink->transport_capabilities();
 	wire_sink_callbacks(sink);
 	std::shared_ptr<TelemetryBackendSink> previous_sink;
 	{
@@ -265,6 +353,14 @@ void ObserveRuntimeHub::set_backend_sink(std::shared_ptr<TelemetryBackendSink> s
 	}
 	if (previous_sink && previous_sink.get() != new_sink_ptr) {
 		clear_sink_callbacks(previous_sink);
+	}
+	const uint64_t active_gen = lifecycle_.capability_registry().active_generation();
+	if (active_gen != 0U && lifecycle_.state() == core::LifecycleState::Running) {
+		(void)lifecycle_.capability_registry().update_http_provider(
+			active_gen, core::HttpProviderRegistration{
+							.active = replacement_caps.native_http_active,
+							.provided_by_bridge = replacement_caps.provided_by_platform_bridge,
+						});
 	}
 }
 
@@ -286,6 +382,54 @@ void ObserveRuntimeHub::reset_crash_platform_hooks() {
 	if (crash_coordinator_) {
 		crash_coordinator_->reset_platform_hooks();
 	}
+}
+
+void ObserveRuntimeHub::set_platform_bridge_probe(PlatformBridgeProbe probe) {
+	{
+		std::lock_guard<std::mutex> lock(bridge_probe_mutex_);
+		platform_bridge_probe_ = std::move(probe);
+	}
+	refresh_platform_bridge_capabilities();
+}
+
+void ObserveRuntimeHub::reset_platform_bridge_probe() {
+	{
+		std::lock_guard<std::mutex> lock(bridge_probe_mutex_);
+		platform_bridge_probe_ = {};
+	}
+	refresh_platform_bridge_capabilities();
+}
+
+core::PlatformBridgeRegistration
+ObserveRuntimeHub::probe_platform_bridge(const core::ObserveConfig &config) const {
+	PlatformBridgeProbe probe_copy;
+	{
+		std::lock_guard<std::mutex> lock(bridge_probe_mutex_);
+		probe_copy = platform_bridge_probe_;
+	}
+	if (probe_copy) {
+		try {
+			return probe_copy(config);
+		} catch (...) {
+			core::PlatformBridgeRegistration failed{};
+			failed.invalid_evidence_reason = "Unexpected exception probing platform bridge";
+			return failed;
+		}
+	}
+	return probe_default_platform_bridge(config);
+}
+
+void ObserveRuntimeHub::refresh_platform_bridge_capabilities() {
+	const uint64_t active_gen = lifecycle_.capability_registry().active_generation();
+	if (active_gen == 0U || lifecycle_.state() != core::LifecycleState::Running) {
+		return;
+	}
+	const std::optional<core::ObserveConfig> active_cfg = lifecycle_.active_config();
+	if (!active_cfg.has_value()) {
+		return;
+	}
+	const core::PlatformBridgeRegistration bridge_reg = probe_platform_bridge(*active_cfg);
+	(void)lifecycle_.capability_registry().update_platform_bridge(active_gen, bridge_reg);
 }
 
 void ObserveRuntimeHub::set_running_in_editor(bool running_in_editor) noexcept {
@@ -351,6 +495,7 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		return core::Status::success();
 	}
 
+	const uint64_t lifecycle_gen = lifecycle_.generation();
 	scope_bridge_.set_global_max_breadcrumbs(config.max_breadcrumbs);
 
 	const uint64_t crash_gen = crash_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
@@ -372,6 +517,18 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 						  redact_project_key(sink_status.message, config.project_key));
 		return sink_status;
 	}
+
+	const BackendTransportCapabilities transport_caps = sink_copy->transport_capabilities();
+	const core::PlatformBridgeRegistration bridge_reg = probe_platform_bridge(config);
+	const core::HttpProviderRegistration http_reg{
+		.active = transport_caps.native_http_active,
+		.provided_by_bridge = transport_caps.provided_by_platform_bridge,
+	};
+	const core::DebugImageProviderRegistration debug_image_reg{
+		.active = lifecycle_.capability_registry().host_facts().debug_image_enumeration_supported,
+	};
+	(void)lifecycle_.capability_registry().update_providers(lifecycle_gen, http_reg, std::nullopt,
+															debug_image_reg, bridge_reg);
 
 	{
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
@@ -412,7 +569,7 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	if (crash_coordinator_) {
 		crash_coordinator_->start_capture_and_recovery(
 			config, sink_copy, session_coordinator_.active_session_snapshot(),
-			running_in_editor_.load(std::memory_order_acquire), crash_gen);
+			running_in_editor_.load(std::memory_order_acquire), crash_gen, lifecycle_gen);
 	}
 
 	{
@@ -812,6 +969,10 @@ core::VersionInfo ObserveRuntimeHub::version_info() const {
 
 core::PlatformCapabilities ObserveRuntimeHub::platform_capabilities() const {
 	return lifecycle_.platform_capabilities();
+}
+
+core::RuntimeCapabilitySnapshot ObserveRuntimeHub::capability_snapshot() const {
+	return lifecycle_.capability_snapshot();
 }
 
 DeliveryStatsSnapshot ObserveRuntimeHub::delivery_stats() const {

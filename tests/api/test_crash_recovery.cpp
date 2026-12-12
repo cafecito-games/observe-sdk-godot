@@ -222,6 +222,8 @@ TEST_CASE("CrashRecoveryCoordinator respects disabled/editor/debugger policies, 
 		REQUIRE(hub.initialize(cfg).ok());
 		CHECK(install_calls.load() == 0);
 		CHECK_FALSE(hub.is_crash_handler_installed());
+		CHECK_FALSE(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == "none");
 		REQUIRE(hub.shutdown(2000U).ok());
 	}
 
@@ -233,6 +235,8 @@ TEST_CASE("CrashRecoveryCoordinator respects disabled/editor/debugger policies, 
 		REQUIRE(hub.initialize(cfg).ok());
 		CHECK(install_calls.load() == 1);
 		CHECK_FALSE(hub.is_crash_handler_installed());
+		CHECK_FALSE(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == "none");
 		REQUIRE(hub.shutdown(2000U).ok());
 		hub.set_running_in_editor(false);
 	}
@@ -244,6 +248,8 @@ TEST_CASE("CrashRecoveryCoordinator respects disabled/editor/debugger policies, 
 		ObserveConfig cfg = make_config(tmp.path / "failed-install");
 		REQUIRE(hub.initialize(cfg).ok());
 		CHECK_FALSE(hub.is_crash_handler_installed());
+		CHECK_FALSE(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == "none");
 		CHECK(uninstall_calls.load() == 1);
 
 		EventRecord event{};
@@ -277,18 +283,26 @@ TEST_CASE("CrashRecoveryCoordinator respects disabled/editor/debugger policies, 
 		ObserveConfig cfg = make_config(tmp.path / "reinit");
 		REQUIRE(hub.initialize(cfg).ok());
 		CHECK(hub.is_crash_handler_installed());
+		CHECK(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == default_platform_crash_backend_id());
 		CHECK(install_calls.load() == 1);
 		CHECK(attach_calls.load() == 1);
 		REQUIRE(hub.shutdown(2000U).ok());
 		CHECK_FALSE(hub.is_crash_handler_installed());
+		CHECK_FALSE(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == "none");
 		CHECK(uninstall_calls.load() == 1);
 		CHECK(detach_calls.load() == 1);
 
 		REQUIRE(hub.initialize(cfg).ok());
 		CHECK(hub.is_crash_handler_installed());
+		CHECK(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == default_platform_crash_backend_id());
 		CHECK(install_calls.load() == 2);
 		CHECK(attach_calls.load() == 2);
 		REQUIRE(hub.shutdown(2000U).ok());
+		CHECK_FALSE(hub.platform_capabilities().native_crash_capture);
+		CHECK(hub.version_info().crash_backend == "none");
 		CHECK(uninstall_calls.load() == 2);
 		CHECK(detach_calls.load() == 2);
 	}

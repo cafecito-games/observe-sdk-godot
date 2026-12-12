@@ -104,13 +104,14 @@ struct OperationState {
 /// Lock ownership and ordering:
 /// - Leaf locks (never held while acquiring another internal lock, invoking external callbacks,
 ///   hooks, lifecycle observers, wakeup callbacks, or performing blocking sink calls):
-///   `CallbackBridge::mutex`, `sink_mutex_`, `integration_hooks_mutex_`,
+///   `CallbackBridge::mutex`, `sink_mutex_`, `integration_hooks_mutex_`, `bridge_probe_mutex_`,
 ///   `MainThreadDispatcher::mutex_`, `SessionCoordinator::session_mutex_`,
-///   `DeliveryEngineBackendSink::mutex_`, `OperationState::mutex`, `child_span_stats_mutex_`.
+///   `DeliveryEngineBackendSink::mutex_`, `OperationState::mutex`, `child_span_stats_mutex_`,
+///   `CapabilityRegistry::mutex_`, `CapabilitySnapshotHolder::mutex_`.
 /// - `shutdown_mutex_` guards `shutdown_in_progress_`, `active_shutdown_waiters_`, and
-///   `last_shutdown_status_`. It may acquire `LifecycleManager::mutex_` internally, and is never
-///   held across `run_shutdown_preamble()`, `sink->shutdown()`, `complete_async_operation()`, or
-///   `stop_coordinator()`.
+///   `last_shutdown_status_`. It may acquire `LifecycleManager::mutex_` internally (which may
+///   acquire `CapabilityRegistry::mutex_`), and is never held across `run_shutdown_preamble()`,
+///   `sink->shutdown()`, `complete_async_operation()`, or `stop_coordinator()`.
 /// - `AsyncCoordinator::lifecycle_mutex` serializes lazy coordinator worker startup against
 ///   `stop_coordinator()` joins. When nested, lock order is strictly:
 ///   `AsyncCoordinator::lifecycle_mutex` -> `AsyncCoordinator::timer_mutex` ->
@@ -130,6 +131,8 @@ public:
 	using LifecycleObserver =
 		std::function<void(bool initialized, const core::ObserveConfig &config)>;
 	using EventEnricher = ProducerPipeline::EventEnricher;
+	using PlatformBridgeProbe =
+		std::function<core::PlatformBridgeRegistration(const core::ObserveConfig &config)>;
 
 	/// Active trace sampling rate and matching runtime generation captured when starting a root
 	/// span. Returns zeroed values whenever the runtime is not running.
@@ -165,6 +168,16 @@ public:
 
 	/// Restores default platform crash/recovery hooks for the current compilation target.
 	void reset_crash_platform_hooks();
+
+	/// Overrides the platform bridge capability probe (for C++ unit and fault-injection tests).
+	void set_platform_bridge_probe(PlatformBridgeProbe probe);
+
+	/// Restores the default compile-target platform bridge probe.
+	void reset_platform_bridge_probe();
+
+	/// Refreshes runtime platform bridge capabilities for the currently running generation without
+	/// constructing additional transport adapters. Thread-safe.
+	void refresh_platform_bridge_capabilities();
 
 	/// Sets whether the host process is running inside the Godot editor.
 	void set_running_in_editor(bool running_in_editor) noexcept;
@@ -207,6 +220,16 @@ public:
 	[[nodiscard]] core::VersionInfo version_info() const;
 	/// Returns detected host platform capabilities. Thread-safe.
 	[[nodiscard]] core::PlatformCapabilities platform_capabilities() const;
+	/// Returns an atomic immutable snapshot combining version info, platform capabilities, and
+	/// provider summary for the same generation. Thread-safe.
+	[[nodiscard]] core::RuntimeCapabilitySnapshot capability_snapshot() const;
+	/// Returns the owned single-source-of-truth capability registry.
+	[[nodiscard]] core::CapabilityRegistry &capability_registry() noexcept {
+		return lifecycle_.capability_registry();
+	}
+	[[nodiscard]] const core::CapabilityRegistry &capability_registry() const noexcept {
+		return lifecycle_.capability_registry();
+	}
 	/// Returns merged hub and backend delivery statistics snapshot. Thread-safe.
 	[[nodiscard]] DeliveryStatsSnapshot delivery_stats() const;
 
@@ -267,6 +290,10 @@ private:
 	struct AsyncCoordinator;
 	struct CallbackBridge;
 
+	explicit ObserveRuntimeHub(bool bind_process_active_registry);
+
+	[[nodiscard]] core::PlatformBridgeRegistration
+	probe_platform_bridge(const core::ObserveConfig &config) const;
 	void wire_sink_callbacks(const std::shared_ptr<TelemetryBackendSink> &sink);
 	static void clear_sink_callbacks(const std::shared_ptr<TelemetryBackendSink> &sink);
 	[[nodiscard]] std::shared_ptr<TelemetryBackendSink> current_sink() const;
@@ -304,10 +331,15 @@ private:
 	std::vector<LifecycleObserver> lifecycle_observers_;
 	std::vector<EventEnricher> event_enrichers_;
 
+	mutable std::mutex bridge_probe_mutex_;
+	PlatformBridgeProbe platform_bridge_probe_;
+
 	ProducerPipeline producer_pipeline_;
 
 	std::shared_ptr<CallbackBridge> callback_bridge_;
 	std::shared_ptr<AsyncCoordinator> coordinator_;
+	std::unique_ptr<core::ScopedActiveCapabilityRegistry> active_capability_binding_;
+	bool process_active_registry_bound_ = false;
 
 	mutable std::mutex shutdown_mutex_;
 	std::condition_variable shutdown_done_cv_;

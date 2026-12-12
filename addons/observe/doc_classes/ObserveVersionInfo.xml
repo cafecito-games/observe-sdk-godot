@@ -33,13 +33,13 @@
 		<method name="get_crash_backend" qualifiers="const">
 			<return type="String" />
 			<description>
-				Returns the identifier of the active native crash capture backend on the current platform (or [code]"none"[/code] when disabled or unavailable).
+				Returns the identifier of the active native crash capture backend for the current runtime generation (such as [code]"posix_libunwind"[/code] or [code]"posix_fp"[/code] on Linux, [code]"kscrash"[/code] on Apple, or [code]"android_posix"[/code] on Android), or [code]"none"[/code] whenever crash capture is disabled, suppressed, unavailable, failed, or stopped. Always consistent with the [code]native_crash_capture[/code] key returned by [method ObserveSDK.get_platform_capabilities].
 			</description>
 		</method>
 		<method name="get_platform_bridge" qualifiers="const">
 			<return type="String" />
 			<description>
-				Returns the identifier of the active platform bridge (such as native C++, Apple Swift, or Android Java).
+				Returns the identifier of the active platform bridge for the current runtime generation: [code]"core"[/code] when running without an attached external bridge or when inactive/stopped, [code]"apple_swift"[/code] when the validated Apple Swift bridge is attached on macOS/iOS, or [code]"android_jni"[/code] when the Godot Android v2 JNI plugin bridge is registered on Android.
 			</description>
 		</method>
 		<method name="get_version" qualifiers="const">

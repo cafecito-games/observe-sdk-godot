@@ -81,8 +81,11 @@ func _run_launch1() -> void:
 
 	var opts := _build_base_options(endpoint, project_id, project_key)
 	_assert_eq(opts.spool_directory, "", "launch1 leaves ObserveOptions.spool_directory empty")
+	_assert_eq(bool(ObserveSDK.get_platform_capabilities()["native_http"]), false, "launch1 pre-init native_http is false")
 	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "launch1 initialize succeeds with default spool")
 	_assert_true(ObserveSDK.is_initialized(), "launch1 SDK is initialized")
+	_assert_eq(bool(ObserveSDK.get_platform_capabilities()["native_http"]), true, "launch1 running native_http is true")
+	_assert_eq(bool(ObserveSDK.get_platform_capabilities()["debug_image_enumeration"]), true, "launch1 running debug_image_enumeration is true")
 	_assert_eq(opts.spool_directory, "", "launch1 ObserveOptions.spool_directory untouched after initialize")
 
 	var ev := ObserveEvent.create_message(
@@ -101,6 +104,8 @@ func _run_launch1() -> void:
 	var shutdown_op: ObserveOperation = await _await_op(ObserveSDK.shutdown(0))
 	_assert_true(shutdown_op.is_done(), "launch1 shutdown(0) completes")
 	_assert_eq(shutdown_op.get_error_code(), ObserveSDK.ERROR_OK, "launch1 shutdown(0) returns ERROR_OK")
+	_assert_eq(bool(ObserveSDK.get_platform_capabilities()["native_http"]), false, "launch1 stopped native_http is false")
+	_assert_eq(ObserveSDK.get_version_info().get_crash_backend(), "none", "launch1 stopped crash_backend is none")
 
 	var stats := ObserveSDK.get_delivery_stats()
 	_assert_true(stats.get_spooled() >= 1, "launch1 persisted event to default spool (spooled >= 1)")
@@ -148,6 +153,7 @@ func _run_launch2() -> void:
 	var opts := _build_base_options(endpoint, project_id, project_key)
 	_assert_eq(opts.spool_directory, "", "launch2 leaves ObserveOptions.spool_directory empty")
 	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "launch2 initialize succeeds with default spool")
+	_assert_eq(bool(ObserveSDK.get_platform_capabilities()["native_http"]), true, "launch2 running native_http is true")
 	_assert_true(ObserveSDK.is_initialized(), "launch2 SDK is initialized")
 
 	var flush_op: ObserveOperation = await _await_op(ObserveSDK.flush(5000))

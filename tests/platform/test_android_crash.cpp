@@ -410,5 +410,24 @@ TEST_CASE("Android JNI bridge notifications update snapshot and invoke callbacks
 	REQUIRE(snapshot.discovered_artifacts.size() == 1U);
 	REQUIRE(seen_artifacts.size() == 1U);
 
+	int observer_calls = 0;
+	bool last_registered = false;
+	observe::platform::set_android_bridge_state_observer(
+		[&](const observe::platform::AndroidBridgeSnapshot &snap) {
+			++observer_calls;
+			last_registered = snap.bridge_registered;
+		});
+	observe::platform::notify_android_bridge_registration_for_tests(true);
+	CHECK(observer_calls == 1);
+	CHECK(last_registered);
+	CHECK(get_android_bridge_snapshot().bridge_registered);
+
+	// Updating AndroidBridgeCallbacks must not clobber the bridge state observer.
+	set_android_bridge_callbacks(AndroidBridgeCallbacks{});
+	observe::platform::notify_android_bridge_registration_for_tests(false);
+	CHECK(observer_calls == 2);
+	CHECK_FALSE(last_registered);
+	CHECK_FALSE(get_android_bridge_snapshot().bridge_registered);
+
 	reset_android_bridge_state_for_tests();
 }
