@@ -76,7 +76,7 @@ core::Status DeliveryEngine::start() {
 	auth_header_value_ = wire::build_auth_header(config_.project_key, sdk_name, sdk_version);
 	user_agent_value_ = std::string(sdk_name) + "/" + std::string(sdk_version);
 
-	spool_ = std::make_shared<SpoolStore>(SpoolConfig{
+	std::shared_ptr<SpoolBackend> spool_backend = create_spool_store_backend(SpoolConfig{
 		.directory = config_.spool_directory,
 		.max_spool_bytes = config_.max_spool_bytes,
 		.max_envelope_bytes = config_.max_envelope_bytes,
@@ -84,35 +84,21 @@ core::Status DeliveryEngine::start() {
 		.atomic_write_override = hooks_.spool_write_override,
 		.rollback_unlink_override = hooks_.spool_rollback_unlink_override,
 	});
-	const SpoolReconcileResult reconcile_result = spool_->reconcile();
-	if (!reconcile_result.status.ok()) {
-		spool_.reset();
-		return reconcile_result.status;
+	const SpoolStartupOutcome startup_outcome =
+		spool_coordinator_.reconcile_startup(std::move(spool_backend));
+	if (!startup_outcome.status.ok()) {
+		return startup_outcome.status;
 	}
-	if (reconcile_result.quarantined_count > 0U) {
-		stats_.add_quarantined(reconcile_result.quarantined_count);
+	if (startup_outcome.quarantined_count > 0U) {
+		stats_.add_quarantined(startup_outcome.quarantined_count);
 	}
 	std::vector<DeliveryOutcome> reconcile_eviction_outcomes;
-	if (!reconcile_result.evicted.empty()) {
-		reconcile_eviction_outcomes = record_evicted_entries_stats(reconcile_result.evicted);
+	if (!startup_outcome.evicted.empty()) {
+		reconcile_eviction_outcomes = record_evicted_entries_stats(startup_outcome.evicted);
 	}
-	recovered_queue_.clear();
-	uint64_t max_recovered_seq = 0U;
-	uint64_t recovery_ordinal = 0U;
-	for (const SpoolEntry &entry : reconcile_result.recovered) {
-		++recovery_ordinal;
-		recovered_queue_.push_back(RecoveredWorkItem{
-			.ordinal = recovery_ordinal,
-			.entry = entry,
-		});
-		max_recovered_seq = std::max(max_recovered_seq, entry.sequence);
-	}
-	flush_tracker_.reset_recovery(recovery_ordinal);
-	if (recovery_ordinal > 0U) {
-		stats_.add_recovered(recovery_ordinal);
-	}
-	if (max_recovered_seq >= next_spool_seq_) {
-		next_spool_seq_ = max_recovered_seq + 1U;
+	flush_tracker_.reset_recovery(startup_outcome.recovered_count);
+	if (startup_outcome.recovered_count > 0U) {
+		stats_.add_recovered(startup_outcome.recovered_count);
 	}
 
 	attempt_cancel_flag_.store(false, std::memory_order_release);
@@ -362,21 +348,12 @@ void DeliveryEngine::set_recovery_lifecycle_callback(RecoveryLifecycleCallback c
 }
 
 std::vector<SpoolEntry> DeliveryEngine::active_recovery_spool_entries() const {
-	std::shared_ptr<SpoolStore> spool_copy;
+	std::shared_ptr<SpoolBackend> backend_copy;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		spool_copy = spool_;
+		backend_copy = spool_coordinator_.backend_snapshot();
 	}
-	std::vector<SpoolEntry> recovery_entries;
-	if (!spool_copy) {
-		return recovery_entries;
-	}
-	for (SpoolEntry &entry : spool_copy->list_entries()) {
-		if (!entry.recovery_id.empty()) {
-			recovery_entries.push_back(std::move(entry));
-		}
-	}
-	return recovery_entries;
+	return SpoolCoordinator::list_active_recovery_entries(backend_copy);
 }
 
 RecoveryLifecycleDecision
@@ -815,7 +792,13 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 	};
 	attempt_hooks.on_attempt_sent = [this](uint32_t) { stats_.add_sent(1U); };
 	attempt_hooks.on_retry_scheduled = [this](uint32_t, uint64_t) { stats_.add_retried(1U); };
-	if (spool_ != nullptr && !spool_filename.empty() && hooks_.before_spool_remove_hook) {
+	std::shared_ptr<SpoolBackend> spool_backend;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		spool_backend = spool_coordinator_.backend_snapshot();
+	}
+
+	if (spool_backend != nullptr && !spool_filename.empty() && hooks_.before_spool_remove_hook) {
 		attempt_hooks.on_before_spool_remove = [this, &spool_filename, batch_max_seq,
 												bytes_size = bytes.size()]() {
 			SpoolEntry hook_entry;
@@ -831,78 +814,50 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 	bool spool_session_stripped = false;
 	bool spool_removed_for_session_safety = false;
 
-	auto ensure_spooled_session_stripped = [&](const std::vector<uint8_t> &stripped_bytes) {
-		if (spool_ == nullptr || spool_filename.empty() || recovery_id.empty()) {
-			return;
-		}
-		session_strip_attempted = true;
-		const core::Status replace_status =
-			spool_->replace_envelope_bytes(spool_filename, stripped_bytes, /*has_session=*/false);
-		if (replace_status.ok()) {
-			spool_session_stripped = true;
-			return;
-		}
+	const auto push_spool_diagnostic = [&](const SpoolDiagnosticNotice &notice) {
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Diagnostic,
-			.error_code = replace_status.code,
+			.error_code = notice.error_code,
 			.http_status_code = 0,
 			.sequence = batch_max_seq,
 			.event_ids = event_ids,
-			.message =
-				"failed to strip transmitted crashed session from spool file; recording ledger "
-				"guard: " +
-				replace_status.message,
+			.message = notice.message,
 			.discard_reason = core::DiscardReason::NetworkError,
 			.dropped_categories = {},
-			.diagnostic_level = core::SeverityLevel::Warning,
-			.synchronous_rejection = false,
-		});
-		const RecoveryLifecycleDecision ledger_decision =
-			notify_recovery_lifecycle(RecoveryDeliveryEvent{
-				.kind = RecoveryDeliveryEventKind::SessionTransmitted,
-				.recovery_id = std::string(recovery_id),
-				.event_id = primary_event_id,
-				.spool_filename = spool_filename,
-				.includes_crashed_session = false,
-				.committed_on_disk = true,
-				.spool_preserved = true,
-				.error_code = replace_status.code,
-				.message = replace_status.message,
-			});
-		if (ledger_decision == RecoveryLifecycleDecision::Continue) {
-			spool_session_stripped = true;
-			return;
-		}
-		// Neither the spool replacement nor the ledger update could be persisted durably (e.g.,
-		// full filesystem). Remove the session-bearing spool file so a restart cannot replay the
-		// already-transmitted crashed session; ledger.json (crashed_session_emitted=true) and the
-		// staged crash artifact remain on disk for event-only recovery on the next launch.
-		const core::Status remove_status = spool_->remove(spool_filename);
-		if (remove_status.ok()) {
-			spool_removed_for_session_safety = true;
-			spool_session_stripped = true;
-			return;
-		}
-		// Even last-resort spool deletion failed (e.g., read-only filesystem). Surface an explicit
-		// error diagnostic and leave removal flags false so later removal attempts are not
-		// suppressed if the filesystem recovers.
-		push_outcome(DeliveryOutcome{
-			.kind = DeliveryOutcome::Kind::Diagnostic,
-			.error_code = remove_status.code,
-			.http_status_code = 0,
-			.sequence = batch_max_seq,
-			.event_ids = event_ids,
-			.message =
-				"failed to remove session-bearing crash recovery spool file '" + spool_filename +
-				"' after spool replacement and ledger guard failed: " + remove_status.message,
-			.discard_reason = core::DiscardReason::NetworkError,
-			.dropped_categories = {},
-			.diagnostic_level = core::SeverityLevel::Error,
+			.diagnostic_level = notice.level,
 			.synchronous_rejection = false,
 		});
 	};
 
-	if (spool_ != nullptr && !spool_filename.empty() && !recovery_id.empty() &&
+	auto ensure_spooled_session_stripped = [&](const std::vector<uint8_t> &stripped_bytes) {
+		if (spool_backend == nullptr || spool_filename.empty() || recovery_id.empty()) {
+			return;
+		}
+		const SessionStripOutcome strip_outcome =
+			SpoolCoordinator::strip_committed_session_with_fallback(
+				spool_backend, spool_filename, stripped_bytes, push_spool_diagnostic,
+				[&](const core::Status &replace_status) {
+					const RecoveryLifecycleDecision ledger_decision =
+						notify_recovery_lifecycle(RecoveryDeliveryEvent{
+							.kind = RecoveryDeliveryEventKind::SessionTransmitted,
+							.recovery_id = std::string(recovery_id),
+							.event_id = primary_event_id,
+							.spool_filename = spool_filename,
+							.includes_crashed_session = false,
+							.committed_on_disk = true,
+							.spool_preserved = true,
+							.error_code = replace_status.code,
+							.message = replace_status.message,
+						});
+					return ledger_decision == RecoveryLifecycleDecision::Continue;
+				});
+		session_strip_attempted = session_strip_attempted || strip_outcome.attempted;
+		spool_session_stripped = spool_session_stripped || strip_outcome.spool_session_stripped;
+		spool_removed_for_session_safety =
+			spool_removed_for_session_safety || strip_outcome.spool_removed_for_session_safety;
+	};
+
+	if (spool_backend != nullptr && !spool_filename.empty() && !recovery_id.empty() &&
 		includes_crashed_session) {
 		attempt_hooks.on_envelope_bytes_updated = ensure_spooled_session_stripped;
 	}
@@ -947,28 +902,13 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 						 (!session_strip_attempted || spool_session_stripped);
 	}
 
-	bool final_spool_preserved = preserve_spool;
-	if (result.should_remove_spool && !preserve_spool && !spool_removed_for_session_safety &&
-		spool_ != nullptr && !spool_filename.empty()) {
-		const core::Status remove_status = spool_->remove(spool_filename);
-		if (!remove_status.ok() && !recovery_id.empty()) {
-			final_spool_preserved = true;
-			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::Diagnostic,
-				.error_code = remove_status.code,
-				.http_status_code = 0,
-				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = "failed to remove crash recovery spool file '" + spool_filename +
-						   "': " + remove_status.message,
-				.discard_reason = core::DiscardReason::NetworkError,
-				.dropped_categories = {},
-				.diagnostic_level = core::SeverityLevel::Error,
-				.synchronous_rejection = false,
-			});
-		} else if (remove_status.ok() && session_strip_attempted && !spool_session_stripped) {
-			spool_removed_for_session_safety = true;
-		}
+	const PostAttemptSpoolOutcome post_spool = SpoolCoordinator::finalize_after_delivery_attempt(
+		spool_backend, spool_filename, recovery_id, result.should_remove_spool, preserve_spool,
+		session_strip_attempted, spool_session_stripped, spool_removed_for_session_safety);
+	const bool final_spool_preserved = post_spool.final_spool_preserved;
+	spool_removed_for_session_safety = post_spool.spool_removed_for_session_safety;
+	if (post_spool.remove_error_diagnostic.has_value()) {
+		push_spool_diagnostic(*post_spool.remove_error_diagnostic);
 	}
 
 	if (result.acknowledged) {
@@ -1037,58 +977,29 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 	return result;
 }
 
-DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
+PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
 	core::PriorityClass priority, std::string_view event_id, std::span<const uint8_t> bytes,
 	const std::vector<CategoryCount> &categories, bool is_client_report,
 	std::string_view recovery_id, bool has_session) {
-	PersistEnvelopeOutcome outcome;
-	if (spool_ == nullptr) {
-		outcome.status = core::Status::failure(core::ErrorCode::InvalidConfiguration,
-											   "persistent spool is not configured");
-		return outcome;
-	}
-
+	std::shared_ptr<SpoolBackend> spool_backend;
 	uint64_t spool_sequence = 0U;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		spool_sequence = next_spool_seq_++;
-	}
-
-	if (hooks_.before_spool_persist_hook) {
-		const core::Status hook_status =
-			hooks_.before_spool_persist_hook(spool_sequence, is_client_report);
-		if (!hook_status.ok()) {
-			outcome.status = hook_status;
-			return outcome;
+		spool_backend = spool_coordinator_.backend_snapshot();
+		if (spool_backend != nullptr) {
+			spool_sequence = spool_coordinator_.allocate_next_sequence();
 		}
 	}
 
-	const SpoolPersistResult persist_result =
-		spool_->persist(spool_sequence, priority, event_id, bytes, categories,
-						/*allow_eviction=*/!is_client_report, recovery_id, has_session);
-	if (!persist_result.evicted.empty()) {
-		record_evicted_entries(persist_result.evicted);
-		for (const SpoolEntry &evicted_entry : persist_result.evicted) {
-			if (!evicted_entry.is_client_report_only) {
-				outcome.evicted_telemetry = true;
-				break;
-			}
-		}
+	PersistEnvelopeOutcome outcome = SpoolCoordinator::persist_envelope(
+		spool_backend, spool_sequence, priority, event_id, bytes, categories, is_client_report,
+		recovery_id, has_session, hooks_.before_spool_persist_hook);
+	if (!outcome.evicted.empty()) {
+		record_evicted_entries(outcome.evicted);
 	}
-	outcome.committed_on_disk = persist_result.committed_on_disk;
-	if (!persist_result.status.ok()) {
-		outcome.status = persist_result.status;
-		outcome.rejected_due_to_cap = persist_result.rejected_due_to_cap;
-		if (persist_result.committed_on_disk) {
-			stats_.add_spooled(1U);
-			outcome.entry = persist_result.entry;
-		}
-		return outcome;
+	if (outcome.status.ok() || outcome.committed_on_disk) {
+		stats_.add_spooled(1U);
 	}
-
-	stats_.add_spooled(1U);
-	outcome.entry = persist_result.entry;
-	outcome.status = core::Status::success();
 	return outcome;
 }
 
@@ -1270,27 +1181,19 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.count = record_count,
 		};
 		result.failed_ranges.push_back(failure_range);
-		if (persist_outcome.rejected_due_to_cap) {
+		const PersistFailureClassification classified =
+			SpoolCoordinator::classify_telemetry_persist_failure(persist_outcome);
+		if (classified.count_evicted_spool) {
 			stats_.add_evicted_spool(1U);
 		}
-		if (!persist_outcome.committed_on_disk) {
+		if (classified.record_discard_and_dropped_outcome) {
 			for (const CategoryCount &cat : built.categories) {
 				stats_.record_discard(core::DiscardReason::SpoolOverflow, cat.category,
 									  cat.quantity);
 			}
 		}
-		const core::ErrorCode failure_code = persist_outcome.rejected_due_to_cap
-												 ? core::ErrorCode::SizeLimitExceeded
-												 : persist_outcome.status.code;
-		const std::string detail =
-			persist_outcome.rejected_due_to_cap
-				? (persist_outcome.status.message.empty()
-					   ? "envelope rejected due to spool byte cap"
-					   : "spool capacity rejection: " + persist_outcome.status.message)
-				: (persist_outcome.committed_on_disk
-					   ? "spool sync failed after file commit; preserving committed spool file: " +
-							 persist_outcome.status.message
-					   : "spool persist failed: " + persist_outcome.status.message);
+		const core::ErrorCode failure_code = classified.error_code;
+		const std::string &detail = classified.detail_message;
 		const core::Status failure_status = core::Status::failure(failure_code, detail);
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::PermanentFailure,
@@ -1304,7 +1207,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.diagnostic_level = core::SeverityLevel::Warning,
 			.synchronous_rejection = false,
 		});
-		if (!persist_outcome.committed_on_disk) {
+		if (classified.record_discard_and_dropped_outcome) {
 			push_outcome(DeliveryOutcome{
 				.kind = DeliveryOutcome::Kind::Dropped,
 				.error_code = failure_code,
@@ -1382,28 +1285,19 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 DeliveryEngine::RecoveredProcessResult
 DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 	RecoveredProcessResult result;
-	if (spool_ == nullptr) {
+	std::shared_ptr<SpoolBackend> spool_backend;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		spool_backend = spool_coordinator_.backend_snapshot();
+	}
+	if (spool_backend == nullptr) {
 		return result;
 	}
 
-	uint64_t record_count = 0U;
-	if (!entry.is_client_report_only) {
-		for (const CategoryCount &cat : entry.categories) {
-			if (cat.category == core::TelemetryCategory::Attachment) {
-				continue;
-			}
-			record_count += cat.quantity;
-		}
-		if (record_count == 0U) {
-			record_count = 1U;
-		}
-	}
-
-	std::vector<std::string> event_ids;
-	if (!entry.is_client_report_only && !entry.event_id.empty() && entry.event_id != "batch" &&
-		entry.event_id != "client_report") {
-		event_ids.push_back(entry.event_id);
-	}
+	const RecoveredEntryMetadata metadata =
+		SpoolCoordinator::extract_recovered_entry_metadata(entry);
+	const uint64_t record_count = metadata.record_count;
+	const std::vector<std::string> &event_ids = metadata.event_ids;
 
 	bool strip_session_before_send = false;
 	if (!entry.recovery_id.empty()) {
@@ -1419,7 +1313,7 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 				.message = {},
 			});
 		if (pre_decision == RecoveryLifecycleDecision::DropAlreadyAcknowledged) {
-			(void)spool_->remove(entry.filename);
+			(void)spool_backend->remove(entry.filename);
 			result.acknowledged = true;
 			return result;
 		}
@@ -1431,11 +1325,12 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		}
 	}
 
-	std::vector<uint8_t> bytes;
-	const core::Status read_status = spool_->read_entry(entry.filename, bytes);
-	if (!read_status.ok()) {
-		(void)spool_->quarantine_entry(entry.filename);
-		stats_.add_quarantined(1U);
+	const RecoveredEntryLoadOutcome loaded =
+		SpoolCoordinator::load_recovered_entry(spool_backend, entry, strip_session_before_send);
+	if (!loaded.status.ok()) {
+		if (loaded.quarantined) {
+			stats_.add_quarantined(1U);
+		}
 		if (!entry.recovery_id.empty()) {
 			(void)notify_recovery_lifecycle(RecoveryDeliveryEvent{
 				.kind = RecoveryDeliveryEventKind::Failed,
@@ -1444,18 +1339,18 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 				.spool_filename = entry.filename,
 				.includes_crashed_session = entry.has_session,
 				.committed_on_disk = false,
-				.error_code = read_status.code,
+				.error_code = loaded.status.code,
 				.message =
-					"recovered spool entry unreadable and quarantined: " + read_status.message,
+					"recovered spool entry unreadable and quarantined: " + loaded.status.message,
 			});
 		}
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Diagnostic,
-			.error_code = read_status.code,
+			.error_code = loaded.status.code,
 			.http_status_code = 0,
 			.sequence = entry.sequence,
 			.event_ids = event_ids,
-			.message = "recovered spool entry unreadable and quarantined: " + read_status.message,
+			.message = "recovered spool entry unreadable and quarantined: " + loaded.status.message,
 			.discard_reason = core::DiscardReason::InvalidRecord,
 			.dropped_categories = {},
 			.diagnostic_level = core::SeverityLevel::Warning,
@@ -1482,7 +1377,7 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 				.event_ids = event_ids,
 				.message = "recovered spool entry permanently failed because it could not be "
 						   "read: " +
-						   read_status.message,
+						   loaded.status.message,
 				.discard_reason = core::DiscardReason::InvalidRecord,
 				.dropped_categories = std::move(dropped_categories),
 				.diagnostic_level = core::SeverityLevel::Warning,
@@ -1497,20 +1392,10 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		return result;
 	}
 
-	bool effective_has_session = entry.has_session;
-	if (strip_session_before_send && effective_has_session) {
-		if (std::optional<std::vector<uint8_t>> stripped = strip_session_items_from_envelope(bytes);
-			stripped.has_value()) {
-			bytes = std::move(*stripped);
-			effective_has_session = false;
-			(void)spool_->replace_envelope_bytes(entry.filename, bytes, /*has_session=*/false);
-		}
-	}
-
 	const EnvelopeAttemptResult attempt_result =
-		deliver_encoded_envelope(bytes, entry.filename, entry.categories, event_ids, 0U,
+		deliver_encoded_envelope(loaded.bytes, entry.filename, entry.categories, event_ids, 0U,
 								 record_count, entry.has_client_report, entry.is_client_report_only,
-								 entry.recovery_id, effective_has_session);
+								 entry.recovery_id, loaded.effective_has_session);
 	result.acknowledged = attempt_result.acknowledged;
 	result.permanent_failure = attempt_result.permanent_failure;
 	result.cancelled = attempt_result.cancelled;
@@ -1592,7 +1477,7 @@ void DeliveryEngine::worker_main() {
 			.now = std::chrono::steady_clock::now(),
 			.pending_count = pending_queue_.size(),
 			.oldest_pending_time = oldest_pending_time_,
-			.recovered_count = recovered_queue_.size(),
+			.recovered_count = spool_coordinator_.pending_recovered_count(),
 			.completed_live_sequence = flush_tracker_.completed_live_sequence(),
 			.flush_requested_watermark = flush_requested_watermark_,
 			.background_flush_requested = background_flush_requested_,
@@ -1609,8 +1494,11 @@ void DeliveryEngine::worker_main() {
 
 		switch (decision.action) {
 		case ScheduleAction::ProcessRecovered: {
-			RecoveredWorkItem work_item = std::move(recovered_queue_.front());
-			recovered_queue_.pop_front();
+			std::optional<RecoveredWorkItem> maybe_item = spool_coordinator_.pop_next_recovered();
+			if (!maybe_item.has_value()) {
+				break;
+			}
+			RecoveredWorkItem work_item = std::move(*maybe_item);
 			lock.unlock();
 			const RecoveredProcessResult recovered_result =
 				process_recovered_entry(work_item.entry);

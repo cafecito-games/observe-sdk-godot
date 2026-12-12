@@ -15,6 +15,7 @@
 #include "transport/observe_retry.h"
 #include "transport/observe_shutdown_policy.h"
 #include "transport/observe_spool.h"
+#include "transport/observe_spool_coordinator.h"
 #include "transport/observe_stats.h"
 
 #include <atomic>
@@ -137,13 +138,39 @@ struct DeliveryEngineHooks {
 };
 
 // Asynchronous, bounded, at-least-once telemetry delivery engine.
-// Coordinates producer admission, single-worker lifecycle, durable spool persistence, and outcome
-// notifications while delegating pure batch selection/building (`observe_batch_builder`),
-// HTTP attempt/retry execution (`observe_attempt_runner`), and two-axis flush accounting
-// (`observe_flush_tracker`) to dedicated transport components.
+// Owns producer admission, single-worker thread lifecycle, synchronization primitives, and
+// unlocked callback dispatch while delegating pure/isolated policies to dedicated transport
+// collaborators:
+// - `observe_batch_builder`: FIFO batch selection, immutable batch construction, and splitting.
+// - `observe_attempt_runner`: HTTP attempt execution, retry classification, and backoff timing.
+// - `observe_flush_tracker`: two-axis flush watermarks, failure windows, and async waiter tracking.
+// - `observe_delivery_scheduler`: pure worker action/deadline scheduling and bounded admission.
+// - `observe_spool_coordinator`: startup reconciliation, FIFO replay bookkeeping, persistence
+//   boundaries, and recovery session-strip / removal decisions over `SpoolStore`.
+// - `observe_client_report_coordinator`: client-report scheduling flags and exact-once discard
+//   ownership (`PendingClientReportLease`).
+// - `observe_shutdown_policy`: lifecycle state machine, single join-owner election, drain
+//   completion, deadline cancellation, and first-failure status latching.
+//
 // Thread safety: all public methods are safe to call concurrently from any thread.
-// Locking discipline: neither `mutex_` nor `outcomes_mutex_` is ever held across steady-state
-// disk I/O (`SpoolStore`), HTTP I/O (`HttpTransportAdapter`), backoff waits, or user callbacks.
+//
+// Lock order & collaborator lock requirements:
+// - Three disjoint engine mutexes exist: `mutex_`, `outcomes_mutex_`, and
+//   `recovery_callback_mutex_`. They are NEVER nested with each other.
+// - `mutex_` may call into `DeliveryStatsTracker` (which acquires its internal leaf
+//   `discard_mutex_` and never calls back into `DeliveryEngine`).
+// - Collaborator state requiring `mutex_`: `shutdown_policy_`, `flush_tracker_`,
+//   `client_report_coordinator_` instance methods, `spool_coordinator_` instance methods,
+//   `pending_queue_`, `oldest_pending_time_`, `in_flight_record_count_`, `last_accepted_seq_`,
+//   `flush_requested_watermark_`, and `background_flush_requested_`.
+// - Operations that MUST execute outside all engine locks: steady-state `SpoolBackend` disk I/O
+//   (via a copied `std::shared_ptr<SpoolBackend>` snapshot), `wire::encode_batch`, HTTP I/O
+//   (`HttpTransportAdapter`), backoff waits, `worker_thread_.join()`, and all user/lifecycle
+//   callbacks (`AsyncFlushCallback`, `OutcomesAvailableCallback`, `RecoveryLifecycleCallback`,
+//   and `DeliveryEngineHooks`).
+// - Lifetimes: `DeliveryEngine::~DeliveryEngine()` runs `shutdown(0)` which joins `worker_thread_`
+//   before members are destroyed; immutable decisions (`ScheduleDecision`, `ShutdownEntryDecision`,
+//   `PersistEnvelopeOutcome`, `CompletedAsyncFlush`) are passed by value across lock unlocks.
 class DeliveryEngine {
 public:
 	using AsyncFlushCallback = observe::transport::AsyncFlushCallback;
@@ -236,11 +263,6 @@ public:
 	[[nodiscard]] bool is_running() const noexcept;
 
 private:
-	struct RecoveredWorkItem {
-		uint64_t ordinal = 0U;
-		SpoolEntry entry;
-	};
-
 	struct RecoveredProcessResult {
 		bool acknowledged = false;
 		bool permanent_failure = false;
@@ -253,14 +275,6 @@ private:
 		std::size_t released_in_flight_count = 0U;
 		bool cancelled = false;
 		std::vector<FailureRange> failed_ranges;
-	};
-
-	struct PersistEnvelopeOutcome {
-		core::Status status;
-		SpoolEntry entry;
-		bool rejected_due_to_cap = false;
-		bool committed_on_disk = false;
-		bool evicted_telemetry = false;
 	};
 
 	void worker_main();
@@ -299,12 +313,10 @@ private:
 	void record_evicted_entries(const std::vector<SpoolEntry> &evicted);
 	void push_outcome(DeliveryOutcome outcome);
 
-	// Immutable configuration, transport adapter, hooks, durable spool, and atomic stats.
-	// SpoolStore is internally synchronized and invoked exclusively outside `mutex_`.
+	// Immutable configuration, transport adapter, hooks, and atomic stats.
 	core::ObserveConfig config_;
 	std::shared_ptr<HttpTransportAdapter> http_adapter_;
 	DeliveryEngineHooks hooks_;
-	std::shared_ptr<SpoolStore> spool_;
 	DeliveryStatsTracker stats_;
 
 	std::string envelope_url_;
@@ -322,10 +334,10 @@ private:
 	ShutdownPolicy shutdown_policy_;
 
 	// Pending work: accepted live records awaiting batch selection and startup-recovered spool
-	// entries awaiting worker dispatch.
+	// entries / sequence allocation managed by `spool_coordinator_`.
 	std::deque<PendingRecord> pending_queue_;
 	std::chrono::steady_clock::time_point oldest_pending_time_{};
-	std::deque<RecoveredWorkItem> recovered_queue_;
+	SpoolCoordinator spool_coordinator_;
 
 	// In-flight work: records popped from `pending_queue_` and owned by `worker_thread_` until
 	// committed/completed via `publish_live_leaf_completion` or returned from `process_batch`.
@@ -337,7 +349,6 @@ private:
 	ClientReportCoordinator client_report_coordinator_;
 	uint64_t last_accepted_seq_ = 0U;
 	uint64_t flush_requested_watermark_ = 0U;
-	uint64_t next_spool_seq_ = 1U;
 	bool background_flush_requested_ = false;
 
 	// Worker cancellation and single-owner join handle (`shutdown()` owns joining
