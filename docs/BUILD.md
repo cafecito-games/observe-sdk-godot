@@ -155,7 +155,14 @@ Pull-request CI builds and inspects `template_debug`, then a final Linux gate re
 artifact and runs the generated Godot XML documentation drift check before publishing the payload
 used by black-box integration. Pushes to `main` and manual qualification runs build
 `template_debug` and `template_release` in parallel, and the final gate inspects and publishes
-both variants for release qualification and package reproducibility.
+both variants for release qualification and package reproducibility. Linux native CI restores a
+separate content-addressed SCons cache for each variant. Cache keys include the compiler, linker,
+archiver, and SCons fingerprint, dependency pins, variant, and relevant source inputs; SCons
+revalidates every restored output before ELF inspection and downstream runtime checks proceed.
+
+CI caches created under a pull-request merge ref are not reusable by `main`. When a pull request
+closes, the trusted base-branch cleanup workflow deletes only caches scoped to that pull request's
+numeric merge ref so stale PR caches do not displace active branch caches.
 
 ### Android (`arm64-v8a`, `x86_64`, and Java 17 Godot v2 plugin AAR)
 

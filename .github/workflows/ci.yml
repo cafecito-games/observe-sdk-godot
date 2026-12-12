@@ -66,7 +66,9 @@ jobs:
         id: core-toolchain
         run: |
           toolchain_cache_key="$({
+            gcc --version
             g++ --version
+            ar --version
             ld --version
             scons --version
           } | sha256sum | awk '{print $1}')"
@@ -176,11 +178,30 @@ jobs:
             scons \
             unzip
 
+      - name: Fingerprint Linux native toolchain
+        id: linux-toolchain
+        run: |
+          toolchain_cache_key="$({
+            g++ --version
+            ld --version
+            scons --version
+          } | sha256sum | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
         with:
           path: .cache/deps
           key: deps-linux-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Cache Linux native compiler outputs
+        uses: actions/cache@v4
+        with:
+          path: .cache/scons/linux/${{ matrix.build_variant }}
+          key: linux-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ matrix.build_variant }}-${{ hashFiles('SConstruct', 'src/**') }}
+          restore-keys: |
+            linux-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json') }}-${{ matrix.build_variant }}-
 
       - name: Fetch pinned Linux dependencies
         run: |
@@ -195,6 +216,8 @@ jobs:
           path: .cache/deps/src/godot-api
 
       - name: Build linux-x86_64 ${{ matrix.build_variant }}
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/linux/${{ matrix.build_variant }}
         run: |
           scons_args=(
             platform=linux

@@ -151,6 +151,9 @@ Pull-request Linux CI builds and inspects `template_debug`. Pushes to `main`, ma
 qualification, and release workflows build `template_debug` and `template_release` in parallel.
 A final Linux gate always reassembles and inspects the selected payload, verifies generated Godot
 XML documentation drift, and publishes the artifact consumed by black-box integration.
+Linux native compiler caches are isolated by host toolchain fingerprint, dependency pins, build
+variant, and relevant source inputs. Restored outputs remain subject to SCons signature validation,
+ELF inspection, generated-documentation drift checks, and live black-box integration.
 
 Pull-request Android CI builds and inspects the debug variant for arm64-v8a and x86_64 in
 parallel with the Java plugin tests and lint. Pushes to `main`, manual qualification, and release
