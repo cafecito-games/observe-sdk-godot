@@ -1060,7 +1060,58 @@ TEST_CASE("SessionCoordinator preserves committed state on rejected start, end, 
 		CHECK(double_fail.code == core::ErrorCode::QueueFull);
 		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
 
-		// 6e. Unbounded recursive reentrant start_session is bounded and returns InternalError.
+		// 6e. Rejected reentrant start(B) inside rejected end(A) must still restore committed A
+		// (including any error increment recorded during the failed nested start) so A can emit
+		// its terminal record on retry.
+		std::string committed_a_id;
+		REQUIRE(coordinator
+					.start_session(core::LifecycleState::Running, cfg,
+								   [&](core::SessionRecord session) {
+									   committed_a_id = session.session_id;
+									   return core::Status::success();
+								   })
+					.ok());
+		REQUIRE_FALSE(committed_a_id.empty());
+		bool did_failed_nested_start = false;
+		const core::Status outer_end_with_failed_nested_start =
+			coordinator.end_session(true, [&](core::SessionRecord /*ending*/) {
+				if (!did_failed_nested_start) {
+					did_failed_nested_start = true;
+					const core::Status nested_start = coordinator.start_session(
+						core::LifecycleState::Running, cfg, [&](core::SessionRecord /*inner*/) {
+							fake_now.store(6020.0, std::memory_order_relaxed);
+							coordinator.increment_active_session_errors();
+							return core::Status::failure(core::ErrorCode::QueueFull,
+														 "nested start full");
+						});
+					CHECK(nested_start.code == core::ErrorCode::QueueFull);
+				}
+				return core::Status::failure(core::ErrorCode::QueueFull, "outer end full");
+			});
+		CHECK(outer_end_with_failed_nested_start.code == core::ErrorCode::QueueFull);
+		const std::optional<core::SessionRecord> restored_a = coordinator.active_session_snapshot();
+		REQUIRE(restored_a.has_value());
+		CHECK(restored_a->session_id == committed_a_id);
+		CHECK(restored_a->status == core::SessionStatus::Ok);
+		CHECK(restored_a->error_count == 1U);
+		CHECK(restored_a->timestamp_seconds == doctest::Approx(6020.0));
+
+		std::vector<core::SessionRecord> retried_terminals;
+		fake_now.store(6030.0, std::memory_order_relaxed);
+		REQUIRE(coordinator
+					.end_session(true,
+								 [&](core::SessionRecord terminal) {
+									 retried_terminals.push_back(std::move(terminal));
+									 return core::Status::success();
+								 })
+					.ok());
+		REQUIRE(retried_terminals.size() == 1U);
+		CHECK(retried_terminals[0].session_id == committed_a_id);
+		CHECK(retried_terminals[0].status == core::SessionStatus::Errored);
+		CHECK(retried_terminals[0].error_count == 1U);
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+
+		// 6f. Unbounded recursive reentrant start_session is bounded and returns InternalError.
 		int recursive_calls = 0;
 		std::function<core::Status(core::SessionRecord)> recursive_sink;
 		recursive_sink = [&](core::SessionRecord session) -> core::Status {

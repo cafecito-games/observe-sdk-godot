@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iterator>
 #include <utility>
 
 namespace observe::api {
@@ -129,8 +130,6 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 					.record = candidate,
 					.token = installed_token,
 				};
-				pending_end_.reset();
-				++transition_sequence_;
 				installed = true;
 				break;
 			}
@@ -154,14 +153,27 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 	}
 
 	bool admitted = false;
-	ScopeExit rollback_guard([this, installed_token, &admitted]() {
+	ScopeExit finish_start_guard([this, installed_token, &admitted]() {
+		std::lock_guard<std::mutex> lock(session_mutex_);
 		if (admitted) {
+			++committed_sequence_;
+			pending_ends_.clear();
 			return;
 		}
-		std::lock_guard<std::mutex> lock(session_mutex_);
 		if (active_session_.has_value() && active_session_->token == installed_token) {
+			if (!pending_ends_.empty() && active_session_->record.error_count > 0U) {
+				PendingEndState &outer_end = pending_ends_.back();
+				outer_end.concurrent_errors += active_session_->record.error_count;
+				if (std::isfinite(active_session_->record.timestamp_seconds)) {
+					outer_end.latest_error_timestamp_seconds =
+						outer_end.has_error_timestamp
+							? std::max(outer_end.latest_error_timestamp_seconds,
+									   active_session_->record.timestamp_seconds)
+							: active_session_->record.timestamp_seconds;
+					outer_end.has_error_timestamp = true;
+				}
+			}
 			active_session_.reset();
-			++transition_sequence_;
 		}
 	});
 
@@ -189,8 +201,8 @@ core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 		std::lock_guard<std::mutex> lock(session_mutex_);
 		if (active_session_.has_value() && active_session_->token == initial_token) {
 			active_session_.reset();
-			pending_end_.reset();
-			++transition_sequence_;
+			pending_ends_.clear();
+			++committed_sequence_;
 		}
 		return core::Status::success();
 	}
@@ -201,7 +213,8 @@ core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 	}
 
 	ActiveSessionSlot saved_slot;
-	uint64_t end_sequence = 0U;
+	uint64_t end_id = 0U;
+	uint64_t end_committed_sequence = 0U;
 	{
 		std::lock_guard<std::mutex> lock(session_mutex_);
 		if (!active_session_.has_value()) {
@@ -209,31 +222,41 @@ core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 		}
 		saved_slot = std::move(*active_session_);
 		active_session_.reset();
-		end_sequence = ++transition_sequence_;
-		pending_end_ = PendingEndState{
-			.end_sequence = end_sequence,
-		};
+		end_id = next_end_id_++;
+		end_committed_sequence = committed_sequence_;
+		pending_ends_.push_back(PendingEndState{
+			.end_id = end_id,
+		});
 	}
 
 	bool admitted = false;
-	ScopeExit reconcile_guard([this, end_sequence, &saved_slot, &admitted]() {
+	ScopeExit reconcile_guard([this, end_id, end_committed_sequence, &saved_slot, &admitted]() {
 		std::lock_guard<std::mutex> lock(session_mutex_);
-		const bool pending_matches =
-			pending_end_.has_value() && pending_end_->end_sequence == end_sequence;
-		if (!admitted && !active_session_.has_value() && transition_sequence_ == end_sequence) {
-			if (pending_matches) {
-				saved_slot.record.error_count += pending_end_->concurrent_errors;
-				if (pending_end_->has_error_timestamp) {
+		std::optional<PendingEndState> matching_pending;
+		for (auto it = pending_ends_.rbegin(); it != pending_ends_.rend(); ++it) {
+			if (it->end_id == end_id) {
+				matching_pending = *it;
+				pending_ends_.erase(std::next(it).base());
+				break;
+			}
+		}
+
+		if (admitted) {
+			++committed_sequence_;
+			pending_ends_.clear();
+			return;
+		}
+
+		if (!active_session_.has_value() && committed_sequence_ == end_committed_sequence) {
+			if (matching_pending.has_value()) {
+				saved_slot.record.error_count += matching_pending->concurrent_errors;
+				if (matching_pending->has_error_timestamp) {
 					saved_slot.record.timestamp_seconds =
 						std::max(saved_slot.record.timestamp_seconds,
-								 pending_end_->latest_error_timestamp_seconds);
+								 matching_pending->latest_error_timestamp_seconds);
 				}
 			}
 			active_session_ = std::move(saved_slot);
-			++transition_sequence_;
-		}
-		if (pending_matches) {
-			pending_end_.reset();
 		}
 	});
 
@@ -255,8 +278,8 @@ void SessionCoordinator::clear_active_session() {
 	std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
 	std::lock_guard<std::mutex> lock(session_mutex_);
 	active_session_.reset();
-	pending_end_.reset();
-	++transition_sequence_;
+	pending_ends_.clear();
+	++committed_sequence_;
 }
 
 void SessionCoordinator::increment_active_session_errors() {
@@ -268,14 +291,15 @@ void SessionCoordinator::increment_active_session_errors() {
 			active_session_->record.timestamp_seconds =
 				std::max(active_session_->record.timestamp_seconds, now);
 		}
-	} else if (pending_end_.has_value()) {
-		++pending_end_->concurrent_errors;
+	} else if (!pending_ends_.empty()) {
+		PendingEndState &pending_end = pending_ends_.back();
+		++pending_end.concurrent_errors;
 		if (std::isfinite(now)) {
-			pending_end_->latest_error_timestamp_seconds =
-				pending_end_->has_error_timestamp
-					? std::max(pending_end_->latest_error_timestamp_seconds, now)
+			pending_end.latest_error_timestamp_seconds =
+				pending_end.has_error_timestamp
+					? std::max(pending_end.latest_error_timestamp_seconds, now)
 					: now;
-			pending_end_->has_error_timestamp = true;
+			pending_end.has_error_timestamp = true;
 		}
 	}
 }

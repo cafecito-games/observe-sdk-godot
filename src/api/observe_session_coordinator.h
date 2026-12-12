@@ -13,6 +13,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 namespace observe::api {
 
@@ -23,7 +24,7 @@ namespace observe::api {
 ///   `clear_active_session()` transitions so a session's starting `Ok` record is always enqueued
 ///   before any other thread can finalize and enqueue its terminal `Exited`/`Errored` record, while
 ///   permitting same-thread reentrant calls from backend callbacks.
-/// - `session_mutex_` is strictly a leaf lock guarding `active_session_`, `pending_end_`, and
+/// - `session_mutex_` is strictly a leaf lock guarding `active_session_`, `pending_ends_`, and
 ///   transition generation metadata. Backend session enqueue callbacks, lifecycle predicates, and
 ///   clocks are always invoked outside `session_mutex_`.
 class SessionCoordinator {
@@ -77,7 +78,7 @@ private:
 	};
 
 	struct PendingEndState {
-		uint64_t end_sequence = 0U;
+		uint64_t end_id = 0U;
 		uint64_t concurrent_errors = 0U;
 		double latest_error_timestamp_seconds = 0.0;
 		bool has_error_timestamp = false;
@@ -91,9 +92,10 @@ private:
 	std::size_t start_reentrancy_depth_ = 0U;
 	mutable std::mutex session_mutex_;
 	std::optional<ActiveSessionSlot> active_session_;
-	std::optional<PendingEndState> pending_end_;
+	std::vector<PendingEndState> pending_ends_;
 	uint64_t next_session_token_ = 1U;
-	uint64_t transition_sequence_ = 0U;
+	uint64_t next_end_id_ = 1U;
+	uint64_t committed_sequence_ = 0U;
 };
 
 } // namespace observe::api
