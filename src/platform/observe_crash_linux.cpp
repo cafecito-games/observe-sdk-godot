@@ -101,6 +101,13 @@ bool g_previous_action_valid[kHandledSignals.size()] = {};
 std::atomic<int> g_handler_reentry_guard{0};
 std::atomic<bool> g_handler_installed{false};
 LinuxCrashRawArtifact g_signal_artifact = {};
+#if defined(OBSERVE_HAS_LIBUNWIND)
+unw_cursor_t g_signal_unw_cursor = {};
+unw_context_t g_signal_unw_context = {};
+uint64_t g_signal_handler_frames[kLinuxCrashMaxFrames] = {};
+std::atomic<bool> g_skip_primary_ucontext_unwind_for_testing{false};
+#endif
+uint64_t g_signal_fp_frames[kLinuxCrashMaxFrames] = {};
 std::mutex g_writer_mutex;
 
 [[nodiscard]] bool safe_copy_from_address(int pipe_read_fd, int pipe_write_fd,
@@ -421,35 +428,109 @@ void crash_signal_handler(int signal_number, siginfo_t *signal_info, void *raw_u
 		::fsync(fd);
 	}
 
-	// Stage 2: Unwind call stack locally via libunwind (with frame-pointer fallback).
+	// Stage 2: Unwind call stack locally via libunwind (primary ucontext, then handler-context
+	// fallback across the signal trampoline, then async-signal-safe frame-pointer fallback).
+	const uint64_t faulting_ip = g_signal_artifact.registers.instruction_pointer;
 	uint32_t unwound_count = 0U;
 #if defined(OBSERVE_HAS_LIBUNWIND)
-	if (raw_ucontext != nullptr) {
-		unw_cursor_t cursor{};
+	if (raw_ucontext != nullptr &&
+		!g_skip_primary_ucontext_unwind_for_testing.load(std::memory_order_acquire)) {
+		std::memset(&g_signal_unw_cursor, 0, sizeof(g_signal_unw_cursor));
 		auto *unw_ctx = reinterpret_cast<unw_context_t *>(raw_ucontext);
-		if (unw_init_local2(&cursor, unw_ctx, UNW_INIT_SIGNAL_FRAME) == 0) {
+		if (unw_init_local2(&g_signal_unw_cursor, unw_ctx, UNW_INIT_SIGNAL_FRAME) == 0) {
 			do {
 				unw_word_t ip = 0;
-				if (unw_get_reg(&cursor, UNW_REG_IP, &ip) != 0 || ip == 0) {
+				if (unw_get_reg(&g_signal_unw_cursor, UNW_REG_IP, &ip) != 0 || ip == 0) {
 					break;
 				}
 				g_signal_artifact.frames[unwound_count++] = static_cast<uint64_t>(ip);
-			} while (unwound_count < kLinuxCrashMaxFrames && unw_step(&cursor) > 0);
-			if (unwound_count > 0U) {
+			} while (unwound_count < kLinuxCrashMaxFrames && unw_step(&g_signal_unw_cursor) > 0);
+			if (unwound_count > 1U) {
 				g_signal_artifact.flags |= kLinuxCrashFlagUnwoundLibunwind;
+			}
+		}
+	}
+
+	if (unwound_count <= 1U) {
+		std::memset(&g_signal_unw_context, 0, sizeof(g_signal_unw_context));
+		std::memset(&g_signal_unw_cursor, 0, sizeof(g_signal_unw_cursor));
+		if (unw_getcontext(&g_signal_unw_context) == 0 &&
+			unw_init_local(&g_signal_unw_cursor, &g_signal_unw_context) == 0) {
+			uint32_t handler_count = 0U;
+			bool seen_signal_frame = false;
+			bool recording = false;
+			constexpr uint32_t kMaxPreSignalSkipFrames = 16U;
+			uint32_t skipped_frames = 0U;
+
+			while (handler_count < kLinuxCrashMaxFrames && unw_step(&g_signal_unw_cursor) > 0) {
+				unw_word_t ip = 0;
+				if (unw_get_reg(&g_signal_unw_cursor, UNW_REG_IP, &ip) != 0) {
+					break;
+				}
+				const uint64_t frame_ip = static_cast<uint64_t>(ip);
+				const bool is_signal_frame = (unw_is_signal_frame(&g_signal_unw_cursor) > 0);
+
+				if (!recording) {
+					if (faulting_ip != 0U && frame_ip == faulting_ip) {
+						recording = true;
+					} else if (is_signal_frame) {
+						seen_signal_frame = true;
+						if (faulting_ip == 0U) {
+							recording = true;
+						} else {
+							// On architectures where unw_is_signal_frame() reports true on the
+							// signal trampoline frame itself (before stepping into faulting_ip),
+							// skip the trampoline and begin recording on the following frame.
+							++skipped_frames;
+							if (skipped_frames >= kMaxPreSignalSkipFrames) {
+								break;
+							}
+							continue;
+						}
+					} else if (seen_signal_frame) {
+						recording = true;
+						if (faulting_ip != 0U && handler_count < kLinuxCrashMaxFrames) {
+							g_signal_handler_frames[handler_count++] = faulting_ip;
+						}
+					} else {
+						++skipped_frames;
+						if (skipped_frames >= kMaxPreSignalSkipFrames) {
+							break;
+						}
+						continue;
+					}
+				}
+
+				if (frame_ip == 0U) {
+					if (is_signal_frame && handler_count == 0U) {
+						continue;
+					}
+					break;
+				}
+				if (handler_count < kLinuxCrashMaxFrames) {
+					g_signal_handler_frames[handler_count++] = frame_ip;
+				}
+			}
+
+			if (handler_count > unwound_count) {
+				std::memcpy(g_signal_artifact.frames, g_signal_handler_frames,
+							sizeof(uint64_t) * static_cast<std::size_t>(handler_count));
+				unwound_count = handler_count;
+				if (handler_count > 1U) {
+					g_signal_artifact.flags |= kLinuxCrashFlagUnwoundLibunwind;
+				}
 			}
 		}
 	}
 #endif
 
 	if (unwound_count <= 1U) {
-		uint64_t fp_frames[kLinuxCrashMaxFrames] = {};
+		std::memset(g_signal_fp_frames, 0, sizeof(g_signal_fp_frames));
 		const uint32_t fp_count = unwind_linux_frame_pointer_fallback(
-			g_signal_artifact.registers.instruction_pointer,
-			g_signal_artifact.registers.frame_pointer, fp_frames,
+			faulting_ip, g_signal_artifact.registers.frame_pointer, g_signal_fp_frames,
 			static_cast<uint32_t>(kLinuxCrashMaxFrames));
 		if (fp_count > unwound_count) {
-			std::memcpy(g_signal_artifact.frames, fp_frames,
+			std::memcpy(g_signal_artifact.frames, g_signal_fp_frames,
 						sizeof(uint64_t) * static_cast<std::size_t>(fp_count));
 			unwound_count = fp_count;
 			g_signal_artifact.flags |= kLinuxCrashFlagUnwoundFramePointer;
@@ -1355,6 +1436,14 @@ core::Status cleanup_linux_crash_artifact_file(const std::filesystem::path &cras
 void trigger_test_segfault_for_testing() {
 	observe_linux_crash_test_frame_outer();
 	__builtin_trap();
+}
+
+void set_skip_primary_ucontext_unwind_for_testing(bool skip) noexcept {
+#if defined(__linux__) && defined(OBSERVE_HAS_LIBUNWIND)
+	g_skip_primary_ucontext_unwind_for_testing.store(skip, std::memory_order_release);
+#else
+	(void)skip;
+#endif
 }
 
 } // namespace observe::platform
