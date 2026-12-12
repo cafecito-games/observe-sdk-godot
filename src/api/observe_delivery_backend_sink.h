@@ -42,6 +42,7 @@ struct DeliveryStatsSnapshot {
 	uint64_t client_reports_sent = 0U;
 	uint64_t dropped_delivery_outcomes = 0U;
 	uint64_t dropped_main_thread_events = 0U;
+	uint64_t dropped_child_spans = 0U;
 };
 
 /// Callback invoked by a TelemetryBackendSink when an envelope reaches a terminal delivery outcome.

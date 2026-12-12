@@ -230,6 +230,23 @@ Trace IDs are 32 lowercase hexadecimal characters and span IDs are 16. Active sp
 logs, metrics, events, feedback, and transactions. Sampling decisions are fixed at root creation
 and inherited by children.
 
+Each sampled root transaction retains at most 1,000 completed child spans in completion order.
+When a sampled root exceeds that cap before its root `finish()` snapshot, earlier children are
+retained and each omitted completed child span is counted once in the shared root collector
+without storing omitted span records. On root `finish()`, the omission count is finalized once
+(independently of delivery retry or rejection), aggregated into `ObserveDeliveryStats`
+(`get_dropped_child_spans()` and the `dropped_child_spans` dictionary entry), and reported via one
+bounded main-thread `sdk_diagnostic` warning containing the omitted count without child data.
+Unsampled roots, late child finishes after the root snapshot, repeated `finish()` calls, and
+stale collectors from prior runtime generations never contribute to `dropped_child_spans`.
+
+Transaction metadata decision: `TransactionRecord` and its wire encoding expose only caller-owned
+`contexts.trace.data` and `tags` (both subject to `max_attribute_count` and scope merging) and no
+dedicated collision-free SDK metadata field. The SDK therefore never injects truncation keys into
+`contexts.trace.data` or `tags`, preserving all caller attributes, tags, and transaction
+acceptance behavior while exposing truncation via `ObserveDeliveryStats` and the bounded
+diagnostic warning.
+
 Outbound propagation uses strict W3C `traceparent` version 00 and only for configured target
 patterns. Untrusted inbound headers are validated strictly. The SDK must not send project identity
 or baggage to an unapproved destination.

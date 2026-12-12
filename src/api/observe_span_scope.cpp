@@ -51,7 +51,8 @@ void ObserveSpan::_bind_methods() {
 
 godot::Ref<ObserveSpan> ObserveSpan::create_root(const std::string &name,
 												 const std::string &operation, std::string trace_id,
-												 std::string span_id, bool sampled) {
+												 std::string span_id, bool sampled,
+												 uint64_t runtime_generation) {
 	godot::Ref<ObserveSpan> span;
 	span.instantiate();
 	span->is_root_ = true;
@@ -64,7 +65,8 @@ godot::Ref<ObserveSpan> ObserveSpan::create_root(const std::string &name,
 	span->record_.description = name;
 	span->record_.status = core::SpanStatus::Unset;
 	span->record_.start_timestamp_seconds = ObserveRuntimeHub::current_unix_timestamp_seconds();
-	span->collector_ = std::make_shared<SpanCollector>();
+	span->collector_ =
+		std::make_shared<SpanCollector>(sampled && !name.empty(), runtime_generation);
 	return span;
 }
 
@@ -85,8 +87,8 @@ ObserveSpan::from_transaction_record(const core::TransactionRecord &record) {
 	span->record_.start_timestamp_seconds = record.start_timestamp_seconds;
 	span->record_.end_timestamp_seconds = record.end_timestamp_seconds;
 	span->record_.data = record.data;
-	span->collector_ = std::make_shared<SpanCollector>();
-	span->collector_->child_spans = record.spans;
+	span->collector_ = std::make_shared<SpanCollector>(/*sampled=*/true, /*runtime_generation=*/0U);
+	span->collector_->seed_closed_children(record.spans);
 	return span;
 }
 
@@ -264,19 +266,26 @@ void ObserveSpan::finish() {
 		}
 
 		if (is_root_) {
-			if (should_emit_transaction) {
+			SpanCollectorSnapshot snapshot;
+			if (collector) {
+				snapshot = collector->finalize_root();
+			}
+			if (should_emit_transaction && (!collector || snapshot.finalized_now)) {
 				if (collector) {
-					std::lock_guard<std::mutex> col_lock(collector->mutex);
-					transaction.spans = collector->child_spans;
+					transaction.spans = std::move(snapshot.retained_children);
+					// TransactionRecord carries only caller-owned `data` and `tags` (both bounded
+					// by ValidationLimits::max_attribute_count and merged with scope entries).
+					// Report truncation via delivery stats and one bounded main-thread diagnostic
+					// without injecting keys into caller-owned transaction metadata.
+					if (snapshot.dropped_child_spans > 0U) {
+						(void)ObserveRuntimeHub::instance().record_dropped_child_spans(
+							snapshot.runtime_generation, snapshot.dropped_child_spans);
+					}
 				}
 				(void)ObserveRuntimeHub::instance().capture_transaction(std::move(transaction));
 			}
 		} else if (collector) {
-			std::lock_guard<std::mutex> col_lock(collector->mutex);
-			constexpr std::size_t kMaxChildSpans = 1000U;
-			if (collector->child_spans.size() < kMaxChildSpans) {
-				collector->child_spans.push_back(std::move(completed_child));
-			}
+			(void)collector->record_completed_child(std::move(completed_child));
 		}
 	} catch (...) {
 	}
@@ -299,8 +308,7 @@ core::TransactionRecord ObserveSpan::to_transaction_record() const {
 		collector = collector_;
 	}
 	if (collector) {
-		std::lock_guard<std::mutex> col_lock(collector->mutex);
-		transaction.spans = collector->child_spans;
+		transaction.spans = collector->snapshot_retained_children();
 	}
 	return transaction;
 }

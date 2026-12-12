@@ -130,7 +130,18 @@ public:
 	[[nodiscard]] int64_t get_dropped_delivery_outcomes() const;
 	/// Returns pending signal notifications dropped when the main-thread event queue overflowed.
 	[[nodiscard]] int64_t get_dropped_main_thread_events() const;
-	/// Returns a fresh Dictionary mapping all eighteen counter names to their values.
+	/// Returns cumulative completed child spans omitted because a sampled root transaction reached
+	/// the per-root collector cap (1,000 retained children in completion order).
+	/// Thread affinity: thread-safe read of an immutable snapshot captured by
+	/// `ObserveSDK.get_delivery_stats()`.
+	/// Snapshot semantics: includes all sampled roots whose `finish()` snapshot completed before
+	/// `get_delivery_stats()` was called; totals persist across `shutdown()` and reset on a fresh
+	/// successful `initialize()`.
+	/// Diagnostic timing: one bounded `sdk_diagnostic` warning per truncated sampled root is
+	/// queued asynchronously for main-thread dispatch on root finish; even if dispatcher overflow
+	/// evicts that warning, this counter remains accurate.
+	[[nodiscard]] int64_t get_dropped_child_spans() const;
+	/// Returns a fresh Dictionary mapping all nineteen counter names to their values.
 	[[nodiscard]] godot::Dictionary to_dictionary() const;
 
 private:

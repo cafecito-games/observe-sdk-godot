@@ -634,12 +634,12 @@ godot::Ref<ObserveSpan> ObserveSDK::start_span(const godot::String &name,
 			empty.instantiate();
 			return empty;
 		}
-		const std::optional<core::ObserveConfig> cfg =
-			ObserveRuntimeHub::instance().active_config();
-		const double sample_rate = cfg.has_value() ? cfg->trace_sample_rate : 0.0;
-		const bool sampled = core::should_sample_trace(sample_rate, trace_id);
+		const ObserveRuntimeHub::TraceSamplingContext sampling =
+			ObserveRuntimeHub::instance().active_trace_sampling_context();
+		const bool sampled = core::should_sample_trace(sampling.trace_sample_rate, trace_id);
 		return ObserveSpan::create_root(to_std_string(name), to_std_string(operation),
-										std::move(trace_id), std::move(span_id), sampled);
+										std::move(trace_id), std::move(span_id), sampled,
+										sampling.runtime_generation);
 	} catch (...) {
 		godot::Ref<ObserveSpan> fallback;
 		fallback.instantiate();

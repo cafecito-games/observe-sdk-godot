@@ -123,6 +123,8 @@ void ObserveDeliveryStats::_bind_methods() {
 								&ObserveDeliveryStats::get_dropped_delivery_outcomes);
 	godot::ClassDB::bind_method(godot::D_METHOD("get_dropped_main_thread_events"),
 								&ObserveDeliveryStats::get_dropped_main_thread_events);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_dropped_child_spans"),
+								&ObserveDeliveryStats::get_dropped_child_spans);
 	godot::ClassDB::bind_method(godot::D_METHOD("to_dictionary"),
 								&ObserveDeliveryStats::to_dictionary);
 }
@@ -207,6 +209,10 @@ int64_t ObserveDeliveryStats::get_dropped_main_thread_events() const {
 	return static_cast<int64_t>(snapshot_.dropped_main_thread_events);
 }
 
+int64_t ObserveDeliveryStats::get_dropped_child_spans() const {
+	return static_cast<int64_t>(snapshot_.dropped_child_spans);
+}
+
 godot::Dictionary ObserveDeliveryStats::to_dictionary() const {
 	godot::Dictionary dict;
 	dict["accepted"] = get_accepted();
@@ -227,6 +233,7 @@ godot::Dictionary ObserveDeliveryStats::to_dictionary() const {
 	dict["client_reports_sent"] = get_client_reports_sent();
 	dict["dropped_delivery_outcomes"] = get_dropped_delivery_outcomes();
 	dict["dropped_main_thread_events"] = get_dropped_main_thread_events();
+	dict["dropped_child_spans"] = get_dropped_child_spans();
 	return dict;
 }
 

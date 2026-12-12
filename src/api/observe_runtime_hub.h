@@ -105,7 +105,7 @@ struct OperationState {
 ///   hooks, lifecycle observers, wakeup callbacks, or performing blocking sink calls):
 ///   `CallbackBridge::mutex`, `sink_mutex_`, `integration_hooks_mutex_`,
 ///   `MainThreadDispatcher::mutex_`, `SessionCoordinator::session_mutex_`,
-///   `DeliveryEngineBackendSink::mutex_`, `OperationState::mutex`.
+///   `DeliveryEngineBackendSink::mutex_`, `OperationState::mutex`, `child_span_stats_mutex_`.
 /// - `shutdown_mutex_` guards `shutdown_in_progress_`, `active_shutdown_waiters_`, and
 ///   `last_shutdown_status_`. It may acquire `LifecycleManager::mutex_` internally, and is never
 ///   held across `run_shutdown_preamble()`, `sink->shutdown()`, `complete_async_operation()`, or
@@ -129,6 +129,13 @@ public:
 	using LifecycleObserver =
 		std::function<void(bool initialized, const core::ObserveConfig &config)>;
 	using EventEnricher = ProducerPipeline::EventEnricher;
+
+	/// Active trace sampling rate and matching runtime generation captured when starting a root
+	/// span. Returns zeroed values whenever the runtime is not running.
+	struct TraceSamplingContext {
+		double trace_sample_rate = 0.0;
+		uint64_t runtime_generation = 0U;
+	};
 
 	/// Registers a callback invoked on initialization and shutdown transitions.
 	void add_lifecycle_observer(LifecycleObserver observer);
@@ -170,6 +177,8 @@ public:
 
 	/// Returns the monotonically advancing runtime generation incremented on each fresh init.
 	[[nodiscard]] uint64_t runtime_generation() const noexcept;
+	/// Returns the active trace sample rate paired with its runtime generation. Thread-safe.
+	[[nodiscard]] TraceSamplingContext active_trace_sampling_context() const;
 
 	/// Returns true when the runtime is in LifecycleState::Running. Thread-safe.
 	[[nodiscard]] bool is_initialized() const;
@@ -225,6 +234,13 @@ public:
 					 uint64_t count = 1U);
 	/// Increments invalid-rejection accounting for `category` and emits a drop notification.
 	void record_invalid_rejection(core::TelemetryCategory category);
+	/// Aggregates omitted completed child spans for a sampled root in `expected_generation` and
+	/// publishes one bounded Warning diagnostic outside locks via the main-thread dispatcher.
+	/// Returns true if accepted for the current runtime generation (including across concurrent
+	/// shutdown before a newer generation initializes); returns false when `dropped_count == 0`,
+	/// `expected_generation == 0`, or `expected_generation` does not match the current generation.
+	/// Thread-safe.
+	bool record_dropped_child_spans(uint64_t expected_generation, uint64_t dropped_count);
 
 	/// Drains all queued main-thread events in FIFO order for signal dispatch. Thread-safe.
 	[[nodiscard]] std::vector<MainThreadEvent> drain_main_thread_events();
@@ -282,6 +298,10 @@ private:
 	bool shutdown_in_progress_ = false;
 	std::vector<std::shared_ptr<OperationState>> active_shutdown_waiters_;
 	core::Status last_shutdown_status_ = core::Status::success();
+
+	mutable std::mutex child_span_stats_mutex_;
+	uint64_t child_span_stats_generation_ = 0U;
+	uint64_t dropped_child_spans_ = 0U;
 
 	std::atomic<uint64_t> next_operation_id_{1U};
 	std::atomic<uint64_t> runtime_generation_{0U};
