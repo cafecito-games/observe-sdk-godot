@@ -195,6 +195,7 @@ def build_core_libraries(
             File(os.path.join(REPO_ROOT, "src", "api", "observe_runtime_hub.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_scope_bridge.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_session_coordinator.cpp")),
+            File(os.path.join(REPO_ROOT, "src", "api", "observe_span_collector.cpp")),
         ]
         result["runtime"] = lib_env.StaticLibrary(
             target=os.path.join(lib_dir, "observe_runtime"),

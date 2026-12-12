@@ -6,6 +6,7 @@
 #include "api/observe_records_api.h"
 #include "api/observe_runtime_hub.h"
 #include "api/observe_scope_bridge.h"
+#include "api/observe_span_collector.h"
 #include "core/observe_records.h"
 
 #include <godot_cpp/classes/ref.hpp>
@@ -23,12 +24,6 @@
 
 namespace observe::api {
 
-/// Shared collector accumulating finished child spans belonging to a root transaction span.
-struct SpanCollector {
-	std::mutex mutex;
-	std::vector<core::SpanRecord> child_spans;
-};
-
 /// Distributed tracing span supporting root and child hierarchies, attributes, W3C traceparent
 /// formatting, inherited sampling decisions, and idempotent finish().
 class ObserveSpan : public godot::RefCounted {
@@ -41,11 +36,11 @@ public:
 	ObserveSpan() = default;
 	~ObserveSpan() override = default;
 
-	/// Creates a root transaction span with pre-generated trace/span IDs and fixed sampling bit.
-	[[nodiscard]] static godot::Ref<ObserveSpan> create_root(const std::string &name,
-															 const std::string &operation,
-															 std::string trace_id,
-															 std::string span_id, bool sampled);
+	/// Creates a root transaction span with pre-generated trace/span IDs, fixed sampling bit, and
+	/// the active runtime generation for cross-generation-safe overflow accounting.
+	[[nodiscard]] static godot::Ref<ObserveSpan>
+	create_root(const std::string &name, const std::string &operation, std::string trace_id,
+				std::string span_id, bool sampled, uint64_t runtime_generation = 0U);
 
 	/// Wraps a finished TransactionRecord for `before_send_transaction` hook inspection.
 	[[nodiscard]] static godot::Ref<ObserveSpan>

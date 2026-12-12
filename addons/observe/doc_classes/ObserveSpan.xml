@@ -25,7 +25,7 @@
 		<method name="finish">
 			<return type="void" />
 			<description>
-				Marks this span as finished and records its end timestamp. On a sampled root span, admits the completed transaction (including finished child spans) to the delivery pipeline. Idempotent on repeated calls.
+				Marks this span as finished and records its end timestamp. On a sampled root span, admits the completed transaction (including up to 1,000 finished child spans retained in completion order) to the delivery pipeline. Any additional completed child spans beyond the per-root cap are omitted without modifying caller attributes or tags, finalized once into [method ObserveDeliveryStats.get_dropped_child_spans], and reported via one bounded main-thread [signal ObserveSDK.sdk_diagnostic] warning per truncated root. Child spans that finish after the root snapshot or belong to an unsampled root are not counted as dropped. Idempotent on repeated calls.
 			</description>
 		</method>
 		<method name="get_description" qualifiers="const">

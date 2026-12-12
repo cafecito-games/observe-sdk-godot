@@ -77,6 +77,41 @@ void MainThreadDispatcher::record_diagnostic(core::SeverityLevel level, std::str
 	enqueue(std::move(event));
 }
 
+bool MainThreadDispatcher::record_diagnostic_for_generation(uint64_t expected_generation,
+															core::SeverityLevel level,
+															std::string message) {
+	if (expected_generation == 0U) {
+		return false;
+	}
+	MainThreadEvent event;
+	event.kind = MainThreadEvent::Kind::SdkDiagnostic;
+	event.diagnostic_level = level;
+	event.message = std::move(message);
+	event.runtime_generation = expected_generation;
+
+	std::function<void()> wakeup_copy;
+	const bool suppress_wakeup = (tl_draining_dispatcher == this);
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (expected_generation != active_generation_) {
+			return false;
+		}
+		if (pending_events_.size() >= max_pending_events_) {
+			pending_events_.pop_front();
+			dropped_main_thread_events_.fetch_add(1U, std::memory_order_relaxed);
+			++pending_main_thread_overflow_;
+		}
+		pending_events_.push_back(std::move(event));
+		if (!suppress_wakeup) {
+			wakeup_copy = main_thread_wakeup_;
+		}
+	}
+	if (wakeup_copy) {
+		wakeup_copy();
+	}
+	return true;
+}
+
 void MainThreadDispatcher::record_drop(core::DiscardReason reason, core::TelemetryCategory category,
 									   uint64_t count) {
 	MainThreadEvent event;
@@ -117,6 +152,16 @@ void MainThreadDispatcher::reset_overflow_counters() {
 	dropped_main_thread_events_.store(0U, std::memory_order_relaxed);
 	std::lock_guard<std::mutex> lock(mutex_);
 	pending_main_thread_overflow_ = 0U;
+}
+
+void MainThreadDispatcher::reset_for_generation(uint64_t generation) {
+	dropped_main_thread_events_.store(0U, std::memory_order_relaxed);
+	std::lock_guard<std::mutex> lock(mutex_);
+	active_generation_ = generation;
+	pending_main_thread_overflow_ = 0U;
+	std::erase_if(pending_events_, [generation](const MainThreadEvent &entry) {
+		return entry.runtime_generation != 0U && entry.runtime_generation != generation;
+	});
 }
 
 void MainThreadDispatcher::clear_pending() {

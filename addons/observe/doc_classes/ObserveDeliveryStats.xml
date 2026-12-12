@@ -35,6 +35,12 @@
 				Returns the total number of client-report outcome summaries sent to Observe to account for dropped items.
 			</description>
 		</method>
+		<method name="get_dropped_child_spans" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the cumulative number of completed child spans omitted because a sampled root transaction reached the per-root collector cap (1,000 retained children in completion order). Thread-safe read of an immutable point-in-time snapshot captured by [method ObserveSDK.get_delivery_stats]. Counts are finalized once per sampled root on [method ObserveSpan.finish] (independently of delivery retry or rejection), persist across [method ObserveSDK.shutdown], and reset on a fresh successful [method ObserveSDK.initialize]. Unsampled roots, late child finishes after the root snapshot, repeated finishes, and stale collectors from prior runtime generations do not increment this counter. One bounded [signal ObserveSDK.sdk_diagnostic] warning per affected sampled root is queued asynchronously for main-thread dispatch on root finish; even if dispatcher overflow evicts that warning, this counter remains accurate.
+			</description>
+		</method>
 		<method name="get_dropped_delivery_outcomes" qualifiers="const">
 			<return type="int" />
 			<description>
@@ -128,7 +134,7 @@
 		<method name="to_dictionary" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Returns a fresh [Dictionary] containing all eighteen counter fields keyed by their snake_case names (such as [code]"accepted"[/code], [code]"sent"[/code], [code]"acknowledged"[/code], [code]"permanent_failures"[/code], [code]"dropped_delivery_outcomes"[/code], and [code]"dropped_main_thread_events"[/code]).
+				Returns a fresh [Dictionary] containing all nineteen counter fields keyed by their snake_case names (such as [code]"accepted"[/code], [code]"sent"[/code], [code]"acknowledged"[/code], [code]"permanent_failures"[/code], [code]"dropped_delivery_outcomes"[/code], [code]"dropped_main_thread_events"[/code], and [code]"dropped_child_spans"[/code]).
 			</description>
 		</method>
 	</methods>

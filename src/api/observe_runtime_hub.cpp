@@ -3,6 +3,8 @@
 
 #include "api/observe_runtime_hub.h"
 
+#include "api/observe_span_collector.h"
+
 #include <chrono>
 #include <set>
 #include <string_view>
@@ -275,6 +277,22 @@ uint64_t ObserveRuntimeHub::runtime_generation() const noexcept {
 	return runtime_generation_.load(std::memory_order_acquire);
 }
 
+ObserveRuntimeHub::TraceSamplingContext ObserveRuntimeHub::active_trace_sampling_context() const {
+	const uint64_t generation_before = runtime_generation_.load(std::memory_order_acquire);
+	if (generation_before == 0U || lifecycle_.state() != core::LifecycleState::Running) {
+		return {};
+	}
+	const std::optional<core::ObserveConfig> config = lifecycle_.active_config();
+	const uint64_t generation_after = runtime_generation_.load(std::memory_order_acquire);
+	if (!config.has_value() || generation_before != generation_after) {
+		return {};
+	}
+	return TraceSamplingContext{
+		.trace_sample_rate = config->trace_sample_rate,
+		.runtime_generation = generation_before,
+	};
+}
+
 core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	const core::Status begin_status = lifecycle_.begin_initialize(config);
 	if (!begin_status.ok()) {
@@ -305,11 +323,22 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
 		last_shutdown_status_ = core::Status::success();
 	}
-	dispatcher_.reset_overflow_counters();
-	runtime_generation_.fetch_add(1U, std::memory_order_acq_rel);
+	const uint64_t next_generation =
+		runtime_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+	{
+		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
+		child_span_stats_generation_ = next_generation;
+		dropped_child_spans_ = 0U;
+		child_span_stats_active_ = true;
+	}
+	dispatcher_.reset_for_generation(next_generation);
 
 	if (const core::Status complete_status = lifecycle_.complete_initialize();
 		!complete_status.ok()) {
+		{
+			std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
+			child_span_stats_active_ = false;
+		}
 		if (sink_copy) {
 			(void)sink_copy->shutdown(0U);
 		}
@@ -454,6 +483,10 @@ void ObserveRuntimeHub::run_shutdown_preamble(core::LifecycleState previous_stat
 }
 
 void ObserveRuntimeHub::finalize_shutdown_teardown(const core::Status &sink_status) {
+	{
+		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
+		child_span_stats_active_ = false;
+	}
 	std::vector<std::shared_ptr<OperationState>> waiters;
 	{
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
@@ -627,6 +660,10 @@ DeliveryStatsSnapshot ObserveRuntimeHub::delivery_stats() const {
 	}
 	producer_pipeline_.apply_counters(snapshot);
 	snapshot.dropped_main_thread_events = dispatcher_.dropped_event_count();
+	{
+		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
+		snapshot.dropped_child_spans = dropped_child_spans_;
+	}
 	return snapshot;
 }
 
@@ -704,6 +741,26 @@ void ObserveRuntimeHub::record_drop(core::DiscardReason reason, core::TelemetryC
 
 void ObserveRuntimeHub::record_invalid_rejection(core::TelemetryCategory category) {
 	producer_pipeline_.record_invalid_rejection(category);
+}
+
+bool ObserveRuntimeHub::record_dropped_child_spans(uint64_t expected_generation,
+												   uint64_t dropped_count) {
+	if (expected_generation == 0U || dropped_count == 0U) {
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
+		if (!child_span_stats_active_ || expected_generation != child_span_stats_generation_) {
+			return false;
+		}
+		dropped_child_spans_ += dropped_count;
+	}
+	std::string warning = "Sampled transaction child span limit (" +
+						  std::to_string(SpanCollector::kMaxChildSpans) + ") reached; omitted " +
+						  std::to_string(dropped_count) + " completed child span(s).";
+	(void)dispatcher_.record_diagnostic_for_generation(
+		expected_generation, core::SeverityLevel::Warning, std::move(warning));
+	return true;
 }
 
 std::vector<MainThreadEvent> ObserveRuntimeHub::drain_main_thread_events() {

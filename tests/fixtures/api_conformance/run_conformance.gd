@@ -99,6 +99,10 @@ func _test_classdb_reflection_and_no_sentry() -> void:
 		ClassDB.class_has_method("ObserveDeliveryStats", "get_dropped_main_thread_events"),
 		"ObserveDeliveryStats has method get_dropped_main_thread_events"
 	)
+	_assert_true(
+		ClassDB.class_has_method("ObserveDeliveryStats", "get_dropped_child_spans"),
+		"ObserveDeliveryStats has method get_dropped_child_spans"
+	)
 
 	# Assert zero forbidden branded classes or Project Settings exist.
 	var forbidden_prefix := "Sen" + "try"
@@ -1660,7 +1664,7 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 		total_queue_overflow_drops += int(entry["count"])
 	_assert_eq(total_queue_overflow_drops, 1, "Immediate queue-full rejection emits telemetry_dropped exactly once (no duplicate)")
 
-	# Version info, platform capabilities, delivery stats dictionary (all 18 counters)
+	# Version info, platform capabilities, delivery stats dictionary (all 19 counters)
 	var ver := ObserveSDK.get_version_info()
 	_assert_true(not ver.get_version().is_empty(), "VersionInfo.get_version is non-empty")
 	var caps := ObserveSDK.get_platform_capabilities()
@@ -1668,14 +1672,21 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 	var stats := ObserveSDK.get_delivery_stats()
 	_assert_eq(stats.get_dropped_delivery_outcomes(), 0, "DeliveryStats.get_dropped_delivery_outcomes defaults to 0")
 	_assert_eq(stats.get_dropped_main_thread_events(), 0, "DeliveryStats.get_dropped_main_thread_events defaults to 0")
+	_assert_eq(stats.get_dropped_child_spans(), 0, "DeliveryStats.get_dropped_child_spans defaults to 0")
 	var stats_dict := stats.to_dictionary()
-	_assert_eq(stats_dict.size(), 18, "DeliveryStats.to_dictionary contains all 18 counters")
+	_assert_eq(stats_dict.size(), 19, "DeliveryStats.to_dictionary contains all 19 counters")
 	_assert_true(
 		stats_dict.has("accepted")
 		and stats_dict.has("rejected_queue_full")
 		and stats_dict.has("dropped_delivery_outcomes")
-		and stats_dict.has("dropped_main_thread_events"),
-		"DeliveryStats.to_dictionary exposes notification overflow counters"
+		and stats_dict.has("dropped_main_thread_events")
+		and stats_dict.has("dropped_child_spans"),
+		"DeliveryStats.to_dictionary exposes notification and child-span overflow counters"
+	)
+	_assert_eq(
+		int(stats_dict["dropped_child_spans"]),
+		stats.get_dropped_child_spans(),
+		"DeliveryStats getter and dictionary agree on dropped_child_spans"
 	)
 
 

@@ -17,7 +17,11 @@ var _project_id: String = ""
 var _project_key: String = ""
 var _spool_dir: String = ""
 var _diagnostics: Array[Dictionary] = []
+var _unexpected_diagnostics: Array[Dictionary] = []
+var _truncation_warnings: Array[String] = []
 var _lifecycle_diagnostics: Array[String] = []
+var _stale_gen1_root: ObserveSpan = null
+var _stopped_gen1_root: ObserveSpan = null
 
 
 func _assert_true(condition: bool, label: String) -> void:
@@ -39,6 +43,42 @@ func _on_sdk_diagnostic(level: int, message: String) -> void:
 	_diagnostics.append({"level": level, "message": message})
 	if message.begins_with("Lifecycle tracer failure"):
 		_lifecycle_diagnostics.append(message)
+	if (
+		level == ObserveSDK.LEVEL_WARNING
+		and message.begins_with("Sampled transaction child span limit (1000) reached;")
+	):
+		_truncation_warnings.append(message)
+	else:
+		_unexpected_diagnostics.append({"level": level, "message": message})
+
+
+func _assert_dropped_child_spans(expected_count: int, label: String) -> ObserveDeliveryStats:
+	var stats := ObserveSDK.get_delivery_stats()
+	_assert_eq(stats.get_dropped_child_spans(), expected_count, label + " (getter)")
+	var stats_dict := stats.to_dictionary()
+	_assert_true(stats_dict.has("dropped_child_spans"), label + " (dictionary has key)")
+	_assert_eq(
+		int(stats_dict["dropped_child_spans"]),
+		expected_count,
+		label + " (dictionary agrees with getter)"
+	)
+	return stats
+
+
+func _assert_truncation_warning(
+	warning_text: String, expected_omitted: int, forbidden_tokens: Array[String], label: String
+) -> void:
+	_assert_true(warning_text.length() < 256, label + " warning is bounded")
+	_assert_true(
+		warning_text.contains("omitted %d completed child span" % expected_omitted),
+		label + " warning reports exact omitted count"
+	)
+	for token in forbidden_tokens:
+		if not token.is_empty():
+			_assert_true(
+				not warning_text.contains(token),
+				label + " warning excludes child data: " + token
+			)
 
 
 func _count_lifecycle_tracer_nodes() -> int:
@@ -275,7 +315,168 @@ func _run_tracing_and_session_scenario() -> void:
 		"event_id": captured["event_id"],
 		"feedback_id": captured["feedback_id"],
 	}
+
+	await _run_child_span_truncation_scenario()
 	_busy = false
+
+
+func _run_child_span_truncation_scenario() -> void:
+	ObserveSDK.poll_main_thread()
+	_assert_eq(_truncation_warnings.size(), 0, "no truncation warnings after normal transaction")
+	_assert_dropped_child_spans(0, "dropped_child_spans is 0 after normal transaction")
+
+	# 1. Sampled root with 999 completed children: retain 999, delta 0, 0 warnings.
+	var root_999 := ObserveSDK.start_span("game.trunc.999", "game.trunc")
+	for i in range(999):
+		var c := root_999.start_child("trunc.child.op", "trunc-secret-999-%d" % i)
+		c.finish()
+	root_999.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(0, "999 completed children produces delta 0")
+	_assert_eq(_truncation_warnings.size(), 0, "999 completed children emits 0 warnings")
+
+	# 2. Sampled root with 1000 completed children + late finish + repeated finish: delta 0.
+	var root_1000 := ObserveSDK.start_span("game.trunc.1000", "game.trunc")
+	var late_child_1000 := root_1000.start_child("trunc.late.op", "late-after-1000")
+	for i in range(1000):
+		var c := root_1000.start_child("trunc.child.op", "trunc-secret-1000-%d" % i)
+		c.finish()
+	root_1000.finish()
+	root_1000.finish()
+	late_child_1000.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(0, "1000 completed children + late/repeated finish produces delta 0")
+	_assert_eq(_truncation_warnings.size(), 0, "1000 completed children emits 0 warnings")
+
+	# 3. Sampled root with 1001 completed children: retain 1000, delta 1, 1 bounded warning.
+	var root_1001 := ObserveSDK.start_span("game.trunc.1001", "game.trunc")
+	var first_1001_id := ""
+	var omitted_1001_id := ""
+	for i in range(1001):
+		var c := root_1001.start_child("trunc.secret.op.1001", "trunc-secret-1001-%d" % i)
+		if i == 0:
+			first_1001_id = c.get_span_id()
+		elif i == 1000:
+			omitted_1001_id = c.get_span_id()
+		c.finish()
+	_assert_dropped_child_spans(0, "1001 children not counted before root finish")
+	root_1001.finish()
+	root_1001.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(1, "1001 completed children produces delta 1 (repeated finish idempotent)")
+	_assert_eq(_truncation_warnings.size(), 1, "1001 completed children emits exactly 1 warning")
+	if _truncation_warnings.size() == 1:
+		_assert_truncation_warning(
+			_truncation_warnings[0],
+			1,
+			[first_1001_id, omitted_1001_id, "trunc.secret.op.1001", "trunc-secret-1001"],
+			"1001-child root"
+		)
+
+	# 4. Sampled root with 1500 completed children (including nested grandchildren, late finish,
+	#    repeated finish, and user attributes that must never be overwritten).
+	var root_1500 := ObserveSDK.start_span("game.trunc.1500", "game.trunc")
+	root_1500.set_attribute("trunc.user_attr", "preserved")
+	root_1500.set_attribute("observe.dropped_child_spans", "caller_owned")
+	var late_child_1500 := root_1500.start_child("trunc.late.op", "late-after-1500")
+	var nested_parent := root_1500.start_child("trunc.nested.parent", "nested-parent-secret")
+	var retained_1500_ids: Array[String] = []
+	var omitted_1500_samples: Array[String] = []
+	for i in range(1499):
+		var parent_for_step := nested_parent if (i % 5 == 0) else root_1500
+		var c := parent_for_step.start_child("trunc.secret.op.1500", "trunc-secret-1500-%d" % i)
+		var cid := c.get_span_id()
+		c.finish()
+		if retained_1500_ids.size() < 1000:
+			retained_1500_ids.append(cid)
+		elif i == 1000 or i == 1498:
+			omitted_1500_samples.append(cid)
+	# Finish nested_parent as the 1500th completed child.
+	omitted_1500_samples.append(nested_parent.get_span_id())
+	nested_parent.finish()
+
+	_assert_dropped_child_spans(1, "1500 children not counted before root finish")
+	root_1500.finish()
+	root_1500.finish()
+	late_child_1500.finish()
+	ObserveSDK.poll_main_thread()
+	var stats_after_1500 := _assert_dropped_child_spans(
+		501, "1500 completed children produces delta 500 (cumulative 501)"
+	)
+	_assert_eq(
+		stats_after_1500.get_permanent_failures(),
+		0,
+		"child span truncation does not increment permanent_failures"
+	)
+	_assert_eq(
+		stats_after_1500.get_rejected_invalid(),
+		0,
+		"child span truncation does not increment rejected_invalid"
+	)
+	_assert_eq(
+		stats_after_1500.get_filtered_out(),
+		0,
+		"child span truncation does not increment filtered_out"
+	)
+	_assert_eq(_truncation_warnings.size(), 2, "1500 completed children emits exactly 1 warning")
+	if _truncation_warnings.size() == 2:
+		_assert_truncation_warning(
+			_truncation_warnings[1],
+			500,
+			[
+				retained_1500_ids[0],
+				omitted_1500_samples[0],
+				"trunc.secret.op.1500",
+				"trunc-secret-1500",
+				"nested-parent-secret",
+			],
+			"1500-child root"
+		)
+
+	# 5. Concurrent sampled roots interleaving child finishes.
+	var root_a := ObserveSDK.start_span("game.trunc.concurrent_a", "game.trunc")
+	var root_b := ObserveSDK.start_span("game.trunc.concurrent_b", "game.trunc")
+	for i in range(1005):
+		var ca := root_a.start_child("trunc.conc.a", "conc-a-%d" % i)
+		ca.finish()
+		if i < 1003:
+			var cb := root_b.start_child("trunc.conc.b", "conc-b-%d" % i)
+			cb.finish()
+	root_a.finish()
+	root_a.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(506, "concurrent root A produces delta 5 (cumulative 506)")
+	_assert_eq(_truncation_warnings.size(), 3, "concurrent root A emits 1 warning")
+	root_b.finish()
+	root_b.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(509, "concurrent root B produces delta 3 (cumulative 509)")
+	_assert_eq(_truncation_warnings.size(), 4, "concurrent root B emits 1 warning")
+
+	# 6. Prepare two unfinished gen-1 roots to test post-shutdown and post-reinit isolation.
+	_stopped_gen1_root = ObserveSDK.start_span("game.trunc.stopped_gen1", "game.trunc")
+	for i in range(1010):
+		var cs := _stopped_gen1_root.start_child("trunc.stopped", "stopped-%d" % i)
+		cs.finish()
+	_stale_gen1_root = ObserveSDK.start_span("game.trunc.stale_gen1", "game.trunc")
+	for i in range(1020):
+		var cg := _stale_gen1_root.start_child("trunc.stale", "stale-%d" % i)
+		cg.finish()
+
+	var trunc_flush_op := ObserveSDK.flush(10000)
+	if trunc_flush_op != null and not trunc_flush_op.is_done():
+		await trunc_flush_op.completed
+	_assert_true(
+		trunc_flush_op != null and trunc_flush_op.is_done() and trunc_flush_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"ObserveSDK.flush succeeds after truncation scenario"
+	)
+
+	_result_payload["truncated_trace_id"] = root_1500.get_trace_id()
+	_result_payload["truncated_root_span_id"] = root_1500.get_span_id()
+	_result_payload["truncated_retained_span_ids"] = retained_1500_ids
+	_result_payload["truncated_omitted_sample_ids"] = omitted_1500_samples
+	_result_payload["concurrent_a_trace_id"] = root_a.get_trace_id()
+	_result_payload["concurrent_b_trace_id"] = root_b.get_trace_id()
 
 
 func _shutdown_and_reinitialize() -> void:
@@ -299,10 +500,37 @@ func _shutdown_and_reinitialize() -> void:
 		0,
 		"zero lifecycle diagnostics before reinitialization"
 	)
+	_assert_dropped_child_spans(509, "dropped_child_spans persists across shutdown")
+	if _stopped_gen1_root != null:
+		_stopped_gen1_root.finish()
+		_stopped_gen1_root = null
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(509, "post-shutdown root finish does not mutate dropped_child_spans")
+	_assert_eq(_truncation_warnings.size(), 4, "post-shutdown root finish emits no warning")
 
 	var reinit_code := ObserveSDK.initialize(_make_options())
 	_assert_eq(reinit_code, ObserveSDK.ERROR_OK, "ObserveSDK reinitialization succeeds")
 	_assert_true(ObserveSDK.is_initialized(), "ObserveSDK reports initialized after reinit")
+	_assert_dropped_child_spans(0, "dropped_child_spans resets to 0 on fresh reinitialize")
+	if _stale_gen1_root != null:
+		_stale_gen1_root.finish()
+		_stale_gen1_root.finish()
+		_stale_gen1_root = null
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(0, "stale gen-1 root finish does not leak into gen 2")
+	_assert_eq(_truncation_warnings.size(), 4, "stale gen-1 root finish emits no warning in gen 2")
+
+	var gen2_root := ObserveSDK.start_span("game.trunc.gen2", "game.trunc")
+	for i in range(1004):
+		var cg2 := gen2_root.start_child("trunc.gen2", "gen2-%d" % i)
+		cg2.finish()
+	gen2_root.finish()
+	gen2_root.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(4, "gen-2 truncated root produces delta 4")
+	_assert_eq(_truncation_warnings.size(), 5, "gen-2 truncated root emits 1 warning")
+	if _truncation_warnings.size() == 5:
+		_assert_truncation_warning(_truncation_warnings[4], 4, ["trunc.gen2", "gen2-"], "gen-2 root")
 	_assert_eq(
 		_count_lifecycle_tracer_nodes(),
 		1,
@@ -341,6 +569,39 @@ func _exercise_reinitialized_lifecycle_and_quit() -> void:
 	)
 	_assert_true(not ObserveSDK.is_initialized(), "ObserveSDK reports uninitialized after final shutdown")
 	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(4, "gen-2 dropped_child_spans persists across final shutdown")
+
+	# Exercise unsampled root (trace_sample_rate = 0.0, auto_session_tracking = false so session
+	# rollup counts remain unchanged): 1100 children must produce 0 cap-loss counts and 0 warnings.
+	var unsampled_opts := _make_options()
+	unsampled_opts.trace_sample_rate = 0.0
+	unsampled_opts.auto_session_tracking = false
+	unsampled_opts.trace_lifecycle_spans = false
+	_assert_eq(
+		ObserveSDK.initialize(unsampled_opts),
+		ObserveSDK.ERROR_OK,
+		"ObserveSDK initialize with trace_sample_rate=0.0 succeeds"
+	)
+	_assert_dropped_child_spans(0, "dropped_child_spans resets on unsampled cycle initialize")
+	var unsampled_root := ObserveSDK.start_span("game.trunc.unsampled", "game.trunc")
+	_assert_true(not unsampled_root.is_sampled(), "unsampled root reports is_sampled()==false")
+	for i in range(1100):
+		var cu := unsampled_root.start_child("trunc.unsampled", "unsampled-%d" % i)
+		cu.finish()
+	unsampled_root.finish()
+	unsampled_root.finish()
+	ObserveSDK.poll_main_thread()
+	_assert_dropped_child_spans(0, "unsampled root with 1100 children produces 0 dropped_child_spans")
+	_assert_eq(_truncation_warnings.size(), 5, "unsampled root emits 0 truncation warnings")
+
+	var unsampled_shutdown_op := ObserveSDK.shutdown(10000)
+	if unsampled_shutdown_op != null and not unsampled_shutdown_op.is_done():
+		await unsampled_shutdown_op.completed
+	_assert_true(
+		unsampled_shutdown_op != null and unsampled_shutdown_op.is_done() and unsampled_shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"ObserveSDK.shutdown succeeds after unsampled cycle"
+	)
+	ObserveSDK.poll_main_thread()
 
 	_assert_eq(
 		_count_lifecycle_tracer_nodes(),
@@ -353,15 +614,21 @@ func _exercise_reinitialized_lifecycle_and_quit() -> void:
 		"zero lifecycle tracer diagnostics emitted across normal lifecycle and reinit"
 	)
 	_assert_eq(
-		_diagnostics.size(),
+		_unexpected_diagnostics.size(),
 		0,
-		"zero unexpected sdk_diagnostic signals emitted across normal lifecycle and reinit"
+		"zero unexpected sdk_diagnostic signals emitted across lifecycle, truncation, and reinit"
+	)
+	_assert_eq(
+		_truncation_warnings.size(),
+		5,
+		"exact expected count of bounded child-span truncation warnings emitted"
 	)
 
 	if ObserveSDK.sdk_diagnostic.is_connected(_on_sdk_diagnostic):
 		ObserveSDK.sdk_diagnostic.disconnect(_on_sdk_diagnostic)
 
-	_result_payload["diagnostic_count"] = _diagnostics.size()
+	_result_payload["diagnostic_count"] = _unexpected_diagnostics.size()
+	_result_payload["truncation_warning_count"] = _truncation_warnings.size()
 	_result_payload["lifecycle_diagnostic_count"] = _lifecycle_diagnostics.size()
 
 	if _scene_alpha != null:

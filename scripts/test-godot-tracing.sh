@@ -435,6 +435,7 @@ assert stats["feedback_ingested"] >= 1, stats
 assert stats["transactions_stored"] >= 4, stats
 assert stats["sessions_ingested"] >= 8, stats
 assert expected.get("diagnostic_count") == 0, expected
+assert expected.get("truncation_warning_count") == 5, expected
 assert expected.get("lifecycle_diagnostic_count") == 0, expected
 
 # 2. Transactions (explicit sampled root+child transaction + automatic lifecycle spans)
@@ -477,6 +478,46 @@ assert any(
     tx["op"] == "scene.load" and tx["name"].endswith("SceneGamma")
     for tx in transactions
 ), transactions
+
+# 2b. Child-span truncation conformance (999, 1000, 1001, 1500, concurrent roots, exact retained IDs)
+assert tx_by_name["game.trunc.999"]["span_count"] == 999, tx_by_name["game.trunc.999"]
+assert tx_by_name["game.trunc.1000"]["span_count"] == 1000, tx_by_name["game.trunc.1000"]
+assert tx_by_name["game.trunc.1001"]["span_count"] == 1000, tx_by_name["game.trunc.1001"]
+assert tx_by_name["game.trunc.concurrent_a"]["span_count"] == 1000, tx_by_name["game.trunc.concurrent_a"]
+assert tx_by_name["game.trunc.concurrent_b"]["span_count"] == 1000, tx_by_name["game.trunc.concurrent_b"]
+assert tx_by_name["game.trunc.gen2"]["span_count"] == 1000, tx_by_name["game.trunc.gen2"]
+assert "game.trunc.unsampled" not in tx_by_name, tx_by_name.keys()
+
+truncated_trace_id = expected["truncated_trace_id"]
+truncated_root_span_id = expected["truncated_root_span_id"]
+truncated_retained_ids = expected["truncated_retained_span_ids"]
+truncated_omitted_samples = expected["truncated_omitted_sample_ids"]
+assert len(truncated_retained_ids) == 1000, len(truncated_retained_ids)
+
+truncated_trace_resp = fetch_json(f"/v1/traces/{truncated_trace_id}?project={project_slug}")
+assert len(truncated_trace_resp["transactions"]) == 1, truncated_trace_resp
+trunc_tx = truncated_trace_resp["transactions"][0]
+assert trunc_tx["name"] == "game.trunc.1500", trunc_tx
+assert trunc_tx["trace_id"] == truncated_trace_id, trunc_tx
+assert trunc_tx["span_id"] == truncated_root_span_id, trunc_tx
+assert trunc_tx["span_count"] == 1000, trunc_tx
+
+trunc_spans = trunc_tx["payload"]["spans"]
+assert len(trunc_spans) == 1000, len(trunc_spans)
+actual_retained_ids = [span["span_id"] for span in trunc_spans]
+assert actual_retained_ids == truncated_retained_ids, (
+    f"retained span IDs mismatch (first diff at index "
+    f"{next((i for i, (a, b) in enumerate(zip(actual_retained_ids, truncated_retained_ids)) if a != b), -1)})"
+)
+retained_id_set = set(actual_retained_ids)
+for omitted_id in truncated_omitted_samples:
+    assert omitted_id not in retained_id_set, f"omitted child span {omitted_id} unexpectedly retained"
+
+# Confirm caller-owned transaction attributes are preserved unchanged (metadata decision).
+trunc_trace_data = trunc_tx["payload"]["contexts"]["trace"]["data"]
+assert trunc_trace_data["trunc.user_attr"] == "preserved", trunc_trace_data
+assert trunc_trace_data["observe.dropped_child_spans"] == "caller_owned", trunc_trace_data
+assert len(trunc_trace_data) == 2, trunc_trace_data
 
 # 3. Correlated logs (root before child, child inside nested with_span, root restored after child)
 logs_resp = fetch_json(f"/v1/logs?project={project_slug}")

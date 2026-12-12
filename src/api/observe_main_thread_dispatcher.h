@@ -80,6 +80,11 @@ public:
 	/// Convenience helper queuing an SdkDiagnostic event. Thread-safe.
 	void record_diagnostic(core::SeverityLevel level, std::string message);
 
+	/// Queues a generation-scoped SdkDiagnostic event only if `expected_generation` matches the
+	/// active runtime generation. Returns true if queued, false if dropped as stale. Thread-safe.
+	bool record_diagnostic_for_generation(uint64_t expected_generation, core::SeverityLevel level,
+										  std::string message);
+
 	/// Convenience helper queuing a TelemetryDropped event. Thread-safe.
 	void record_drop(core::DiscardReason reason, core::TelemetryCategory category,
 					 uint64_t count = 1U);
@@ -94,6 +99,11 @@ public:
 
 	/// Resets cumulative and pending Stage 2 overflow counters (called on fresh initialization).
 	void reset_overflow_counters();
+
+	/// Resets Stage 2 overflow counters for `generation` and discards any undrained
+	/// generation-scoped pending signal events from older generations while preserving pending
+	/// operation completions.
+	void reset_for_generation(uint64_t generation);
 
 	/// Clears all queued signal notifications and pending operation completions.
 	void clear_pending();
@@ -113,6 +123,7 @@ private:
 	std::deque<MainThreadEvent> pending_events_;
 	std::vector<MainThreadEvent> pending_operation_completions_;
 	std::size_t max_pending_events_ = kDefaultMaxPendingEvents;
+	uint64_t active_generation_ = 0U;
 	uint64_t pending_main_thread_overflow_ = 0U;
 	std::function<void()> main_thread_wakeup_;
 	std::atomic<uint64_t> dropped_main_thread_events_{0U};
