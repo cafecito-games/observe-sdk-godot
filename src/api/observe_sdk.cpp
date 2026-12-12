@@ -268,13 +268,25 @@ static_assert(static_cast<int32_t>(ObserveSDK::LOGGER_MASK_MESSAGE) ==
 
 ObserveSDK *ObserveSDK::singleton_ = nullptr;
 
-ObserveSDK::ObserveSDK() {
-	ObserveRuntimeHub::instance().set_main_thread_wakeup([this]() { schedule_main_thread_poll(); });
+ObserveSDK::ObserveSDK() : wakeup_target_(std::make_shared<WakeupTarget>()) {
+	{
+		std::lock_guard<std::mutex> lock(wakeup_target_->mutex);
+		wakeup_target_->sdk = this;
+	}
+	std::shared_ptr<WakeupTarget> target = wakeup_target_;
+	ObserveRuntimeHub::instance().set_main_thread_wakeup([target = std::move(target)]() {
+		if (!target) {
+			return;
+		}
+		std::lock_guard<std::mutex> lock(target->mutex);
+		if (target->sdk != nullptr) {
+			target->sdk->schedule_main_thread_poll();
+		}
+	});
 }
 
 ObserveSDK::~ObserveSDK() {
-	tearing_down_.store(true, std::memory_order_release);
-	ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+	mark_tearing_down();
 }
 
 ObserveSDK *ObserveSDK::get_singleton() noexcept {
@@ -287,7 +299,15 @@ void ObserveSDK::set_singleton(ObserveSDK *instance) noexcept {
 
 void ObserveSDK::mark_tearing_down() noexcept {
 	tearing_down_.store(true, std::memory_order_release);
-	ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+	try {
+		if (wakeup_target_) {
+			std::lock_guard<std::mutex> lock(wakeup_target_->mutex);
+			wakeup_target_->sdk = nullptr;
+		}
+		ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+		clear_pending_operations();
+	} catch (...) {
+	}
 }
 
 void ObserveSDK::_bind_methods() {
@@ -571,9 +591,20 @@ ObserveSDK::ErrorCode ObserveSDK::initialize_from_project_settings() {
 godot::Ref<ObserveOperation> ObserveSDK::shutdown(int32_t timeout_ms) {
 	try {
 		const uint32_t bounded_timeout = (timeout_ms < 0) ? 0U : static_cast<uint32_t>(timeout_ms);
-		const core::Status status = ObserveRuntimeHub::instance().shutdown(bounded_timeout);
-		poll_main_thread();
-		return ObserveOperation::create_completed(status);
+		PendingOpTable::SlotReservation reservation =
+			pending_operations_.try_reserve(PendingOperationKind::Shutdown);
+		if (!reservation.acquired()) {
+			const core::LifecycleState lifecycle_state =
+				ObserveRuntimeHub::instance().lifecycle_state();
+			if (lifecycle_state == core::LifecycleState::Uninitialized ||
+				lifecycle_state == core::LifecycleState::Disabled) {
+				return ObserveOperation::create_completed(core::Status::success());
+			}
+			return ObserveOperation::create_completed(core::Status::failure(
+				core::ErrorCode::QueueFull, "Too many pending shutdown operations."));
+		}
+		return wrap_async_operation(ObserveRuntimeHub::instance().shutdown_async(bounded_timeout),
+									PendingOperationKind::Shutdown, reservation);
 	} catch (...) {
 		return ObserveOperation::create_completed(core::Status::failure(
 			core::ErrorCode::InternalError, "Unexpected internal error during shutdown."));
@@ -582,10 +613,28 @@ godot::Ref<ObserveOperation> ObserveSDK::shutdown(int32_t timeout_ms) {
 
 godot::Ref<ObserveOperation> ObserveSDK::flush(int32_t timeout_ms) {
 	try {
+		const core::LifecycleState lifecycle_state =
+			ObserveRuntimeHub::instance().lifecycle_state();
+		if (lifecycle_state == core::LifecycleState::Uninitialized ||
+			lifecycle_state == core::LifecycleState::Stopped) {
+			return ObserveOperation::create_completed(core::Status::failure(
+				core::ErrorCode::NotInitialized, "Observe SDK is not initialized."));
+		}
+		if (lifecycle_state == core::LifecycleState::Disabled) {
+			return ObserveOperation::create_completed(
+				core::Status::failure(core::ErrorCode::Disabled, "Observe SDK is disabled."));
+		}
+
+		PendingOpTable::SlotReservation reservation =
+			pending_operations_.try_reserve(PendingOperationKind::Flush);
+		if (!reservation.acquired()) {
+			return ObserveOperation::create_completed(core::Status::failure(
+				core::ErrorCode::QueueFull, "Too many pending flush operations."));
+		}
+
 		const uint32_t bounded_timeout = (timeout_ms < 0) ? 0U : static_cast<uint32_t>(timeout_ms);
-		const core::Status status = ObserveRuntimeHub::instance().flush(bounded_timeout);
-		poll_main_thread();
-		return ObserveOperation::create_completed(status);
+		return wrap_async_operation(ObserveRuntimeHub::instance().flush_async(bounded_timeout),
+									PendingOperationKind::Flush, reservation);
 	} catch (...) {
 		return ObserveOperation::create_completed(core::Status::failure(
 			core::ErrorCode::InternalError, "Unexpected internal error during flush."));
@@ -950,23 +999,71 @@ ObserveSDK::ErrorCode ObserveSDK::end_session() {
 	}
 }
 
+godot::Ref<ObserveOperation>
+ObserveSDK::wrap_async_operation(std::shared_ptr<OperationState> state, PendingOperationKind kind,
+								 PendingOpTable::SlotReservation &reservation) {
+	if (!state) {
+		return ObserveOperation::create_completed(
+			core::Status::failure(core::ErrorCode::InternalError, "Missing operation state."));
+	}
+	if (state->operation_id == 0U) {
+		state->completed_emitted.store(true, std::memory_order_release);
+		return ObserveOperation::from_state(std::move(state));
+	}
+
+	const uint64_t operation_id = state->operation_id;
+	const uint64_t generation = state->runtime_generation;
+	std::shared_ptr<WakeupTarget> target = wakeup_target_;
+	godot::Ref<ObserveOperation> operation = ObserveOperation::from_state(
+		std::move(state), [target = std::move(target)](uint64_t op_id) {
+			if (!target) {
+				return;
+			}
+			std::lock_guard<std::mutex> lock(target->mutex);
+			if (target->sdk != nullptr) {
+				target->sdk->unregister_pending_operation(op_id);
+			}
+		});
+
+	if (!tearing_down_.load(std::memory_order_acquire)) {
+		(void)pending_operations_.register_operation(operation_id, generation, kind, operation,
+													 reservation);
+	}
+	return operation;
+}
+
+void ObserveSDK::unregister_pending_operation(uint64_t operation_id) {
+	pending_operations_.unregister(operation_id);
+}
+
+godot::Ref<ObserveOperation> ObserveSDK::take_pending_operation(uint64_t operation_id,
+																uint64_t expected_generation) {
+	std::optional<godot::Ref<ObserveOperation>> found =
+		pending_operations_.take(operation_id, expected_generation);
+	return found.has_value() ? std::move(*found) : godot::Ref<ObserveOperation>();
+}
+
+void ObserveSDK::clear_pending_operations() {
+	pending_operations_.clear();
+}
+
 void ObserveSDK::schedule_main_thread_poll() {
 	if (tearing_down_.load(std::memory_order_acquire)) {
 		return;
 	}
 	bool expected = false;
-	if (!poll_scheduled_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+	if (!poll_scheduled_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
 		return;
 	}
 	try {
 		call_deferred("poll_main_thread");
 	} catch (...) {
-		poll_scheduled_.store(false, std::memory_order_release);
+		poll_scheduled_.store(false, std::memory_order_seq_cst);
 	}
 }
 
 void ObserveSDK::poll_main_thread() {
-	poll_scheduled_.store(false, std::memory_order_release);
+	poll_scheduled_.store(false, std::memory_order_seq_cst);
 	if (tearing_down_.load(std::memory_order_acquire)) {
 		return;
 	}
@@ -998,6 +1095,14 @@ void ObserveSDK::poll_main_thread() {
 				emit_signal("sdk_diagnostic", static_cast<int64_t>(ev.diagnostic_level),
 							to_godot_string(ev.message));
 				break;
+			case MainThreadEvent::Kind::OperationCompleted: {
+				godot::Ref<ObserveOperation> pending_op =
+					take_pending_operation(ev.operation_id, ev.runtime_generation);
+				if (pending_op.is_valid()) {
+					pending_op->complete_from_main_thread(ev.error_code, ev.message);
+				}
+				break;
+			}
 			}
 		}
 	} catch (...) {

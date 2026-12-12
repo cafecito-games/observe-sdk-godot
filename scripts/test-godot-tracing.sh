@@ -432,8 +432,10 @@ assert stats["events_ingested"] >= 1, stats
 assert stats["logs_ingested"] >= 3, stats
 assert stats["metrics_ingested"] >= 1, stats
 assert stats["feedback_ingested"] >= 1, stats
-assert stats["transactions_stored"] >= 3, stats
-assert stats["sessions_ingested"] >= 6, stats
+assert stats["transactions_stored"] >= 4, stats
+assert stats["sessions_ingested"] >= 8, stats
+assert expected.get("diagnostic_count") == 0, expected
+assert expected.get("lifecycle_diagnostic_count") == 0, expected
 
 # 2. Transactions (explicit sampled root+child transaction + automatic lifecycle spans)
 tx_resp = fetch_json(f"/v1/transactions?project={project_slug}")
@@ -460,7 +462,7 @@ assert child["status"] == "ok", child
 assert child["data"]["item.count"] == 3, child
 assert child["data"]["item.rarity"] == "rare", child
 
-# Verify automatic lifecycle spans (app.launch and scene.load for SceneAlpha & SceneBeta)
+# Verify automatic lifecycle spans (app.launch and scene.load for SceneAlpha, SceneBeta, and post-reinit SceneGamma)
 assert "app.launch" in tx_by_name, tx_by_name.keys()
 assert tx_by_name["app.launch"]["op"] == "app.launch", tx_by_name["app.launch"]
 assert any(
@@ -469,6 +471,10 @@ assert any(
 ), transactions
 assert any(
     tx["op"] == "scene.load" and tx["name"].endswith("SceneBeta")
+    for tx in transactions
+), transactions
+assert any(
+    tx["op"] == "scene.load" and tx["name"].endswith("SceneGamma")
     for tx in transactions
 ), transactions
 
@@ -517,14 +523,14 @@ assert len(trace_resp["logs"]) == 3, trace_resp
 assert len(trace_resp["events"]) == 1, trace_resp
 assert trace_resp["events"][0]["event_id"] == event_id, trace_resp
 
-# 7. Sessions rollup (auto-init ok + background rollover errored & ok + end exited + manual ok & exited)
+# 7. Sessions rollup (auto-init ok + background rollover errored & ok + end exited + manual ok & exited + reinit ok & exited)
 sessions_resp = fetch_json(f"/v1/sessions?project={project_slug}")
 assert len(sessions_resp["sessions"]) == 1, sessions_resp
 sess = sessions_resp["sessions"][0]
 assert sess["release"] == "oakhaven@0.9.0-trace", sess
 assert sess["environment"] == "staging", sess
-assert sess["total"] == 6, sess
-assert sess["ok"] == 5, sess
+assert sess["total"] == 8, sess
+assert sess["ok"] == 7, sess
 assert sess["errored"] == 1, sess
 assert sess["crashed"] == 0, sess
 

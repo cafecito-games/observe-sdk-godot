@@ -35,6 +35,18 @@
 				Returns the total number of client-report outcome summaries sent to Observe to account for dropped items.
 			</description>
 		</method>
+		<method name="get_dropped_delivery_outcomes" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the cumulative number of oldest background delivery outcome notifications dropped when the bounded delivery-engine notification queue overflowed (telemetry delivery itself is unaffected).
+			</description>
+		</method>
+		<method name="get_dropped_main_thread_events" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the cumulative number of oldest pending main-thread signal notifications dropped when the bounded main-thread signal queue overflowed (telemetry delivery itself is unaffected).
+			</description>
+		</method>
 		<method name="get_evicted_spool" qualifiers="const">
 			<return type="int" />
 			<description>
@@ -116,7 +128,7 @@
 		<method name="to_dictionary" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Returns a fresh [Dictionary] containing all sixteen counter fields keyed by their snake_case names (such as [code]"accepted"[/code], [code]"sent"[/code], [code]"acknowledged"[/code], and [code]"permanent_failures"[/code]).
+				Returns a fresh [Dictionary] containing all eighteen counter fields keyed by their snake_case names (such as [code]"accepted"[/code], [code]"sent"[/code], [code]"acknowledged"[/code], [code]"permanent_failures"[/code], [code]"dropped_delivery_outcomes"[/code], and [code]"dropped_main_thread_events"[/code]).
 			</description>
 		</method>
 	</methods>

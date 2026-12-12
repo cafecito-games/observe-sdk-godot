@@ -22,27 +22,37 @@ func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:
 		printerr("[FAIL] " + msg)
 
 
+func _await_op(op: ObserveOperation) -> ObserveOperation:
+	if op != null and not op.is_done():
+		await op.completed
+	return op
+
+
 func _initialize() -> void:
-	_run_all()
-	if _failures.is_empty():
-		print("[PASS] Observe Godot API conformance suite passed (%d assertions)" % _checks)
-		quit(0)
-	else:
-		printerr("[FAIL] Observe Godot API conformance suite failed (%d/%d failures)" % [_failures.size(), _checks])
-		quit(1)
+	Engine.max_fps = 60
+	call_deferred("_run_all")
 
 
 func _run_all() -> void:
 	_test_classdb_reflection_and_no_sentry()
 	_test_value_class_construction()
 	_test_invalid_initialization_fails_closed()
-	_test_spool_directory_resolution_and_validation()
-	_test_config_precedence_and_redaction()
+	await _test_spool_directory_resolution_and_validation()
+	await _test_config_precedence_and_redaction()
 	_test_caller_mutation_isolation()
 	_test_variant_validation_failures()
-	_test_hooks_and_sampling()
-	_test_scopes_spans_feedback_sessions_and_queue()
-	_test_repeatable_shutdown()
+	await _test_hooks_and_sampling()
+	await _test_scopes_spans_feedback_sessions_and_queue()
+	await _test_async_operations_non_blocking()
+	await _test_automatic_background_signal_wakeup()
+	await _test_repeatable_shutdown()
+
+	if _failures.is_empty():
+		print("[PASS] Observe Godot API conformance suite passed (%d assertions)" % _checks)
+		quit(0)
+	else:
+		printerr("[FAIL] Observe Godot API conformance suite failed (%d/%d failures)" % [_failures.size(), _checks])
+		quit(1)
 
 
 func _test_classdb_reflection_and_no_sentry() -> void:
@@ -132,6 +142,15 @@ func _test_classdb_reflection_and_no_sentry() -> void:
 		"set_before_breadcrumb",
 	]:
 		_assert_true(ClassDB.class_has_method("ObserveSDK", method_name), "ObserveSDK has method " + method_name)
+
+	_assert_true(
+		ClassDB.class_has_method("ObserveDeliveryStats", "get_dropped_delivery_outcomes"),
+		"ObserveDeliveryStats has method get_dropped_delivery_outcomes"
+	)
+	_assert_true(
+		ClassDB.class_has_method("ObserveDeliveryStats", "get_dropped_main_thread_events"),
+		"ObserveDeliveryStats has method get_dropped_main_thread_events"
+	)
 
 	# Assert zero forbidden branded classes or Project Settings exist.
 	var forbidden_prefix := "Sen" + "try"
@@ -357,7 +376,7 @@ func _test_spool_directory_resolution_and_validation() -> void:
 	_assert_eq(user_opts.spool_directory, "user://custom_spool", "ObserveOptions.spool_directory stays untouched after user:// resolution")
 	_assert_true(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path("user://custom_spool")), "Globalized user:// custom spool directory exists")
 	_assert_eq(FileAccess.get_file_as_string(save_path), save_payload, "Dedicated user:// subdirectory leaves user:// save file untouched")
-	ObserveSDK.shutdown(0)
+	await _await_op(ObserveSDK.shutdown(0))
 
 	# 7. Empty default spool_directory resolves automatically without mutating ObserveOptions.
 	var default_opts := ObserveOptions.new()
@@ -366,7 +385,7 @@ func _test_spool_directory_resolution_and_validation() -> void:
 	_assert_eq(ObserveSDK.initialize(default_opts), ObserveSDK.ERROR_OK, "Init with empty default spool_directory succeeds")
 	_assert_eq(default_opts.spool_directory, "", "ObserveOptions.spool_directory remains empty after default resolution")
 	_assert_eq(FileAccess.get_file_as_string(save_path), save_payload, "Default spool directory leaves user:// save file untouched")
-	ObserveSDK.shutdown(0)
+	await _await_op(ObserveSDK.shutdown(0))
 
 	ObserveSDK.sdk_diagnostic.disconnect(diag_cb)
 
@@ -395,7 +414,7 @@ func _test_config_precedence_and_redaction() -> void:
 	_assert_true(not active_summary.contains("ps-secret-key-do-not-leak"), "Active redacted summary never leaks project_key")
 
 	# Explicit options override both env and Project Settings
-	ObserveSDK.shutdown(0)
+	await _await_op(ObserveSDK.shutdown(0))
 	var explicit := ObserveOptions.new()
 	explicit.environment = "from_explicit"
 	explicit.project_key = "explicit-super-secret"
@@ -407,7 +426,7 @@ func _test_config_precedence_and_redaction() -> void:
 	_assert_true(not explicit_summary.contains("explicit-super-secret"), "Explicit project_key is redacted")
 
 	# Callable init path
-	ObserveSDK.shutdown(0)
+	await _await_op(ObserveSDK.shutdown(0))
 	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
 	var test_spool := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
 	var cb_err := ObserveSDK.initialize_with_callable(func(opts: ObserveOptions) -> void:
@@ -587,7 +606,7 @@ func _test_hooks_and_sampling() -> void:
 	_assert_eq(crumb_res.get_error_code(), ObserveSDK.ERROR_FILTERED_OUT, "before_breadcrumb returning null discards breadcrumb")
 
 	# error_sample_rate = 0.0 drops all events with empty event_id
-	ObserveSDK.shutdown(0)
+	await _await_op(ObserveSDK.shutdown(0))
 	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
 	var test_spool := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
 	var zero_sample := ObserveOptions.new()
@@ -608,7 +627,7 @@ func _test_hooks_and_sampling() -> void:
 
 
 func _test_scopes_spans_feedback_sessions_and_queue() -> void:
-	ObserveSDK.shutdown(0)
+	await _await_op(ObserveSDK.shutdown(0))
 	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
 	var test_spool := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
 	var opts := ObserveOptions.new()
@@ -724,15 +743,22 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 	var delivered_cb := func(ev_id: String) -> void:
 		delivered_ids.append(ev_id)
 	ObserveSDK.delivery_succeeded.connect(delivered_cb)
-	var flush_op := ObserveSDK.flush(2000)
+	var flush_op: ObserveOperation = await _await_op(ObserveSDK.flush(2000))
 	ObserveSDK.poll_main_thread()
 	ObserveSDK.delivery_succeeded.disconnect(delivered_cb)
 	_assert_true(flush_op.is_done(), "flush() operation completes")
 	_assert_eq(flush_op.get_error_code(), ObserveSDK.ERROR_OK, "flush() returns ERROR_OK")
 	_assert_true(delivered_ids.has(fb_res.get_event_id()), "delivery_succeeded signal fires for accepted feedback")
 
-	# Bounded queue capacity enforcement (rejects new records when full without eviction)
-	ObserveSDK.shutdown(500)
+	# Bounded queue capacity enforcement (rejects new records when full without eviction or duplicate drops)
+	await _await_op(ObserveSDK.shutdown(500))
+	ObserveSDK.poll_main_thread()
+	var queue_drop_events: Array[Dictionary] = []
+	var queue_drop_cb := func(reason: int, category: int, count: int) -> void:
+		if reason == ObserveSDK.DISCARD_QUEUE_OVERFLOW and category == ObserveSDK.CATEGORY_ERROR:
+			queue_drop_events.append({"reason": reason, "category": category, "count": count})
+	ObserveSDK.telemetry_dropped.connect(queue_drop_cb)
+
 	var bounded_opts := ObserveOptions.new()
 	if not test_endpoint.is_empty():
 		bounded_opts.endpoint = test_endpoint
@@ -750,19 +776,337 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 	_assert_true(not q3.is_accepted(), "Queue slot 3 rejected when full")
 	_assert_eq(q3.get_error_code(), ObserveSDK.ERROR_QUEUE_FULL, "Queue overflow returns ERROR_QUEUE_FULL")
 	_assert_true(ObserveSDK.get_delivery_stats().get_rejected_queue_full() >= 1, "Stats record queue full rejection")
+	await _await_op(ObserveSDK.flush(2000))
+	ObserveSDK.poll_main_thread()
+	ObserveSDK.telemetry_dropped.disconnect(queue_drop_cb)
+	var total_queue_overflow_drops := 0
+	for entry in queue_drop_events:
+		total_queue_overflow_drops += int(entry["count"])
+	_assert_eq(total_queue_overflow_drops, 1, "Immediate queue-full rejection emits telemetry_dropped exactly once (no duplicate)")
 
-	# Version info, platform capabilities, delivery stats dictionary
+	# Version info, platform capabilities, delivery stats dictionary (all 18 counters)
 	var ver := ObserveSDK.get_version_info()
 	_assert_true(not ver.get_version().is_empty(), "VersionInfo.get_version is non-empty")
 	var caps := ObserveSDK.get_platform_capabilities()
 	_assert_true(caps.has("os_name") and caps.has("architecture"), "Platform capabilities dictionary populated")
-	var stats_dict := ObserveSDK.get_delivery_stats().to_dictionary()
-	_assert_true(stats_dict.has("accepted") and stats_dict.has("rejected_queue_full"), "DeliveryStats.to_dictionary populated")
+	var stats := ObserveSDK.get_delivery_stats()
+	_assert_eq(stats.get_dropped_delivery_outcomes(), 0, "DeliveryStats.get_dropped_delivery_outcomes defaults to 0")
+	_assert_eq(stats.get_dropped_main_thread_events(), 0, "DeliveryStats.get_dropped_main_thread_events defaults to 0")
+	var stats_dict := stats.to_dictionary()
+	_assert_eq(stats_dict.size(), 18, "DeliveryStats.to_dictionary contains all 18 counters")
+	_assert_true(
+		stats_dict.has("accepted")
+		and stats_dict.has("rejected_queue_full")
+		and stats_dict.has("dropped_delivery_outcomes")
+		and stats_dict.has("dropped_main_thread_events"),
+		"DeliveryStats.to_dictionary exposes notification overflow counters"
+	)
+
+
+func _test_async_operations_non_blocking() -> void:
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	var gate_release_file := OS.get_environment("OBSERVE_TEST_GATE_RELEASE_FILE")
+	var gate_arrived_file := OS.get_environment("OBSERVE_TEST_GATE_ARRIVED_FILE")
+	if test_endpoint.is_empty() or gate_release_file.is_empty() or gate_arrived_file.is_empty():
+		return
+
+	await _await_op(ObserveSDK.shutdown(500))
+	if FileAccess.file_exists(gate_release_file):
+		DirAccess.remove_absolute(gate_release_file)
+	if FileAccess.file_exists(gate_arrived_file):
+		DirAccess.remove_absolute(gate_arrived_file)
+
+	var opts := ObserveOptions.new()
+	opts.endpoint = test_endpoint
+	opts.project_id = "gated-proj"
+	opts.project_key = "gated-key-123"
+	opts.flush_interval_ms = 50
+	opts.batch_size = 1
+	opts.attempt_timeout_ms = 5000
+	opts.max_attempts = 1
+	opts.auto_session_tracking = false
+	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "Gated HTTP init succeeds")
+
+	var main_thread_id := OS.get_main_thread_id()
+	var cap1 := ObserveSDK.capture_message("gated flush event 1")
+	_assert_true(cap1.is_accepted(), "Gated flush event 1 accepted")
+
+	var flush_op := ObserveSDK.flush(5000)
+	_assert_true(flush_op != null and not flush_op.is_done(), "flush() returns pending ObserveOperation immediately")
+
+	var flush_completed_info := {"count": 0, "code": -1, "thread_id": -1}
+	flush_op.completed.connect(func(code: int, _msg: String) -> void:
+		flush_completed_info["count"] = int(flush_completed_info["count"]) + 1
+		flush_completed_info["code"] = code
+		flush_completed_info["thread_id"] = OS.get_thread_caller_id()
+	)
+
+	# Verify Godot main loop advances frames freely while HTTP is held by the gate.
+	var frames_advanced := 0
+	for _i in range(6):
+		await process_frame
+		frames_advanced += 1
+	_assert_true(frames_advanced >= 6, "Godot advanced frames while flush() awaited HTTP")
+	_assert_true(not flush_op.is_done(), "flush() remains pending while HTTP response is gated")
+
+	# Verify producer captures return accepted immediately during pending flush.
+	var cap2 := ObserveSDK.capture_message("gated flush event 2 during pending flush")
+	_assert_true(cap2.is_accepted(), "capture_message accepted without blocking during pending flush")
+
+	# Verify cancelling a pending flush ends only the wait without cancelling durable delivery.
+	var cancel_op := ObserveSDK.flush(5000)
+	_assert_true(cancel_op != null and not cancel_op.is_done(), "Second flush() is pending while gated")
+	var cancel_info := {"count": 0, "code": -1, "thread_id": -1}
+	cancel_op.completed.connect(func(code: int, _msg: String) -> void:
+		cancel_info["count"] = int(cancel_info["count"]) + 1
+		cancel_info["code"] = code
+		cancel_info["thread_id"] = OS.get_thread_caller_id()
+	)
+	cancel_op.cancel()
+	_assert_true(cancel_op.is_done(), "cancel() marks pending flush operation done immediately")
+	_assert_eq(cancel_op.get_error_code(), ObserveSDK.ERROR_CANCELLED, "cancel() sets ERROR_CANCELLED")
+	_assert_eq(int(cancel_info["count"]), 1, "cancel() emits completed signal once")
+	_assert_eq(int(cancel_info["thread_id"]), main_thread_id, "cancel() emits completed on main thread")
+	_assert_true(not flush_op.is_done(), "Cancelling one flush handle preserves other pending flushes")
+
+	# Release HTTP gate and verify flush_op completes on main thread with ERROR_OK.
+	var rel_handle := FileAccess.open(gate_release_file, FileAccess.WRITE)
+	if rel_handle != null:
+		rel_handle.store_string("go")
+		rel_handle.close()
+
+	await _await_op(flush_op)
+	_assert_true(flush_op.is_done(), "flush() completed after HTTP gate released")
+	_assert_eq(flush_op.get_error_code(), ObserveSDK.ERROR_OK, "flush() succeeded with ERROR_OK")
+	_assert_eq(int(flush_completed_info["count"]), 1, "flush() completed signal fired exactly once")
+	_assert_eq(int(flush_completed_info["thread_id"]), main_thread_id, "flush() completed signal fired on main thread")
+
+	var final_flush := await _await_op(ObserveSDK.flush(5000))
+	_assert_eq(final_flush.get_error_code(), ObserveSDK.ERROR_OK, "Follow-up flush delivers durable second event")
+	_assert_true(ObserveSDK.get_delivery_stats().get_acknowledged() >= 2, "Both events acknowledged after cancel + release")
+
+	# Now verify non-blocking shutdown(), immediate rejection, and released handle safety.
+	if FileAccess.file_exists(gate_release_file):
+		DirAccess.remove_absolute(gate_release_file)
+	if FileAccess.file_exists(gate_arrived_file):
+		DirAccess.remove_absolute(gate_arrived_file)
+
+	var cap3 := ObserveSDK.capture_message("gated shutdown event")
+	_assert_true(cap3.is_accepted(), "Event before gated shutdown accepted")
+
+	var shut_op := ObserveSDK.shutdown(5000)
+	_assert_true(shut_op != null and not shut_op.is_done(), "shutdown() returns pending ObserveOperation immediately")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_SHUTTING_DOWN, "shutdown() transitions immediately to STATE_SHUTTING_DOWN")
+	_assert_true(not ObserveSDK.is_initialized(), "SDK is no longer initialized during shutdown")
+
+	var during_shut_res := ObserveSDK.capture_message("rejected during shutdown")
+	_assert_true(not during_shut_res.is_accepted(), "Capture during pending shutdown is rejected immediately")
+	_assert_eq(during_shut_res.get_error_code(), ObserveSDK.ERROR_SHUTTING_DOWN, "Capture during pending shutdown returns ERROR_SHUTTING_DOWN")
+
+	# Dropping a second shutdown handle before completion must not crash or leak.
+	var dropped_shut_op: ObserveOperation = ObserveSDK.shutdown(5000)
+	_assert_true(dropped_shut_op != null and not dropped_shut_op.is_done(), "Second shutdown() attaches to active teardown")
+	dropped_shut_op = null
+
+	await process_frame
+	var shut_rel := FileAccess.open(gate_release_file, FileAccess.WRITE)
+	if shut_rel != null:
+		shut_rel.store_string("go")
+		shut_rel.close()
+
+	await _await_op(shut_op)
+	_assert_true(shut_op.is_done(), "shutdown() completed after HTTP gate released")
+	_assert_eq(shut_op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown() succeeded with ERROR_OK")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_STOPPED, "Lifecycle state is STATE_STOPPED after shutdown")
+
+	# Verify reinitializing ObserveSDK inside one shutdown handle's completed callback still
+	# delivers completed cleanly to a second caller awaiting the same teardown.
+	if FileAccess.file_exists(gate_release_file):
+		DirAccess.remove_absolute(gate_release_file)
+	if FileAccess.file_exists(gate_arrived_file):
+		DirAccess.remove_absolute(gate_arrived_file)
+
+	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "Re-init before dual-shutdown callback reinit test succeeds")
+	var cap4 := ObserveSDK.capture_message("gated dual shutdown event")
+	_assert_true(cap4.is_accepted(), "Event before dual gated shutdown accepted")
+
+	var shut_a := ObserveSDK.shutdown(5000)
+	var shut_b := ObserveSDK.shutdown(5000)
+	_assert_true(shut_a != null and not shut_a.is_done(), "First dual shutdown() handle is pending")
+	_assert_true(shut_b != null and not shut_b.is_done(), "Second dual shutdown() handle is pending")
+
+	var reinit_opts := ObserveOptions.new()
+	reinit_opts.endpoint = test_endpoint
+	reinit_opts.project_id = "reinit-callback-proj"
+	reinit_opts.project_key = "gated-key-123"
+	reinit_opts.flush_interval_ms = 50
+	reinit_opts.batch_size = 1
+	reinit_opts.attempt_timeout_ms = 2000
+	reinit_opts.max_attempts = 1
+	reinit_opts.auto_session_tracking = false
+
+	var shut_a_info := {"count": 0, "code": -1, "thread_id": -1, "reinit_err": -1}
+	var shut_b_info := {"count": 0, "code": -1, "thread_id": -1}
+	shut_a.completed.connect(func(code: int, _msg: String) -> void:
+		shut_a_info["count"] = int(shut_a_info["count"]) + 1
+		shut_a_info["code"] = code
+		shut_a_info["thread_id"] = OS.get_thread_caller_id()
+		shut_a_info["reinit_err"] = ObserveSDK.initialize(reinit_opts)
+	)
+	shut_b.completed.connect(func(code: int, _msg: String) -> void:
+		shut_b_info["count"] = int(shut_b_info["count"]) + 1
+		shut_b_info["code"] = code
+		shut_b_info["thread_id"] = OS.get_thread_caller_id()
+	)
+
+	await process_frame
+	var dual_rel := FileAccess.open(gate_release_file, FileAccess.WRITE)
+	if dual_rel != null:
+		dual_rel.store_string("go")
+		dual_rel.close()
+
+	var dual_deadline := Time.get_ticks_msec() + 3000
+	while (int(shut_a_info["count"]) < 1 or int(shut_b_info["count"]) < 1) and Time.get_ticks_msec() < dual_deadline:
+		await process_frame
+
+	_assert_eq(int(shut_a_info["count"]), 1, "First dual shutdown handle emitted completed once")
+	_assert_eq(int(shut_a_info["code"]), ObserveSDK.ERROR_OK, "First dual shutdown handle completed with ERROR_OK")
+	_assert_eq(int(shut_a_info["thread_id"]), main_thread_id, "First dual shutdown handle emitted on main thread")
+	_assert_eq(int(shut_a_info["reinit_err"]), ObserveSDK.ERROR_OK, "Synchronous reinit from first shutdown callback succeeded")
+	_assert_eq(int(shut_b_info["count"]), 1, "Second dual shutdown handle still emitted completed after synchronous reinit")
+	_assert_eq(int(shut_b_info["code"]), ObserveSDK.ERROR_OK, "Second dual shutdown handle completed with ERROR_OK")
+	_assert_eq(int(shut_b_info["thread_id"]), main_thread_id, "Second dual shutdown handle emitted on main thread")
+	_assert_true(ObserveSDK.is_initialized(), "SDK remains initialized after second shutdown handle completes")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_RUNNING, "Lifecycle state remains STATE_RUNNING after second shutdown handle completes")
+
+
+func _test_automatic_background_signal_wakeup() -> void:
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	if test_endpoint.is_empty():
+		return
+
+	var main_thread_id := OS.get_main_thread_id()
+
+	# 1. delivery_succeeded fires automatically on idle frames without flush/shutdown/poll_main_thread.
+	await _await_op(ObserveSDK.shutdown(500))
+	var ok_opts := ObserveOptions.new()
+	ok_opts.endpoint = test_endpoint
+	ok_opts.project_id = "auto-wakeup-ok"
+	ok_opts.project_key = "auto-wakeup-key"
+	ok_opts.flush_interval_ms = 50
+	ok_opts.batch_size = 1
+	ok_opts.attempt_timeout_ms = 2000
+	ok_opts.max_attempts = 1
+	ok_opts.auto_session_tracking = false
+	_assert_eq(ObserveSDK.initialize(ok_opts), ObserveSDK.ERROR_OK, "Auto-wakeup OK init succeeds")
+
+	var ok_signal_state := {"ids": [], "thread_id": -1}
+	var ok_cb := func(ev_id: String) -> void:
+		ok_signal_state["ids"].append(ev_id)
+		ok_signal_state["thread_id"] = OS.get_thread_caller_id()
+	ObserveSDK.delivery_succeeded.connect(ok_cb)
+
+	var ok_res := ObserveSDK.capture_message("automatic background delivery succeeded")
+	_assert_true(ok_res.is_accepted(), "Auto-wakeup OK event accepted")
+	var target_ok_id := ok_res.get_event_id()
+
+	var ok_deadline := Time.get_ticks_msec() + 3000
+	while not ok_signal_state["ids"].has(target_ok_id) and Time.get_ticks_msec() < ok_deadline:
+		await process_frame
+	ObserveSDK.delivery_succeeded.disconnect(ok_cb)
+
+	_assert_true(
+		ok_signal_state["ids"].has(target_ok_id),
+		"delivery_succeeded fired automatically on idle frames without flush or poll_main_thread"
+	)
+	_assert_eq(
+		int(ok_signal_state["thread_id"]),
+		main_thread_id,
+		"delivery_succeeded fired on Godot main thread"
+	)
+
+	# 2. delivery_failed AND telemetry_dropped fire automatically on idle frames for HTTP 400
+	#    without flush/shutdown/poll.
+	await _await_op(ObserveSDK.shutdown(500))
+	ObserveSDK.poll_main_thread()
+	var fail_opts := ObserveOptions.new()
+	fail_opts.endpoint = test_endpoint
+	fail_opts.project_id = "fail400-proj"
+	fail_opts.project_key = "auto-wakeup-key"
+	fail_opts.flush_interval_ms = 50
+	fail_opts.batch_size = 1
+	fail_opts.attempt_timeout_ms = 2000
+	fail_opts.max_attempts = 1
+	fail_opts.auto_session_tracking = false
+	_assert_eq(ObserveSDK.initialize(fail_opts), ObserveSDK.ERROR_OK, "Auto-wakeup HTTP 400 init succeeds")
+
+	var fail_signal_state := {"id": "", "code": -1, "message": "", "thread_id": -1}
+	var fail_cb := func(ev_id: String, code: int, msg: String) -> void:
+		if ev_id == fail_signal_state.get("expected_id", ""):
+			fail_signal_state["id"] = ev_id
+			fail_signal_state["code"] = code
+			fail_signal_state["message"] = msg
+			fail_signal_state["thread_id"] = OS.get_thread_caller_id()
+	ObserveSDK.delivery_failed.connect(fail_cb)
+
+	var fail_drop_state := {"events": [], "thread_id": -1}
+	var fail_drop_cb := func(reason: int, category: int, count: int) -> void:
+		if reason == ObserveSDK.DISCARD_PERMANENT_HTTP_ERROR and category == ObserveSDK.CATEGORY_ERROR:
+			fail_drop_state["events"].append({"reason": reason, "category": category, "count": count})
+			fail_drop_state["thread_id"] = OS.get_thread_caller_id()
+	ObserveSDK.telemetry_dropped.connect(fail_drop_cb)
+
+	var fail_res := ObserveSDK.capture_message("automatic background delivery failed")
+	_assert_true(fail_res.is_accepted(), "Auto-wakeup HTTP 400 event accepted")
+	var target_fail_id := fail_res.get_event_id()
+	fail_signal_state["expected_id"] = target_fail_id
+
+	var fail_deadline := Time.get_ticks_msec() + 3000
+	while (fail_signal_state["id"] != target_fail_id or fail_drop_state["events"].is_empty()) and Time.get_ticks_msec() < fail_deadline:
+		await process_frame
+	# Pump one more frame to confirm no duplicate telemetry_dropped arrives.
+	await process_frame
+	ObserveSDK.delivery_failed.disconnect(fail_cb)
+	ObserveSDK.telemetry_dropped.disconnect(fail_drop_cb)
+
+	_assert_eq(
+		str(fail_signal_state["id"]),
+		target_fail_id,
+		"delivery_failed fired automatically on idle frames without flush or poll_main_thread"
+	)
+	_assert_eq(
+		int(fail_signal_state["code"]),
+		ObserveSDK.ERROR_PERMANENT_FAILURE,
+		"delivery_failed reported ERROR_PERMANENT_FAILURE for HTTP 400"
+	)
+	_assert_eq(
+		int(fail_signal_state["thread_id"]),
+		main_thread_id,
+		"delivery_failed fired on Godot main thread"
+	)
+	var http400_drop_total := 0
+	for drop_entry in fail_drop_state["events"]:
+		http400_drop_total += int(drop_entry["count"])
+	_assert_eq(
+		fail_drop_state["events"].size(),
+		1,
+		"HTTP 400 emitted telemetry_dropped(DISCARD_PERMANENT_HTTP_ERROR, CATEGORY_ERROR) exactly once"
+	)
+	_assert_eq(
+		http400_drop_total,
+		1,
+		"HTTP 400 telemetry_dropped reported count=1"
+	)
+	_assert_eq(
+		int(fail_drop_state["thread_id"]),
+		main_thread_id,
+		"HTTP 400 telemetry_dropped fired on Godot main thread"
+	)
 
 
 func _test_repeatable_shutdown() -> void:
 	for i in range(3):
-		var op := ObserveSDK.shutdown(500)
+		var op: ObserveOperation = await _await_op(ObserveSDK.shutdown(500))
 		_assert_true(op.is_done(), "shutdown #%d completes" % i)
 		_assert_eq(op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown #%d returns ERROR_OK" % i)
 	_assert_true(not ObserveSDK.is_initialized(), "SDK is not initialized after shutdown")

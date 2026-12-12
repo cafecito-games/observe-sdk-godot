@@ -5,8 +5,9 @@ extends SceneTree
 
 enum Phase {
 	COLLECTING = 0,
-	POST_SHUTDOWN_WAIT = 1,
-	DONE = 2,
+	SHUTTING_DOWN = 1,
+	POST_SHUTDOWN_WAIT = 2,
+	DONE = 3,
 }
 
 var _phase: Phase = Phase.COLLECTING
@@ -252,27 +253,8 @@ func _process(_delta: float) -> bool:
 				"Headless/offline run emits zero render/network auto metrics"
 			)
 
-			var flush_op := ObserveSDK.flush(10000)
-			_assert_true(
-				flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
-				"ObserveSDK.flush succeeded"
-			)
-
-			var shut_op := ObserveSDK.shutdown(10000)
-			_assert_true(
-				shut_op != null and shut_op.is_done() and shut_op.get_error_code() == ObserveSDK.ERROR_OK,
-				"ObserveSDK.shutdown succeeded"
-			)
-			_assert_true(not ObserveSDK.is_initialized(), "ObserveSDK is no longer initialized after shutdown")
-
-			_count_at_shutdown = _captured_metrics.size()
-			_accepted_at_shutdown = ObserveSDK.get_delivery_stats().get_accepted()
-
-			var post_stop_res := ObserveSDK.increment("game.manual.after_stop")
-			_assert_true(not post_stop_res.is_accepted(), "Manual metric after shutdown is rejected")
-
-			_phase = Phase.POST_SHUTDOWN_WAIT
-			_phase_start_usec = Time.get_ticks_usec()
+			_phase = Phase.SHUTTING_DOWN
+			_flush_and_shutdown_async()
 
 	elif _phase == Phase.POST_SHUTDOWN_WAIT:
 		if elapsed_sec >= 1.5:
@@ -290,6 +272,34 @@ func _process(_delta: float) -> bool:
 			return true
 
 	return false
+
+
+func _flush_and_shutdown_async() -> void:
+	var flush_op := ObserveSDK.flush(10000)
+	if flush_op != null and not flush_op.is_done():
+		await flush_op.completed
+	_assert_true(
+		flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"ObserveSDK.flush succeeded"
+	)
+
+	var shut_op := ObserveSDK.shutdown(10000)
+	if shut_op != null and not shut_op.is_done():
+		await shut_op.completed
+	_assert_true(
+		shut_op != null and shut_op.is_done() and shut_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"ObserveSDK.shutdown succeeded"
+	)
+	_assert_true(not ObserveSDK.is_initialized(), "ObserveSDK is no longer initialized after shutdown")
+
+	_count_at_shutdown = _captured_metrics.size()
+	_accepted_at_shutdown = ObserveSDK.get_delivery_stats().get_accepted()
+
+	var post_stop_res := ObserveSDK.increment("game.manual.after_stop")
+	_assert_true(not post_stop_res.is_accepted(), "Manual metric after shutdown is rejected")
+
+	_phase = Phase.POST_SHUTDOWN_WAIT
+	_phase_start_usec = Time.get_ticks_usec()
 
 
 func _write_summary_and_exit() -> void:

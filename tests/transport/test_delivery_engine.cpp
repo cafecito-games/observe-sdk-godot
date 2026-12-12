@@ -3247,6 +3247,1535 @@ TEST_CASE("Split batch publishes first-half completion before second-half HTTP f
 	REQUIRE(engine.shutdown(2000U).ok());
 }
 
+TEST_CASE("async flush supports immediate completion, reentrant callback outside locks, "
+		  "overlapping waiters, cancellation, and shutdown") {
+	// 1. Immediate completion across NotStarted, Disabled, idle Running, prior failure, and
+	// Stopped.
+	{
+		ScopedTempDir tmp("observe_async_flush_immediate");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+
+		std::atomic<int> unexpected_callbacks{0};
+		const auto forbidden_cb = [&](FlushResult) {
+			unexpected_callbacks.fetch_add(1, std::memory_order_relaxed);
+		};
+
+		// NotStarted -> immediate NotInitialized, no callback.
+		const AsyncFlushHandle not_started = engine.register_async_flush(forbidden_cb);
+		CHECK(not_started.completed_immediately);
+		CHECK(not_started.waiter_id == 0U);
+		CHECK(!not_started.immediate_result.completed);
+		CHECK(not_started.immediate_result.status.code == ErrorCode::NotInitialized);
+
+		REQUIRE(engine.start().ok());
+
+		// Idle Running -> immediate Ok, no callback.
+		const AsyncFlushHandle idle = engine.register_async_flush(forbidden_cb);
+		CHECK(idle.completed_immediately);
+		CHECK(idle.waiter_id == 0U);
+		CHECK(idle.immediate_result.completed);
+		CHECK(idle.immediate_result.status.ok());
+		CHECK(idle.immediate_result.permanent_failures_in_watermark == 0U);
+
+		// Completed prior failure before async flush -> immediate PermanentFailure, advances
+		// watermark so the next immediate async flush succeeds with Ok.
+		fake_http->enqueue_response(make_http_status(400, {}, "bad event"));
+		fake_http->enqueue_response(make_http_status(200)); // client report if triggered
+		REQUIRE(engine.enqueue_event(make_event("a1000000000000000000000000000001", "fail first"))
+					.accepted());
+		REQUIRE(fake_http->wait_for_request_count(1U));
+		// Wait until record 1 is fully processed (in_flight == 0 and pending == 0).
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while ((engine.pending_count() > 0U || engine.in_flight_count() > 0U ||
+				engine.stats().permanent_failures == 0U) &&
+			   std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		// Clear pending discards so immediate flush does not wait on a client report.
+		(void)engine.stats_tracker().take_client_report(1767225600.0);
+
+		const AsyncFlushHandle after_fail = engine.register_async_flush(forbidden_cb);
+		CHECK(after_fail.completed_immediately);
+		CHECK(after_fail.waiter_id == 0U);
+		CHECK(after_fail.immediate_result.completed);
+		CHECK(after_fail.immediate_result.status.code == ErrorCode::PermanentFailure);
+		CHECK(after_fail.immediate_result.permanent_failures_in_watermark == 1U);
+
+		const AsyncFlushHandle after_advance = engine.register_async_flush(forbidden_cb);
+		CHECK(after_advance.completed_immediately);
+		CHECK(after_advance.immediate_result.completed);
+		CHECK(after_advance.immediate_result.status.ok());
+		CHECK(after_advance.immediate_result.permanent_failures_in_watermark == 0U);
+
+		REQUIRE(engine.shutdown(2000U).ok());
+
+		// Stopped -> immediate NotInitialized, no callback.
+		const AsyncFlushHandle stopped = engine.register_async_flush(forbidden_cb);
+		CHECK(stopped.completed_immediately);
+		CHECK(stopped.waiter_id == 0U);
+		CHECK(!stopped.immediate_result.completed);
+		CHECK(stopped.immediate_result.status.code == ErrorCode::NotInitialized);
+		CHECK(unexpected_callbacks.load(std::memory_order_relaxed) == 0);
+
+		// Disabled -> immediate Ok, no callback.
+		ObserveConfig disabled_cfg = make_test_config(tmp.path);
+		disabled_cfg.enabled = false;
+		DeliveryEngine disabled_engine(disabled_cfg, fake_http, make_fast_hooks());
+		REQUIRE(disabled_engine.start().ok());
+		const AsyncFlushHandle disabled_flush = disabled_engine.register_async_flush(forbidden_cb);
+		CHECK(disabled_flush.completed_immediately);
+		CHECK(disabled_flush.waiter_id == 0U);
+		CHECK(disabled_flush.immediate_result.completed);
+		CHECK(disabled_flush.immediate_result.status.ok());
+		CHECK(unexpected_callbacks.load(std::memory_order_relaxed) == 0);
+	}
+
+	// 2. Blocked HTTP pending registration + async callback invoked outside locks (reenters
+	//    engine.stats() and engine.enqueue_event() without deadlocking).
+	{
+		ScopedTempDir tmp("observe_async_flush_reentrant");
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool first_entered = false;
+		bool release_first = false;
+
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &req, const std::atomic<bool> &, std::size_t) -> HttpResponse {
+				if (body_as_string(req.body).find("a2000000000000000000000000000001") !=
+					std::string::npos) {
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					first_entered = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lock, [&]() { return release_first; });
+				}
+				return make_http_status(200);
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+
+		REQUIRE(engine.enqueue_event(make_event("a2000000000000000000000000000001", "blocked"))
+					.accepted());
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(
+				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return first_entered; }));
+		}
+
+		std::mutex cb_mutex;
+		std::condition_variable cb_cv;
+		bool cb_called = false;
+		FlushResult cb_result;
+		bool reentrant_enqueue_ok = false;
+		uint64_t reentrant_stats_acked = 0U;
+		bool reentrant_is_running = false;
+
+		const AsyncFlushHandle handle = engine.register_async_flush([&](FlushResult result) {
+			// Reenter DeliveryEngine public APIs from inside the callback.
+			reentrant_stats_acked = engine.stats().acknowledged;
+			reentrant_is_running = engine.is_running();
+			reentrant_enqueue_ok = engine
+									   .enqueue_event(make_event("a2000000000000000000000000000002",
+																 "reentrant event"))
+									   .accepted();
+			{
+				std::lock_guard<std::mutex> lock(cb_mutex);
+				cb_result = std::move(result);
+				cb_called = true;
+			}
+			cb_cv.notify_all();
+		});
+		CHECK(!handle.completed_immediately);
+		CHECK(handle.waiter_id > 0U);
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mutex);
+			release_first = true;
+		}
+		gate_cv.notify_all();
+
+		{
+			std::unique_lock<std::mutex> lock(cb_mutex);
+			REQUIRE(cb_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return cb_called; }));
+		}
+		CHECK(cb_result.completed);
+		CHECK(cb_result.status.ok());
+		CHECK(cb_result.watermark == 1U);
+		CHECK(cb_result.permanent_failures_in_watermark == 0U);
+		CHECK(reentrant_stats_acked == 1U);
+		CHECK(reentrant_is_running);
+		CHECK(reentrant_enqueue_ok);
+
+		// Verify the event enqueued inside the callback also delivers cleanly.
+		const FlushResult final_flush = engine.flush(2000U);
+		CHECK(final_flush.completed);
+		CHECK(final_flush.status.ok());
+		CHECK(engine.stats().acknowledged == 2U);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+
+	// 3. Concurrent overlapping async flush waiters isolate failure counts accurately.
+	{
+		ScopedTempDir tmp("observe_async_flush_overlapping");
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool seq1_entered = false;
+		bool release_seq1 = false;
+
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &req, const std::atomic<bool> &, std::size_t) -> HttpResponse {
+				const std::string body = body_as_string(req.body);
+				if (body.find("a3000000000000000000000000000001") != std::string::npos) {
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					seq1_entered = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lock, [&]() { return release_seq1; });
+					return make_http_status(400, {}, "seq1 permanent");
+				}
+				if (body.find("a3000000000000000000000000000003") != std::string::npos) {
+					return make_http_status(400, {}, "seq3 permanent");
+				}
+				return make_http_status(200);
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+
+		REQUIRE(engine.enqueue_event(make_event("a3000000000000000000000000000001", "seq1"))
+					.accepted());
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(
+				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return seq1_entered; }));
+		}
+
+		std::mutex cb_mutex;
+		std::condition_variable cb_cv;
+		int completed_count = 0;
+		FlushResult result_a;
+		FlushResult result_b;
+		FlushResult result_c;
+
+		const AsyncFlushHandle handle_a = engine.register_async_flush([&](FlushResult res) {
+			std::lock_guard<std::mutex> lock(cb_mutex);
+			result_a = std::move(res);
+			++completed_count;
+			cb_cv.notify_all();
+		});
+		REQUIRE(engine.enqueue_event(make_event("a3000000000000000000000000000002", "seq2"))
+					.accepted());
+		const AsyncFlushHandle handle_b = engine.register_async_flush([&](FlushResult res) {
+			std::lock_guard<std::mutex> lock(cb_mutex);
+			result_b = std::move(res);
+			++completed_count;
+			cb_cv.notify_all();
+		});
+		REQUIRE(engine.enqueue_event(make_event("a3000000000000000000000000000003", "seq3"))
+					.accepted());
+		const AsyncFlushHandle handle_c = engine.register_async_flush([&](FlushResult res) {
+			std::lock_guard<std::mutex> lock(cb_mutex);
+			result_c = std::move(res);
+			++completed_count;
+			cb_cv.notify_all();
+		});
+
+		REQUIRE(!handle_a.completed_immediately);
+		REQUIRE(!handle_b.completed_immediately);
+		REQUIRE(!handle_c.completed_immediately);
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mutex);
+			release_seq1 = true;
+		}
+		gate_cv.notify_all();
+
+		{
+			std::unique_lock<std::mutex> lock(cb_mutex);
+			REQUIRE(cb_cv.wait_for(lock, std::chrono::seconds(2),
+								   [&]() { return completed_count == 3; }));
+		}
+
+		CHECK(result_a.completed);
+		CHECK(result_a.watermark == 1U);
+		CHECK(result_a.status.code == ErrorCode::PermanentFailure);
+		CHECK(result_a.permanent_failures_in_watermark == 1U);
+
+		CHECK(result_b.completed);
+		CHECK(result_b.watermark == 2U);
+		CHECK(result_b.status.code == ErrorCode::PermanentFailure);
+		CHECK(result_b.permanent_failures_in_watermark == 1U);
+
+		CHECK(result_c.completed);
+		CHECK(result_c.watermark == 3U);
+		CHECK(result_c.status.code == ErrorCode::PermanentFailure);
+		CHECK(result_c.permanent_failures_in_watermark == 2U);
+
+		// Subsequent flush after all 3 completed sees 0 failures.
+		const FlushResult clean = engine.flush(2000U);
+		CHECK(clean.completed);
+		CHECK(clean.status.ok());
+		CHECK(clean.permanent_failures_in_watermark == 0U);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+
+	// 4. cancel_async_flush does not advance shared watermarks, delete work, or invoke callback.
+	{
+		ScopedTempDir tmp("observe_async_flush_cancel");
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool seq2_entered = false;
+		bool release_seq2 = false;
+
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &req, const std::atomic<bool> &, std::size_t) -> HttpResponse {
+				const std::string body = body_as_string(req.body);
+				if (body.find("a4000000000000000000000000000001") != std::string::npos) {
+					return make_http_status(400, {}, "seq1 fails");
+				}
+				if (body.find("a4000000000000000000000000000002") != std::string::npos) {
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					seq2_entered = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lock, [&]() { return release_seq2; });
+				}
+				return make_http_status(200);
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+
+		REQUIRE(engine.enqueue_event(make_event("a4000000000000000000000000000001", "seq1"))
+					.accepted());
+		REQUIRE(engine.enqueue_event(make_event("a4000000000000000000000000000002", "seq2"))
+					.accepted());
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(
+				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return seq2_entered; }));
+		}
+
+		std::atomic<int> cancelled_cb_calls{0};
+		const AsyncFlushHandle handle = engine.register_async_flush(
+			[&](FlushResult) { cancelled_cb_calls.fetch_add(1, std::memory_order_relaxed); });
+		REQUIRE(!handle.completed_immediately);
+		REQUIRE(handle.waiter_id > 0U);
+
+		CHECK(!engine.cancel_async_flush(0U));
+		CHECK(engine.cancel_async_flush(handle.waiter_id));
+		CHECK(!engine.cancel_async_flush(handle.waiter_id));
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mutex);
+			release_seq2 = true;
+		}
+		gate_cv.notify_all();
+
+		// Next flush must still see seq1's permanent failure (watermark was not advanced) and
+		// seq2 must still have been delivered.
+		const FlushResult after_cancel = engine.flush(2000U);
+		CHECK(after_cancel.completed);
+		CHECK(after_cancel.status.code == ErrorCode::PermanentFailure);
+		CHECK(after_cancel.permanent_failures_in_watermark == 1U);
+		CHECK(engine.stats().acknowledged == 1U);
+		CHECK(cancelled_cb_calls.load(std::memory_order_relaxed) == 0);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+
+	// 5. shutdown() completes pending async waiters before returning with ShuttingDown,
+	//    PermanentFailure, or Ok depending on watermark completion state.
+	{
+		// 5a. ShuttingDown when blocked HTTP is cancelled by shutdown(0).
+		{
+			ScopedTempDir tmp("observe_async_flush_shutdown_cancel");
+			std::mutex gate_mutex;
+			std::condition_variable gate_cv;
+			bool entered = false;
+
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+				[&](const HttpRequest &, const std::atomic<bool> &cancel_flag,
+					std::size_t) -> HttpResponse {
+					{
+						std::lock_guard<std::mutex> lock(gate_mutex);
+						entered = true;
+					}
+					gate_cv.notify_all();
+					while (!cancel_flag.load(std::memory_order_acquire)) {
+						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+					}
+					HttpResponse resp;
+					resp.cancelled = true;
+					return resp;
+				});
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			DeliveryEngine engine(config, fake_http, make_fast_hooks());
+			REQUIRE(engine.start().ok());
+
+			REQUIRE(engine.enqueue_event(make_event("a5000000000000000000000000000001", "stuck"))
+						.accepted());
+			{
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return entered; }));
+			}
+
+			bool cb_called = false;
+			FlushResult cb_result;
+			const AsyncFlushHandle handle = engine.register_async_flush([&](FlushResult res) {
+				cb_called = true;
+				cb_result = std::move(res);
+			});
+			REQUIRE(!handle.completed_immediately);
+
+			REQUIRE(engine.shutdown(0U).ok());
+			// Callback MUST have run before shutdown() returned.
+			CHECK(cb_called);
+			CHECK(!cb_result.completed);
+			CHECK(cb_result.status.code == ErrorCode::ShuttingDown);
+			CHECK(cb_result.permanent_failures_in_watermark == 0U);
+		}
+
+		// 5b. PermanentFailure when earlier record in window permanently failed before shutdown(0).
+		{
+			ScopedTempDir tmp("observe_async_flush_shutdown_perm");
+			std::mutex gate_mutex;
+			std::condition_variable gate_cv;
+			bool seq2_entered = false;
+
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+				[&](const HttpRequest &req, const std::atomic<bool> &cancel_flag,
+					std::size_t) -> HttpResponse {
+					if (body_as_string(req.body).find("a5100000000000000000000000000001") !=
+						std::string::npos) {
+						return make_http_status(400, {}, "bad");
+					}
+					{
+						std::lock_guard<std::mutex> lock(gate_mutex);
+						seq2_entered = true;
+					}
+					gate_cv.notify_all();
+					while (!cancel_flag.load(std::memory_order_acquire)) {
+						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+					}
+					HttpResponse resp;
+					resp.cancelled = true;
+					return resp;
+				});
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			DeliveryEngine engine(config, fake_http, make_fast_hooks());
+			REQUIRE(engine.start().ok());
+
+			REQUIRE(engine.enqueue_event(make_event("a5100000000000000000000000000001", "perm"))
+						.accepted());
+			REQUIRE(engine.enqueue_event(make_event("a5100000000000000000000000000002", "stuck"))
+						.accepted());
+			{
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2),
+										 [&]() { return seq2_entered; }));
+			}
+
+			bool cb_called = false;
+			FlushResult cb_result;
+			const AsyncFlushHandle handle = engine.register_async_flush([&](FlushResult res) {
+				cb_called = true;
+				cb_result = std::move(res);
+			});
+			REQUIRE(!handle.completed_immediately);
+
+			REQUIRE(engine.shutdown(0U).ok());
+			CHECK(cb_called);
+			CHECK(!cb_result.completed);
+			CHECK(cb_result.status.code == ErrorCode::PermanentFailure);
+			CHECK(cb_result.permanent_failures_in_watermark == 1U);
+		}
+
+		// 5c. Ok when work completes cleanly during graceful shutdown(timeout_ms).
+		{
+			ScopedTempDir tmp("observe_async_flush_shutdown_ok");
+			std::mutex gate_mutex;
+			std::condition_variable gate_cv;
+			bool entered = false;
+			bool release = false;
+
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+				[&](const HttpRequest &, const std::atomic<bool> &, std::size_t) -> HttpResponse {
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					entered = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lock, [&]() { return release; });
+					return make_http_status(200);
+				});
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			DeliveryEngine engine(config, fake_http, make_fast_hooks());
+			REQUIRE(engine.start().ok());
+
+			REQUIRE(engine.enqueue_event(make_event("a5200000000000000000000000000001", "finish"))
+						.accepted());
+			{
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return entered; }));
+			}
+
+			std::atomic<bool> cb_called{false};
+			std::mutex cb_mutex;
+			FlushResult cb_result;
+			const AsyncFlushHandle handle = engine.register_async_flush([&](FlushResult res) {
+				{
+					std::lock_guard<std::mutex> lock(cb_mutex);
+					cb_result = std::move(res);
+				}
+				cb_called.store(true, std::memory_order_release);
+			});
+			REQUIRE(!handle.completed_immediately);
+
+			std::thread unblocker([&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				{
+					std::lock_guard<std::mutex> lock(gate_mutex);
+					release = true;
+				}
+				gate_cv.notify_all();
+			});
+
+			REQUIRE(engine.shutdown(5000U).ok());
+			unblocker.join();
+			CHECK(cb_called.load(std::memory_order_acquire));
+			std::lock_guard<std::mutex> lock(cb_mutex);
+			CHECK(cb_result.completed);
+			CHECK(cb_result.status.ok());
+			CHECK(cb_result.permanent_failures_in_watermark == 0U);
+		}
+	}
+}
+
+TEST_CASE("outcomes wakeup callback fires outside locks and outcomes carry accurate drop and "
+		  "diagnostic metadata") {
+	// 1. Wakeup callback reenters drain_outcomes_with_overflow() and stats() without deadlocking
+	//    across worker outcomes, synchronous QueueFull/ShuttingDown rejections, and shutdown clears
+	//    the callback so no stale wakeup fires after shutdown.
+	{
+		ScopedTempDir tmp("observe_wakeup_reentrant");
+		std::mutex gate_mutex;
+		std::condition_variable gate_cv;
+		bool seq1_entered = false;
+		bool release_seq1 = false;
+
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+			[&](const HttpRequest &req, const std::atomic<bool> &, std::size_t) -> HttpResponse {
+				if (body_as_string(req.body).find("b1000000000000000000000000000001") !=
+					std::string::npos) {
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					seq1_entered = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lock, [&]() { return release_seq1; });
+				}
+				return make_http_status(200);
+			});
+
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 1U;
+		config.max_queue_capacity = 2U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+
+		std::mutex collected_mutex;
+		std::vector<DeliveryOutcome> collected;
+		std::atomic<int> wakeup_calls{0};
+		engine.set_outcomes_available_callback([&]() {
+			wakeup_calls.fetch_add(1, std::memory_order_relaxed);
+			// Reenter engine locks from inside the wakeup callback (both producer and worker
+			// paths).
+			(void)engine.stats();
+			(void)engine.pending_count();
+			(void)engine.is_running();
+			DrainedOutcomes drained = engine.drain_outcomes_with_overflow();
+			std::lock_guard<std::mutex> lock(collected_mutex);
+			for (DeliveryOutcome &item : drained.outcomes) {
+				collected.push_back(std::move(item));
+			}
+		});
+
+		REQUIRE(engine.start().ok());
+		REQUIRE(engine.enqueue_event(make_event("b1000000000000000000000000000001", "in-flight"))
+					.accepted());
+		{
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			REQUIRE(
+				gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return seq1_entered; }));
+		}
+		// Fill the second slot while first is in-flight.
+		REQUIRE(engine.enqueue_event(make_event("b1000000000000000000000000000002", "pending"))
+					.accepted());
+
+		// Third enqueue triggers synchronous QueueFull rejection; wakeup fires outside mutex_.
+		LogRecord overflow_log;
+		overflow_log.timestamp_seconds = 1767225600.0;
+		overflow_log.level = SeverityLevel::Info;
+		overflow_log.body = "queue full log";
+		const EnqueueResult full_res = engine.enqueue_log(overflow_log);
+		CHECK(!full_res.accepted());
+		CHECK(full_res.status.code == ErrorCode::QueueFull);
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mutex);
+			release_seq1 = true;
+		}
+		gate_cv.notify_all();
+
+		const FlushResult flush_res = engine.flush(2000U);
+		CHECK(flush_res.completed);
+		CHECK(flush_res.status.ok());
+
+		bool saw_queue_full_drop = false;
+		int acked_count = 0;
+		{
+			std::lock_guard<std::mutex> lock(collected_mutex);
+			for (const DeliveryOutcome &outcome : collected) {
+				if (outcome.kind == DeliveryOutcome::Kind::Acknowledged) {
+					++acked_count;
+					CHECK(!outcome.synchronous_rejection);
+				} else if (outcome.kind == DeliveryOutcome::Kind::Dropped &&
+						   outcome.error_code == ErrorCode::QueueFull) {
+					saw_queue_full_drop = true;
+					CHECK(outcome.synchronous_rejection);
+					CHECK(outcome.discard_reason == DiscardReason::QueueOverflow);
+					REQUIRE(outcome.dropped_categories.size() == 1U);
+					CHECK(outcome.dropped_categories[0].category == TelemetryCategory::LogItem);
+					CHECK(outcome.dropped_categories[0].quantity == 1U);
+				}
+			}
+		}
+		CHECK(saw_queue_full_drop);
+		CHECK(acked_count == 2);
+		CHECK(wakeup_calls.load(std::memory_order_relaxed) >= 3);
+
+		REQUIRE(engine.shutdown(2000U).ok());
+		const int wakeups_at_shutdown = wakeup_calls.load(std::memory_order_relaxed);
+
+		// Post-shutdown enqueue emits ShuttingDown Dropped with synchronous_rejection == true,
+		// and does NOT invoke the cleared wakeup callback.
+		const EnqueueResult post_shutdown =
+			engine.enqueue_event(make_event("b1000000000000000000000000000003", "after stop"));
+		CHECK(post_shutdown.status.code == ErrorCode::ShuttingDown);
+		CHECK(wakeup_calls.load(std::memory_order_relaxed) == wakeups_at_shutdown);
+
+		const std::vector<DeliveryOutcome> after_stop = engine.drain_outcomes();
+		REQUIRE(after_stop.size() == 1U);
+		CHECK(after_stop[0].kind == DeliveryOutcome::Kind::Dropped);
+		CHECK(after_stop[0].error_code == ErrorCode::ShuttingDown);
+		CHECK(after_stop[0].synchronous_rejection);
+	}
+
+	// 2. Multi-category spool cap rejection emits both PermanentFailure and Dropped with exact
+	//    SpoolOverflow discard_reason and per-category quantities.
+	{
+		ScopedTempDir tmp("observe_multicat_cap_reject");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		ObserveConfig config = make_test_config(tmp.path);
+		config.batch_size = 10U;
+		config.flush_interval_ms = 60000U;
+		config.max_spool_bytes = 256U; // Smaller than the multi-category batch envelope.
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+
+		REQUIRE(engine.enqueue_event(make_event("b2000000000000000000000000000001", "err1"))
+					.accepted());
+		REQUIRE(engine.enqueue_event(make_event("b2000000000000000000000000000002", "err2"))
+					.accepted());
+		for (int idx = 0; idx < 3; ++idx) {
+			LogRecord log;
+			log.timestamp_seconds = 1767225600.0;
+			log.level = SeverityLevel::Info;
+			log.body = "log item " + std::to_string(idx);
+			REQUIRE(engine.enqueue_log(log).accepted());
+		}
+		MetricRecord metric;
+		metric.timestamp_seconds = 1767225600.0;
+		metric.name = "frame.ms";
+		metric.kind = MetricKind::Gauge;
+		metric.value = 16.5;
+		REQUIRE(engine.enqueue_metric(metric).accepted());
+
+		const FlushResult flush_res = engine.flush(2000U);
+		CHECK(flush_res.completed);
+		CHECK(flush_res.status.code == ErrorCode::PermanentFailure);
+		CHECK(flush_res.permanent_failures_in_watermark == 6U);
+
+		bool saw_perm = false;
+		bool saw_dropped = false;
+		for (const DeliveryOutcome &outcome : engine.drain_outcomes()) {
+			if (outcome.kind == DeliveryOutcome::Kind::PermanentFailure &&
+				outcome.error_code == ErrorCode::SizeLimitExceeded) {
+				saw_perm = true;
+				CHECK(outcome.event_ids.size() == 2U);
+			}
+			if (outcome.kind == DeliveryOutcome::Kind::Dropped &&
+				outcome.error_code == ErrorCode::SizeLimitExceeded) {
+				saw_dropped = true;
+				CHECK(!outcome.synchronous_rejection);
+				CHECK(outcome.discard_reason == DiscardReason::SpoolOverflow);
+				uint64_t err_qty = 0U;
+				uint64_t log_qty = 0U;
+				uint64_t metric_qty = 0U;
+				for (const CategoryCount &cat : outcome.dropped_categories) {
+					if (cat.category == TelemetryCategory::Error) {
+						err_qty += cat.quantity;
+					} else if (cat.category == TelemetryCategory::LogItem) {
+						log_qty += cat.quantity;
+					} else if (cat.category == TelemetryCategory::MetricBucket) {
+						metric_qty += cat.quantity;
+					}
+				}
+				CHECK(err_qty == 2U);
+				CHECK(log_qty == 3U);
+				CHECK(metric_qty == 1U);
+			}
+		}
+		CHECK(saw_perm);
+		CHECK(saw_dropped);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+
+	// 3. Spool eviction on multi-category batch carries SpoolOverflow and exact categories, and
+	//    startup reconcile eviction invokes wakeup callback outside engine locks.
+	{
+		ScopedTempDir tmp("observe_multicat_spool_evict");
+		// Compute exact size of a multi-category Standard batch envelope.
+		TelemetryBatch std_batch;
+		std_batch.sent_at_seconds = 1767225600.0;
+		std_batch.priority = PriorityClass::Standard;
+		std_batch.events.push_back(make_event("b3000000000000000000000000000001",
+											  std::string(300, 's'), SeverityLevel::Info));
+		LogRecord std_log;
+		std_log.timestamp_seconds = 1767225600.0;
+		std_log.level = SeverityLevel::Info;
+		std_log.body = "evicted log";
+		std_batch.logs.push_back(std_log);
+		EncodeOptions enc_opts;
+		enc_opts.sdk_name = std::string(get_sdk_name());
+		enc_opts.sdk_version = std::string(get_sdk_version());
+		auto [enc_status, std_encoded] = encode_batch(std_batch, enc_opts);
+		REQUIRE(enc_status.ok());
+
+		const std::vector<uint8_t> crash_bytes = make_encoded_event_bytes(
+			"b3000000000000000000000000000002", std::string(300, 'c'), PriorityClass::Crash);
+		const std::size_t one_slot_cap =
+			std::max(std_encoded.bytes.size(), crash_bytes.size()) + 64U;
+
+		// Pre-populate spool with the multi-category Standard entry and the higher-priority Crash
+		// entry under a generous cap, then start engine with `one_slot_cap` so reconcile evicts the
+		// Standard entry while wakeup callback reenters engine APIs!
+		{
+			SpoolStore seed_spool(SpoolConfig{
+				.directory = tmp.path,
+				.max_spool_bytes = one_slot_cap * 4U,
+				.max_envelope_bytes = 1024U * 1024U,
+			});
+			REQUIRE(seed_spool.reconcile().status.ok());
+			const std::vector<CategoryCount> std_cats = {
+				CategoryCount{.category = TelemetryCategory::Error, .quantity = 1U},
+				CategoryCount{.category = TelemetryCategory::LogItem, .quantity = 1U},
+			};
+			REQUIRE(seed_spool
+						.persist(1U, PriorityClass::Standard, "b3000000000000000000000000000001",
+								 std_encoded.bytes, std_cats)
+						.status.ok());
+			const std::vector<CategoryCount> crash_cats = {
+				CategoryCount{.category = TelemetryCategory::Error, .quantity = 1U},
+			};
+			REQUIRE(seed_spool
+						.persist(2U, PriorityClass::Crash, "b3000000000000000000000000000002",
+								 crash_bytes, crash_cats)
+						.status.ok());
+		}
+
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		ObserveConfig config = make_test_config(tmp.path);
+		config.max_spool_bytes = one_slot_cap;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+
+		std::mutex cb_mutex;
+		std::vector<DeliveryOutcome> observed;
+		engine.set_outcomes_available_callback([&]() {
+			// Verify start() does not hold mutex_ while firing reconcile eviction wakeups.
+			(void)engine.stats();
+			(void)engine.is_running();
+			DrainedOutcomes drained = engine.drain_outcomes_with_overflow();
+			std::lock_guard<std::mutex> lock(cb_mutex);
+			for (DeliveryOutcome &item : drained.outcomes) {
+				observed.push_back(std::move(item));
+			}
+		});
+
+		REQUIRE(engine.start().ok());
+		const FlushResult flush_res = engine.flush(2000U);
+		CHECK(flush_res.completed);
+		CHECK(flush_res.status.ok());
+		REQUIRE(engine.shutdown(2000U).ok());
+
+		// Drain any remaining outcomes just in case.
+		for (DeliveryOutcome &item : engine.drain_outcomes()) {
+			std::lock_guard<std::mutex> lock(cb_mutex);
+			observed.push_back(std::move(item));
+		}
+
+		bool saw_eviction_drop = false;
+		for (const DeliveryOutcome &outcome : observed) {
+			if (outcome.kind == DeliveryOutcome::Kind::Dropped &&
+				outcome.discard_reason == DiscardReason::SpoolOverflow) {
+				saw_eviction_drop = true;
+				CHECK(!outcome.synchronous_rejection);
+				uint64_t err_qty = 0U;
+				uint64_t log_qty = 0U;
+				for (const CategoryCount &cat : outcome.dropped_categories) {
+					if (cat.category == TelemetryCategory::Error) {
+						err_qty += cat.quantity;
+					} else if (cat.category == TelemetryCategory::LogItem) {
+						log_qty += cat.quantity;
+					}
+				}
+				CHECK(err_qty == 1U);
+				CHECK(log_qty == 1U);
+			}
+		}
+		CHECK(saw_eviction_drop);
+	}
+
+	// 4. Diagnostic outcomes carry Warning diagnostic_level.
+	{
+		ScopedTempDir tmp("observe_diag_level");
+		auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+		ObserveConfig config = make_test_config(tmp.path);
+		config.max_envelope_bytes = 32U; // Force standalone client report encoding failure.
+		config.max_attachment_bytes = 16U;
+		DeliveryEngine engine(config, fake_http, make_fast_hooks());
+		REQUIRE(engine.start().ok());
+		engine.stats_tracker().record_discard(DiscardReason::SampleRate, TelemetryCategory::Error,
+											  1U);
+		const FlushResult flush_res = engine.flush(2000U);
+		CHECK(flush_res.completed);
+
+		bool saw_warning_diag = false;
+		for (const DeliveryOutcome &outcome : engine.drain_outcomes()) {
+			if (outcome.kind == DeliveryOutcome::Kind::Diagnostic) {
+				saw_warning_diag = true;
+				CHECK(outcome.diagnostic_level == SeverityLevel::Warning);
+			}
+		}
+		CHECK(saw_warning_diag);
+		REQUIRE(engine.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE("outcome notification queue overflow tracks dropped_delivery_outcomes and per-drain "
+		  "delta without affecting telemetry discards") {
+	ScopedTempDir tmp("observe_stage1_overflow");
+	auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+	ObserveConfig config = make_test_config(tmp.path);
+	config.batch_size = 1U;
+	config.max_queue_capacity = 64U;
+
+	constexpr std::size_t kOutcomeCap = 4U;
+	DeliveryEngineHooks hooks = make_fast_hooks();
+	hooks.max_outcomes_override = kOutcomeCap;
+
+	DeliveryEngine engine(config, fake_http, hooks);
+	REQUIRE(engine.start().ok());
+	CHECK(engine.stats().dropped_delivery_outcomes == 0U);
+
+	const auto make_numbered_id = [](int index) -> std::string {
+		char buffer[33];
+		std::snprintf(buffer, sizeof(buffer), "c000000000000000000000000000%04x", index);
+		return std::string(buffer);
+	};
+
+	// 1. Push exactly N outcomes -> 0 dropped, all N returned in FIFO order.
+	for (int idx = 1; idx <= static_cast<int>(kOutcomeCap); ++idx) {
+		REQUIRE(engine.enqueue_event(make_event(make_numbered_id(idx), "batch1")).accepted());
+	}
+	REQUIRE(engine.flush(2000U).status.ok());
+	CHECK(engine.stats().dropped_delivery_outcomes == 0U);
+	CHECK(engine.stats().permanent_failures == 0U);
+	CHECK(!engine.stats_tracker().has_pending_discards());
+
+	const DrainedOutcomes first_drain = engine.drain_outcomes_with_overflow();
+	CHECK(first_drain.dropped_since_last_drain == 0U);
+	REQUIRE(first_drain.outcomes.size() == kOutcomeCap);
+	for (std::size_t idx = 0U; idx < kOutcomeCap; ++idx) {
+		REQUIRE(first_drain.outcomes[idx].event_ids.size() == 1U);
+		CHECK(first_drain.outcomes[idx].event_ids[0] ==
+			  make_numbered_id(static_cast<int>(idx + 1U)));
+	}
+
+	// 2. Push N + K outcomes (4 + 6 = 10) without draining -> newest 4 kept in FIFO order,
+	//    dropped_delivery_outcomes == 6, dropped_since_last_drain == 6, permanent_failures == 0,
+	//    and no pending client report discards.
+	constexpr int kOverflowCount = 6;
+	constexpr int kBurst1Total = static_cast<int>(kOutcomeCap) + kOverflowCount;
+	for (int idx = 1; idx <= kBurst1Total; ++idx) {
+		REQUIRE(engine.enqueue_event(make_event(make_numbered_id(100 + idx), "burst1")).accepted());
+	}
+	REQUIRE(engine.flush(2000U).status.ok());
+	CHECK(engine.stats().dropped_delivery_outcomes == static_cast<uint64_t>(kOverflowCount));
+	CHECK(engine.stats().permanent_failures == 0U);
+	CHECK(!engine.stats_tracker().has_pending_discards());
+
+	const DrainedOutcomes burst1_drain = engine.drain_outcomes_with_overflow();
+	CHECK(burst1_drain.dropped_since_last_drain == static_cast<uint64_t>(kOverflowCount));
+	REQUIRE(burst1_drain.outcomes.size() == kOutcomeCap);
+	for (std::size_t idx = 0U; idx < kOutcomeCap; ++idx) {
+		REQUIRE(burst1_drain.outcomes[idx].event_ids.size() == 1U);
+		CHECK(burst1_drain.outcomes[idx].event_ids[0] ==
+			  make_numbered_id(100 + kOverflowCount + static_cast<int>(idx + 1U)));
+	}
+
+	// 3. Subsequent idle drain resets delta to 0 while cumulative stat persists.
+	const DrainedOutcomes idle_drain = engine.drain_outcomes_with_overflow();
+	CHECK(idle_drain.outcomes.empty());
+	CHECK(idle_drain.dropped_since_last_drain == 0U);
+	CHECK(engine.stats().dropped_delivery_outcomes == static_cast<uint64_t>(kOverflowCount));
+
+	// 4. Repeated burst (4 + 3 = 7) adds cleanly to cumulative stat and reports per-drain delta 3.
+	constexpr int kOverflowCount2 = 3;
+	for (int idx = 1; idx <= static_cast<int>(kOutcomeCap) + kOverflowCount2; ++idx) {
+		REQUIRE(engine.enqueue_event(make_event(make_numbered_id(200 + idx), "burst2")).accepted());
+	}
+	REQUIRE(engine.flush(2000U).status.ok());
+	CHECK(engine.stats().dropped_delivery_outcomes ==
+		  static_cast<uint64_t>(kOverflowCount + kOverflowCount2));
+	CHECK(engine.stats().permanent_failures == 0U);
+	CHECK(!engine.stats_tracker().has_pending_discards());
+
+	const DrainedOutcomes burst2_drain = engine.drain_outcomes_with_overflow();
+	CHECK(burst2_drain.dropped_since_last_drain == static_cast<uint64_t>(kOverflowCount2));
+	REQUIRE(burst2_drain.outcomes.size() == kOutcomeCap);
+	for (std::size_t idx = 0U; idx < kOutcomeCap; ++idx) {
+		REQUIRE(burst2_drain.outcomes[idx].event_ids.size() == 1U);
+		CHECK(burst2_drain.outcomes[idx].event_ids[0] ==
+			  make_numbered_id(200 + kOverflowCount2 + static_cast<int>(idx + 1U)));
+	}
+
+	// 5. Cumulative dropped_delivery_outcomes persists across shutdown; fresh engine starts at 0.
+	REQUIRE(engine.shutdown(2000U).ok());
+	CHECK(engine.stats().dropped_delivery_outcomes ==
+		  static_cast<uint64_t>(kOverflowCount + kOverflowCount2));
+
+	DeliveryEngine fresh_engine(config, fake_http, hooks);
+	CHECK(fresh_engine.stats().dropped_delivery_outcomes == 0U);
+}
+
+TEST_CASE("concurrent outcome push and drain_outcomes_with_overflow accounting stress") {
+	ScopedTempDir tmp("observe_stage1_overflow_stress");
+	auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+	ObserveConfig config = make_test_config(tmp.path);
+	config.batch_size = 1U;
+	config.max_queue_capacity = 32U;
+
+	DeliveryEngineHooks hooks = make_fast_hooks();
+	hooks.max_outcomes_override = 8U;
+
+	DeliveryEngine engine(config, fake_http, hooks);
+
+	std::atomic<uint64_t> wakeup_count{0U};
+	engine.set_outcomes_available_callback([&]() {
+		wakeup_count.fetch_add(1U, std::memory_order_relaxed);
+		(void)engine.stats();
+	});
+
+	REQUIRE(engine.start().ok());
+
+	std::atomic<bool> producers_done{false};
+	std::atomic<uint64_t> total_drained{0U};
+	std::atomic<uint64_t> total_dropped_deltas{0U};
+	std::atomic<uint64_t> accepted_events{0U};
+	std::atomic<uint64_t> queue_full_rejects{0U};
+
+	std::vector<std::thread> consumers;
+	for (int idx = 0; idx < 2; ++idx) {
+		consumers.emplace_back([&]() {
+			while (!producers_done.load(std::memory_order_acquire)) {
+				const DrainedOutcomes drained = engine.drain_outcomes_with_overflow();
+				total_drained.fetch_add(drained.outcomes.size(), std::memory_order_relaxed);
+				total_dropped_deltas.fetch_add(drained.dropped_since_last_drain,
+											   std::memory_order_relaxed);
+				std::this_thread::yield();
+			}
+		});
+	}
+
+	std::vector<std::thread> producers;
+	for (int thread_idx = 0; thread_idx < 3; ++thread_idx) {
+		producers.emplace_back([&, thread_idx]() {
+			for (int item = 0; item < 40; ++item) {
+				char id_buf[33];
+				std::snprintf(id_buf, sizeof(id_buf), "d%02x0000000000000000000000000%04x",
+							  thread_idx, item);
+				const EnqueueResult res =
+					engine.enqueue_event(make_event(id_buf, "concurrent outcome stress"));
+				if (res.accepted()) {
+					accepted_events.fetch_add(1U, std::memory_order_relaxed);
+				} else if (res.status.code == ErrorCode::QueueFull) {
+					queue_full_rejects.fetch_add(1U, std::memory_order_relaxed);
+				}
+			}
+		});
+	}
+
+	for (std::thread &producer : producers) {
+		producer.join();
+	}
+	REQUIRE(engine.flush(5000U).status.ok());
+	producers_done.store(true, std::memory_order_release);
+	for (std::thread &consumer : consumers) {
+		consumer.join();
+	}
+
+	const DrainedOutcomes final_drain = engine.drain_outcomes_with_overflow();
+	total_drained.fetch_add(final_drain.outcomes.size(), std::memory_order_relaxed);
+	total_dropped_deltas.fetch_add(final_drain.dropped_since_last_drain, std::memory_order_relaxed);
+
+	const DeliveryStats final_stats = engine.stats();
+	CHECK(total_dropped_deltas.load(std::memory_order_relaxed) ==
+		  final_stats.dropped_delivery_outcomes);
+	CHECK(total_drained.load(std::memory_order_relaxed) +
+			  total_dropped_deltas.load(std::memory_order_relaxed) ==
+		  accepted_events.load(std::memory_order_relaxed) +
+			  queue_full_rejects.load(std::memory_order_relaxed));
+	CHECK(final_stats.permanent_failures == 0U);
+	CHECK(wakeup_count.load(std::memory_order_relaxed) ==
+		  accepted_events.load(std::memory_order_relaxed) +
+			  queue_full_rejects.load(std::memory_order_relaxed));
+	REQUIRE(engine.shutdown(2000U).ok());
+}
+
+TEST_CASE("deterministic pre-shutdown committed-on-disk, rollback, eviction, and shutdown-time "
+		  "failure status invariants") {
+	const auto wait_until_not_running = [](const DeliveryEngine &engine) -> bool {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (engine.is_running()) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				return false;
+			}
+			std::this_thread::yield();
+		}
+		return true;
+	};
+
+	const auto make_standard_attached_event = [](const std::string &event_id,
+												 const std::string &message) {
+		EventRecord event = make_event(event_id, message, SeverityLevel::Info, false);
+		AttachmentRecord attachment;
+		attachment.filename = "payload.bin";
+		attachment.content_type = "application/octet-stream";
+		attachment.bytes.assign(256U, static_cast<uint8_t>(0x42U));
+		event.attachments.push_back(std::move(attachment));
+		return event;
+	};
+
+	const auto measure_encoded_size = [](const EventRecord &event) -> std::size_t {
+		TelemetryBatch batch;
+		batch.sent_at_seconds = 1767225600.0;
+		batch.priority = PriorityClass::Standard;
+		batch.events.push_back(event);
+		EncodeOptions opts;
+		opts.sdk_name = std::string(observe::core::get_sdk_name());
+		opts.sdk_version = std::string(observe::core::get_sdk_version());
+		auto [status, encoded] = encode_batch(batch, opts);
+		REQUIRE(status.ok());
+		return encoded.bytes.size();
+	};
+
+	// 1. Pre-shutdown committed-on-disk post-rename sync failure paused after live leaf publication
+	//    and before worker_main() reacquires mutex_: concurrent and repeated shutdown(2000) MUST
+	//    deterministically return Ok, preserve single ownership, and replay once on restart.
+	{
+		ScopedTempDir tmp("observe_issue23_committed_interleave");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			std::atomic<bool> inject_sync_fail{true};
+			std::mutex hook_mutex;
+			std::condition_variable hook_cv;
+			bool leaf_published = false;
+			bool release_worker = false;
+
+			auto hooks = make_fast_hooks();
+			hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+											 std::span<const uint8_t> bytes) -> Status {
+				const Status write_status = atomic_write_file(target_path, bytes);
+				if (!write_status.ok()) {
+					return write_status;
+				}
+				if (inject_sync_fail.load(std::memory_order_acquire)) {
+					return Status::failure(ErrorCode::IoError,
+										   "simulated post-rename dir fsync failure");
+				}
+				return Status::success();
+			};
+			hooks.spool_rollback_unlink_override = [](const std::filesystem::path &) -> bool {
+				return false;
+			};
+			hooks.after_live_leaf_publish_hook = [&]() {
+				std::unique_lock<std::mutex> lock(hook_mutex);
+				leaf_published = true;
+				hook_cv.notify_all();
+				hook_cv.wait(lock, [&]() { return release_worker; });
+			};
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			DeliveryEngine engine1(config, fake_http, hooks);
+			REQUIRE(engine1.start().ok());
+			engine1.stats_tracker().record_discard(DiscardReason::SampleRate,
+												   TelemetryCategory::LogItem, 3U);
+			REQUIRE(engine1
+						.enqueue_event(
+							make_event("85000000000000000000000000000001", "committed interleave"))
+						.accepted());
+
+			{
+				std::unique_lock<std::mutex> lock(hook_mutex);
+				REQUIRE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+										 [&]() { return leaf_published; }));
+			}
+
+			// Worker is deterministically parked between publish_live_leaf_completion() and
+			// worker_main() lock reacquisition: flush() must already see terminal PermanentFailure.
+			const FlushResult flush1 = engine1.flush(5000U);
+			CHECK(flush1.completed);
+			CHECK(flush1.status.code == ErrorCode::PermanentFailure);
+			CHECK(flush1.permanent_failures_in_watermark == 1U);
+			CHECK(fake_http->requests().empty());
+			CHECK(engine1.stats().spooled == 1U);
+			CHECK(engine1.stats().permanent_failures == 1U);
+			CHECK(!engine1.stats_tracker().has_pending_discards());
+
+			bool saw_permanent_io = false;
+			bool saw_dropped = false;
+			for (const DeliveryOutcome &outcome : engine1.drain_outcomes()) {
+				if (outcome.kind == DeliveryOutcome::Kind::PermanentFailure &&
+					outcome.error_code == ErrorCode::IoError) {
+					saw_permanent_io = true;
+					CHECK(outcome.dropped_categories.empty());
+				}
+				if (outcome.kind == DeliveryOutcome::Kind::Dropped) {
+					saw_dropped = true;
+				}
+			}
+			CHECK(saw_permanent_io);
+			CHECK(!saw_dropped);
+
+			// Clear fault injection and transition state_ to ShuttingDown BEFORE releasing worker.
+			inject_sync_fail.store(false, std::memory_order_release);
+			Status shutdown_status_a;
+			Status shutdown_status_b;
+			std::thread shutdown_thread_a([&]() { shutdown_status_a = engine1.shutdown(2000U); });
+			REQUIRE(wait_until_not_running(engine1));
+			std::thread shutdown_thread_b([&]() { shutdown_status_b = engine1.shutdown(2000U); });
+
+			{
+				std::lock_guard<std::mutex> lock(hook_mutex);
+				release_worker = true;
+			}
+			hook_cv.notify_all();
+
+			shutdown_thread_a.join();
+			shutdown_thread_b.join();
+			CHECK(shutdown_status_a.ok());
+			CHECK(shutdown_status_b.ok());
+			CHECK(engine1.shutdown(2000U).ok());
+			CHECK(fake_http->requests().empty());
+			CHECK(!engine1.stats_tracker().has_pending_discards());
+		}
+
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+			REQUIRE(engine2.flush(5000U).status.ok());
+			REQUIRE(replay_http->requests().size() == 1U);
+			const std::string body = body_as_string(replay_http->requests()[0].body);
+			CHECK(body.find("85000000000000000000000000000001") != std::string::npos);
+			CHECK(
+				body.find("\"reason\":\"sample_rate\",\"category\":\"log_item\",\"quantity\":3") !=
+				std::string::npos);
+			CHECK(engine2.stats().acknowledged == 1U);
+			CHECK(engine2.stats().client_reports_sent == 1U);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+
+	// 2. Pre-shutdown rollback-succeeded sync failure (committed_on_disk == false) paused in the
+	//    exact same window: file is unlinked, discards are restored once, shutdown(2000) returns
+	//    Ok, and restart finds 0 files.
+	{
+		ScopedTempDir tmp("observe_issue23_rollback_interleave");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			std::atomic<bool> inject_sync_fail{true};
+			std::mutex hook_mutex;
+			std::condition_variable hook_cv;
+			bool leaf_published = false;
+			bool release_worker = false;
+
+			auto hooks = make_fast_hooks();
+			hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+											 std::span<const uint8_t> bytes) -> Status {
+				const Status write_status = atomic_write_file(target_path, bytes);
+				if (!write_status.ok()) {
+					return write_status;
+				}
+				if (inject_sync_fail.load(std::memory_order_acquire)) {
+					return Status::failure(ErrorCode::IoError,
+										   "simulated rollbackable post-rename dir fsync failure");
+				}
+				return Status::success();
+			};
+			hooks.after_live_leaf_publish_hook = [&]() {
+				std::unique_lock<std::mutex> lock(hook_mutex);
+				leaf_published = true;
+				hook_cv.notify_all();
+				hook_cv.wait(lock, [&]() { return release_worker; });
+			};
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			DeliveryEngine engine1(config, fake_http, hooks);
+			REQUIRE(engine1.start().ok());
+			engine1.stats_tracker().record_discard(DiscardReason::SampleRate,
+												   TelemetryCategory::LogItem, 4U);
+			REQUIRE(engine1
+						.enqueue_event(
+							make_event("85000000000000000000000000000002", "rollback interleave"))
+						.accepted());
+
+			{
+				std::unique_lock<std::mutex> lock(hook_mutex);
+				REQUIRE(hook_cv.wait_for(lock, std::chrono::seconds(5),
+										 [&]() { return leaf_published; }));
+			}
+
+			CHECK(fake_http->requests().empty());
+			CHECK(engine1.stats().spooled == 0U);
+			CHECK(engine1.stats().permanent_failures == 1U);
+			CHECK(engine1.stats_tracker().has_pending_discards());
+
+			inject_sync_fail.store(false, std::memory_order_release);
+			Status shutdown_status;
+			std::thread shutdown_thread([&]() { shutdown_status = engine1.shutdown(2000U); });
+			REQUIRE(wait_until_not_running(engine1));
+
+			{
+				std::lock_guard<std::mutex> lock(hook_mutex);
+				release_worker = true;
+			}
+			hook_cv.notify_all();
+
+			shutdown_thread.join();
+			CHECK(shutdown_status.ok());
+			CHECK(engine1.shutdown(2000U).ok());
+			REQUIRE(fake_http->requests().size() == 1U);
+			const std::string report_body = body_as_string(fake_http->requests()[0].body);
+			CHECK(report_body.find("85000000000000000000000000000002") == std::string::npos);
+			CHECK(report_body.find(
+					  "\"reason\":\"sample_rate\",\"category\":\"log_item\",\"quantity\":4") !=
+				  std::string::npos);
+			CHECK(report_body.find(
+					  "\"reason\":\"cache_overflow\",\"category\":\"error\",\"quantity\":1") !=
+				  std::string::npos);
+		}
+
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+			REQUIRE(engine2.flush(5000U).status.ok());
+			CHECK(replay_http->requests().empty());
+			CHECK(engine2.stats().recovered == 0U);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+
+	// 3. Pre-shutdown spool eviction (while state_ == Running) MUST NOT poison shutdown() when
+	//    shutdown(0) cancels the subsequent HTTP attempt OR when shutdown(2000) starts during HTTP.
+	{
+		const EventRecord ev1 =
+			make_standard_attached_event("85000000000000000000000000000011", "evict one");
+		const EventRecord ev2 =
+			make_standard_attached_event("85000000000000000000000000000012", "evict two");
+		const std::size_t one_size = measure_encoded_size(ev1);
+		REQUIRE(one_size == measure_encoded_size(ev2));
+		const std::size_t spool_cap = one_size + 32U;
+		REQUIRE(spool_cap < one_size * 2U);
+
+		// 3a. Pre-shutdown eviction followed by shutdown(0) cancelling in-flight HTTP.
+		{
+			ScopedTempDir tmp("observe_issue23_preshutdown_evict_cancel");
+			{
+				std::atomic<bool> inject_sync_fail{true};
+				std::mutex gate_mutex;
+				std::condition_variable gate_cv;
+				bool http_entered = false;
+				bool release_http = false;
+
+				auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+					[&](const HttpRequest &, const std::atomic<bool> &cancel,
+						std::size_t) -> HttpResponse {
+						std::unique_lock<std::mutex> lock(gate_mutex);
+						http_entered = true;
+						gate_cv.notify_all();
+						gate_cv.wait(lock, [&]() { return release_http; });
+						if (cancel.load(std::memory_order_acquire)) {
+							return make_http_cancelled();
+						}
+						return make_http_status(200);
+					});
+
+				auto hooks = make_fast_hooks();
+				hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+												 std::span<const uint8_t> bytes) -> Status {
+					const Status write_status = atomic_write_file(target_path, bytes);
+					if (!write_status.ok()) {
+						return write_status;
+					}
+					if (inject_sync_fail.load(std::memory_order_acquire)) {
+						return Status::failure(ErrorCode::IoError,
+											   "pin first entry on disk via sync error");
+					}
+					return Status::success();
+				};
+				hooks.spool_rollback_unlink_override = [](const std::filesystem::path &) -> bool {
+					return false;
+				};
+
+				ObserveConfig config = make_test_config(tmp.path);
+				config.batch_size = 1U;
+				config.max_spool_bytes = spool_cap;
+				DeliveryEngine engine1(config, fake_http, hooks);
+				REQUIRE(engine1.start().ok());
+
+				REQUIRE(engine1.enqueue_event(ev1).accepted());
+				const FlushResult f1 = engine1.flush(5000U);
+				REQUIRE(f1.completed);
+				REQUIRE(f1.status.code == ErrorCode::PermanentFailure);
+
+				inject_sync_fail.store(false, std::memory_order_release);
+				REQUIRE(engine1.enqueue_event(ev2).accepted());
+				{
+					std::unique_lock<std::mutex> lock(gate_mutex);
+					REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(5),
+											 [&]() { return http_entered; }));
+				}
+				// ev2 already evicted ev1 while state_ == Running; now cancel via shutdown(0).
+				CHECK(engine1.stats().evicted_spool >= 1U);
+
+				Status shutdown_status;
+				std::thread shutdown_thread([&]() { shutdown_status = engine1.shutdown(0U); });
+				REQUIRE(wait_until_not_running(engine1));
+
+				{
+					std::lock_guard<std::mutex> lock(gate_mutex);
+					release_http = true;
+				}
+				gate_cv.notify_all();
+
+				shutdown_thread.join();
+				CHECK(shutdown_status.ok());
+				CHECK(engine1.shutdown(0U).ok());
+			}
+
+			// Surviving ev2 remains on disk and replays once on restart.
+			{
+				auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+				ObserveConfig config = make_test_config(tmp.path);
+				config.max_spool_bytes = spool_cap;
+				DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+				REQUIRE(engine2.start().ok());
+				REQUIRE(engine2.flush(5000U).status.ok());
+				REQUIRE(replay_http->requests().size() >= 1U);
+				CHECK(body_as_string(replay_http->requests()[0].body).find(ev2.event_id) !=
+					  std::string::npos);
+				REQUIRE(engine2.shutdown(2000U).ok());
+			}
+		}
+
+		// 3b. Pre-shutdown eviction followed by shutdown(2000) while HTTP is still in-flight.
+		{
+			ScopedTempDir tmp("observe_issue23_preshutdown_evict_drain");
+			std::atomic<bool> inject_sync_fail{true};
+			std::mutex gate_mutex;
+			std::condition_variable gate_cv;
+			bool http_entered = false;
+			bool release_http = false;
+
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>(
+				[&](const HttpRequest &request, const std::atomic<bool> &,
+					std::size_t) -> HttpResponse {
+					if (body_as_string(request.body).find(ev2.event_id) != std::string::npos) {
+						std::unique_lock<std::mutex> lock(gate_mutex);
+						http_entered = true;
+						gate_cv.notify_all();
+						gate_cv.wait(lock, [&]() { return release_http; });
+					}
+					return make_http_status(200);
+				});
+
+			auto hooks = make_fast_hooks();
+			hooks.spool_write_override = [&](const std::filesystem::path &target_path,
+											 std::span<const uint8_t> bytes) -> Status {
+				const Status write_status = atomic_write_file(target_path, bytes);
+				if (!write_status.ok()) {
+					return write_status;
+				}
+				if (inject_sync_fail.load(std::memory_order_acquire)) {
+					return Status::failure(ErrorCode::IoError,
+										   "pin first entry on disk via sync error");
+				}
+				return Status::success();
+			};
+			hooks.spool_rollback_unlink_override = [](const std::filesystem::path &) -> bool {
+				return false;
+			};
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 1U;
+			config.max_spool_bytes = spool_cap;
+			DeliveryEngine engine(config, fake_http, hooks);
+			REQUIRE(engine.start().ok());
+
+			REQUIRE(engine.enqueue_event(ev1).accepted());
+			REQUIRE(engine.flush(5000U).status.code == ErrorCode::PermanentFailure);
+
+			inject_sync_fail.store(false, std::memory_order_release);
+			REQUIRE(engine.enqueue_event(ev2).accepted());
+			{
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(5),
+										 [&]() { return http_entered; }));
+			}
+
+			Status shutdown_status;
+			std::thread shutdown_thread([&]() { shutdown_status = engine.shutdown(2000U); });
+			REQUIRE(wait_until_not_running(engine));
+
+			{
+				std::lock_guard<std::mutex> lock(gate_mutex);
+				release_http = true;
+			}
+			gate_cv.notify_all();
+
+			shutdown_thread.join();
+			CHECK(shutdown_status.ok());
+			CHECK(engine.shutdown(2000U).ok());
+		}
+	}
+
+	// 4. True shutdown-time uncommitted persistence failure (IoError and SizeLimitExceeded) and
+	//    true shutdown-time spool eviction MUST still return deterministic non-OK status to
+	//    concurrent and repeated shutdown() callers.
+	{
+		// 4a. Uncommitted IoError during shutdown(0).
+		{
+			ScopedTempDir tmp("observe_issue23_shutdown_uncommitted_io");
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			auto hooks = make_fast_hooks();
+			hooks.before_spool_persist_hook = [](uint64_t, bool) -> Status {
+				return Status::failure(ErrorCode::IoError, "shutdown uncommitted io error");
+			};
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			DeliveryEngine engine(config, fake_http, hooks);
+			REQUIRE(engine.start().ok());
+			REQUIRE(
+				engine
+					.enqueue_event(make_event("85000000000000000000000000000031", "uncommitted io"))
+					.accepted());
+
+			Status status_a;
+			Status status_b;
+			std::thread t1([&]() { status_a = engine.shutdown(0U); });
+			std::thread t2([&]() { status_b = engine.shutdown(0U); });
+			t1.join();
+			t2.join();
+			CHECK(status_a.code == ErrorCode::IoError);
+			CHECK(status_b.code == ErrorCode::IoError);
+			CHECK(engine.shutdown(0U).code == ErrorCode::IoError);
+			CHECK(fake_http->requests().empty());
+		}
+
+		// 4b. Uncommitted wire-encode SizeLimitExceeded during shutdown(0).
+		{
+			ScopedTempDir tmp("observe_issue23_shutdown_encode_limit");
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			config.max_envelope_bytes = 256U;
+			config.max_attachment_bytes = 256U;
+			DeliveryEngine engine(config, fake_http, make_fast_hooks());
+			REQUIRE(engine.start().ok());
+			REQUIRE(engine
+						.enqueue_event(
+							make_event("85000000000000000000000000000032", std::string(1024U, 'x')))
+						.accepted());
+
+			const Status shutdown_status = engine.shutdown(0U);
+			CHECK(shutdown_status.code == ErrorCode::SizeLimitExceeded);
+			CHECK(engine.shutdown(0U).code == ErrorCode::SizeLimitExceeded);
+			CHECK(fake_http->requests().empty());
+		}
+
+		// 4c. True shutdown-time spool eviction returns SizeLimitExceeded to concurrent callers.
+		{
+			const EventRecord ev1 =
+				make_standard_attached_event("85000000000000000000000000000033", "shutdown one");
+			const EventRecord ev2 =
+				make_standard_attached_event("85000000000000000000000000000034", "shutdown two");
+			const std::size_t one_size = measure_encoded_size(ev1);
+			REQUIRE(one_size == measure_encoded_size(ev2));
+			const std::size_t spool_cap = one_size + 32U;
+
+			ScopedTempDir tmp("observe_issue23_shutdown_evict");
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			config.max_spool_bytes = spool_cap;
+			DeliveryEngine engine(config, fake_http, make_fast_hooks());
+			REQUIRE(engine.start().ok());
+			REQUIRE(engine.enqueue_event(ev1).accepted());
+			REQUIRE(engine.enqueue_event(ev2).accepted());
+
+			Status status_a;
+			Status status_b;
+			std::thread t1([&]() { status_a = engine.shutdown(0U); });
+			std::thread t2([&]() { status_b = engine.shutdown(0U); });
+			t1.join();
+			t2.join();
+			CHECK(status_a.code == ErrorCode::SizeLimitExceeded);
+			CHECK(status_b.code == ErrorCode::SizeLimitExceeded);
+			CHECK(engine.shutdown(0U).code == ErrorCode::SizeLimitExceeded);
+			CHECK(fake_http->requests().empty());
+		}
+	}
+}
+
 #if defined(__APPLE__)
 namespace {
 

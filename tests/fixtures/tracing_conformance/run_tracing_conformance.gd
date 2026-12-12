@@ -6,10 +6,18 @@ extends SceneTree
 var _failures: Array[String] = []
 var _checks: int = 0
 var _step: int = 0
+var _busy: bool = false
 var _scene_alpha: Node = null
 var _scene_beta: Node = null
+var _scene_gamma: Node = null
 var _result_payload: Dictionary = {}
 var _result_file: String = ""
+var _endpoint: String = ""
+var _project_id: String = ""
+var _project_key: String = ""
+var _spool_dir: String = ""
+var _diagnostics: Array[Dictionary] = []
+var _lifecycle_diagnostics: Array[String] = []
 
 
 func _assert_true(condition: bool, label: String) -> void:
@@ -27,23 +35,26 @@ func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:
 		printerr("[FAIL] " + msg)
 
 
-func _initialize() -> void:
-	var endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
-	var project_id := OS.get_environment("OBSERVE_TEST_PROJECT_ID")
-	var project_key := OS.get_environment("OBSERVE_TEST_PROJECT_KEY")
-	var spool_dir := OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
-	_result_file = OS.get_environment("OBSERVE_TEST_RESULT_FILE")
+func _on_sdk_diagnostic(level: int, message: String) -> void:
+	_diagnostics.append({"level": level, "message": message})
+	if message.begins_with("Lifecycle tracer failure"):
+		_lifecycle_diagnostics.append(message)
 
-	_assert_true(not endpoint.is_empty(), "OBSERVE_TEST_ENDPOINT is provided")
-	_assert_true(not project_id.is_empty(), "OBSERVE_TEST_PROJECT_ID is provided")
-	_assert_true(not project_key.is_empty(), "OBSERVE_TEST_PROJECT_KEY is provided")
-	_assert_true(not _result_file.is_empty(), "OBSERVE_TEST_RESULT_FILE is provided")
 
+func _count_lifecycle_tracer_nodes() -> int:
+	var count := 0
+	for child in get_root().get_children():
+		if String(child.name).begins_with("_ObserveLifecycleTracer"):
+			count += 1
+	return count
+
+
+func _make_options() -> ObserveOptions:
 	var opts := ObserveOptions.new()
-	opts.endpoint = endpoint
-	opts.project_id = project_id
-	opts.project_key = project_key
-	opts.spool_directory = spool_dir
+	opts.endpoint = _endpoint
+	opts.project_id = _project_id
+	opts.project_key = _project_key
+	opts.spool_directory = _spool_dir
 	opts.service = "godot-tracing-conformance"
 	opts.server_id = "tracing-host-01"
 	opts.environment = "staging"
@@ -55,10 +66,32 @@ func _initialize() -> void:
 	opts.session_background_timeout_ms = 50
 	opts.flush_interval_ms = 100
 	opts.batch_size = 50
+	return opts
 
-	var init_code := ObserveSDK.initialize(opts)
+
+func _initialize() -> void:
+	Engine.max_fps = 30
+	_endpoint = OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	_project_id = OS.get_environment("OBSERVE_TEST_PROJECT_ID")
+	_project_key = OS.get_environment("OBSERVE_TEST_PROJECT_KEY")
+	_spool_dir = OS.get_environment("OBSERVE_TEST_SPOOL_DIR")
+	_result_file = OS.get_environment("OBSERVE_TEST_RESULT_FILE")
+
+	_assert_true(not _endpoint.is_empty(), "OBSERVE_TEST_ENDPOINT is provided")
+	_assert_true(not _project_id.is_empty(), "OBSERVE_TEST_PROJECT_ID is provided")
+	_assert_true(not _project_key.is_empty(), "OBSERVE_TEST_PROJECT_KEY is provided")
+	_assert_true(not _result_file.is_empty(), "OBSERVE_TEST_RESULT_FILE is provided")
+
+	ObserveSDK.sdk_diagnostic.connect(_on_sdk_diagnostic)
+
+	var init_code := ObserveSDK.initialize(_make_options())
 	_assert_eq(init_code, ObserveSDK.ERROR_OK, "ObserveSDK.initialize succeeds")
 	_assert_true(ObserveSDK.is_initialized(), "ObserveSDK reports initialized")
+	_assert_eq(
+		_count_lifecycle_tracer_nodes(),
+		1,
+		"lifecycle tracer observer node attached on initialize"
+	)
 
 	_scene_alpha = Node.new()
 	_scene_alpha.name = "SceneAlpha"
@@ -67,6 +100,8 @@ func _initialize() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _busy:
+		return false
 	_step += 1
 	if _step == 1:
 		# Wait one full frame so lifecycle tracer finishes app.launch and observes SceneAlpha.
@@ -85,11 +120,20 @@ func _process(_delta: float) -> bool:
 		# Wait one full frame so lifecycle tracer observes SceneBeta.
 		return false
 	if _step == 4:
+		_busy = true
 		_run_tracing_and_session_scenario()
 		return false
 	if _step == 5:
-		_finish_and_quit()
-		return true
+		_busy = true
+		_shutdown_and_reinitialize()
+		return false
+	if _step == 6:
+		# Wait one full frame so reinitialized lifecycle tracer observes SceneGamma.
+		return false
+	if _step == 7:
+		_busy = true
+		_exercise_reinitialized_lifecycle_and_quit()
+		return false
 	return false
 
 
@@ -215,6 +259,8 @@ func _run_tracing_and_session_scenario() -> void:
 	_assert_eq(ObserveSDK.end_session(), ObserveSDK.ERROR_OK, "manual end_session succeeds")
 
 	var flush_op := ObserveSDK.flush(10000)
+	if flush_op != null and not flush_op.is_done():
+		await flush_op.completed
 	_assert_true(
 		flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.flush succeeds"
@@ -229,14 +275,94 @@ func _run_tracing_and_session_scenario() -> void:
 		"event_id": captured["event_id"],
 		"feedback_id": captured["feedback_id"],
 	}
+	_busy = false
 
 
-func _finish_and_quit() -> void:
+func _shutdown_and_reinitialize() -> void:
+	ObserveSDK.poll_main_thread()
 	var shutdown_op := ObserveSDK.shutdown(10000)
+	if shutdown_op != null and not shutdown_op.is_done():
+		await shutdown_op.completed
 	_assert_true(
 		shutdown_op != null and shutdown_op.is_done() and shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
-		"ObserveSDK.shutdown succeeds"
+		"ObserveSDK.shutdown succeeds before reinitialization"
 	)
+	_assert_true(not ObserveSDK.is_initialized(), "ObserveSDK reports uninitialized after shutdown")
+	ObserveSDK.poll_main_thread()
+	_assert_eq(
+		_count_lifecycle_tracer_nodes(),
+		0,
+		"lifecycle tracer observer node detached cleanly on shutdown"
+	)
+	_assert_eq(
+		_lifecycle_diagnostics.size(),
+		0,
+		"zero lifecycle diagnostics before reinitialization"
+	)
+
+	var reinit_code := ObserveSDK.initialize(_make_options())
+	_assert_eq(reinit_code, ObserveSDK.ERROR_OK, "ObserveSDK reinitialization succeeds")
+	_assert_true(ObserveSDK.is_initialized(), "ObserveSDK reports initialized after reinit")
+	_assert_eq(
+		_count_lifecycle_tracer_nodes(),
+		1,
+		"lifecycle tracer observer node reattached cleanly on reinitialize"
+	)
+
+	_scene_gamma = Node.new()
+	_scene_gamma.name = "SceneGamma"
+	get_root().add_child(_scene_gamma)
+	current_scene = _scene_gamma
+	if _scene_beta != null:
+		_scene_beta.queue_free()
+		_scene_beta = null
+	_busy = false
+
+
+func _exercise_reinitialized_lifecycle_and_quit() -> void:
+	# Exercise pause/resume on the reattached observer node (short pause below timeout).
+	get_root().propagate_notification(Node.NOTIFICATION_APPLICATION_PAUSED)
+	get_root().propagate_notification(Node.NOTIFICATION_APPLICATION_RESUMED)
+
+	var flush_op := ObserveSDK.flush(10000)
+	if flush_op != null and not flush_op.is_done():
+		await flush_op.completed
+	_assert_true(
+		flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"ObserveSDK.flush succeeds after reinitialization"
+	)
+
+	var final_shutdown_op := ObserveSDK.shutdown(10000)
+	if final_shutdown_op != null and not final_shutdown_op.is_done():
+		await final_shutdown_op.completed
+	_assert_true(
+		final_shutdown_op != null and final_shutdown_op.is_done() and final_shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"ObserveSDK.shutdown succeeds after reinitialization"
+	)
+	_assert_true(not ObserveSDK.is_initialized(), "ObserveSDK reports uninitialized after final shutdown")
+	ObserveSDK.poll_main_thread()
+
+	_assert_eq(
+		_count_lifecycle_tracer_nodes(),
+		0,
+		"lifecycle tracer observer node detached cleanly on final shutdown"
+	)
+	_assert_eq(
+		_lifecycle_diagnostics.size(),
+		0,
+		"zero lifecycle tracer diagnostics emitted across normal lifecycle and reinit"
+	)
+	_assert_eq(
+		_diagnostics.size(),
+		0,
+		"zero unexpected sdk_diagnostic signals emitted across normal lifecycle and reinit"
+	)
+
+	if ObserveSDK.sdk_diagnostic.is_connected(_on_sdk_diagnostic):
+		ObserveSDK.sdk_diagnostic.disconnect(_on_sdk_diagnostic)
+
+	_result_payload["diagnostic_count"] = _diagnostics.size()
+	_result_payload["lifecycle_diagnostic_count"] = _lifecycle_diagnostics.size()
 
 	if _scene_alpha != null:
 		_scene_alpha.free()
@@ -244,6 +370,9 @@ func _finish_and_quit() -> void:
 	if _scene_beta != null:
 		_scene_beta.free()
 		_scene_beta = null
+	if _scene_gamma != null:
+		_scene_gamma.free()
+		_scene_gamma = null
 
 	if not _result_file.is_empty():
 		var file := FileAccess.open(_result_file, FileAccess.WRITE)

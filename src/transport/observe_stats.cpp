@@ -69,6 +69,10 @@ void DeliveryStatsTracker::add_client_reports_sent(uint64_t count) noexcept {
 	client_reports_sent_.fetch_add(count, std::memory_order_relaxed);
 }
 
+void DeliveryStatsTracker::add_dropped_delivery_outcomes(uint64_t count) noexcept {
+	dropped_delivery_outcomes_.fetch_add(count, std::memory_order_relaxed);
+}
+
 DeliveryStats DeliveryStatsTracker::snapshot() const noexcept {
 	DeliveryStats stats;
 	stats.accepted = accepted_.load(std::memory_order_relaxed);
@@ -87,6 +91,7 @@ DeliveryStats DeliveryStatsTracker::snapshot() const noexcept {
 	stats.recovered = recovered_.load(std::memory_order_relaxed);
 	stats.permanent_failures = permanent_failures_.load(std::memory_order_relaxed);
 	stats.client_reports_sent = client_reports_sent_.load(std::memory_order_relaxed);
+	stats.dropped_delivery_outcomes = dropped_delivery_outcomes_.load(std::memory_order_relaxed);
 	return stats;
 }
 
@@ -164,6 +169,7 @@ void DeliveryStatsTracker::reset() {
 	recovered_.store(0U, std::memory_order_relaxed);
 	permanent_failures_.store(0U, std::memory_order_relaxed);
 	client_reports_sent_.store(0U, std::memory_order_relaxed);
+	dropped_delivery_outcomes_.store(0U, std::memory_order_relaxed);
 
 	std::lock_guard<std::mutex> lock(discard_mutex_);
 	pending_discards_.clear();
