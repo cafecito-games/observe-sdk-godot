@@ -336,7 +336,9 @@ DeliveryEngine::DeliveryEngine(core::ObserveConfig config,
 							   std::shared_ptr<HttpTransportAdapter> http_adapter,
 							   DeliveryEngineHooks hooks)
 	: config_(std::move(config)), http_adapter_(std::move(http_adapter)), hooks_(std::move(hooks)),
-	  max_outcomes_(std::max<std::size_t>(4096U, config_.max_queue_capacity * 2U)) {}
+	  max_outcomes_(hooks_.max_outcomes_override > 0U
+						? hooks_.max_outcomes_override
+						: std::max<std::size_t>(4096U, config_.max_queue_capacity * 2U)) {}
 
 DeliveryEngine::~DeliveryEngine() {
 	(void)shutdown(0U);
@@ -431,8 +433,9 @@ core::Status DeliveryEngine::start() {
 	if (reconcile_result.quarantined_count > 0U) {
 		stats_.add_quarantined(reconcile_result.quarantined_count);
 	}
+	std::vector<DeliveryOutcome> reconcile_eviction_outcomes;
 	if (!reconcile_result.evicted.empty()) {
-		record_evicted_entries(reconcile_result.evicted);
+		reconcile_eviction_outcomes = record_evicted_entries_stats(reconcile_result.evicted);
 	}
 	recovered_queue_.clear();
 	uint64_t max_recovered_seq = 0U;
@@ -457,8 +460,14 @@ core::Status DeliveryEngine::start() {
 	shutdown_status_ = core::Status::success();
 	shutdown_deadline_expired_ = false;
 	client_report_attempted_on_shutdown_ = false;
+	shutdown_finalized_ = false;
 	state_ = EngineState::Running;
 	worker_thread_ = std::thread(&DeliveryEngine::worker_main, this);
+	lock.unlock();
+
+	for (DeliveryOutcome &eviction_outcome : reconcile_eviction_outcomes) {
+		push_outcome(std::move(eviction_outcome));
+	}
 	return core::Status::success();
 }
 
@@ -493,6 +502,8 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 
 	bool should_notify = false;
 	uint64_t assigned_seq = 0U;
+	std::optional<EnqueueResult> rejected_result;
+	std::optional<DeliveryOutcome> rejected_outcome;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if (state_ == EngineState::Disabled) {
@@ -504,7 +515,7 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 		}
 		if (state_ == EngineState::ShuttingDown || state_ == EngineState::Stopped) {
 			stats_.add_rejected_shutting_down(1U);
-			push_outcome(DeliveryOutcome{
+			rejected_outcome = DeliveryOutcome{
 				.kind = DeliveryOutcome::Kind::Dropped,
 				.error_code = core::ErrorCode::ShuttingDown,
 				.http_status_code = 0,
@@ -512,25 +523,26 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 				.event_ids = event_id.empty() ? std::vector<std::string>{}
 											  : std::vector<std::string>{event_id},
 				.message = "record rejected because delivery engine is shutting down",
-			});
-			return EnqueueResult{
+				.discard_reason = core::DiscardReason::InvalidRecord,
+				.dropped_categories = {},
+				.diagnostic_level = core::SeverityLevel::Warning,
+				.synchronous_rejection = true,
+			};
+			rejected_result = EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::ShuttingDown,
 												"delivery engine is shutting down"),
 				.sequence = 0U,
 			};
-		}
-		if (state_ != EngineState::Running) {
+		} else if (state_ != EngineState::Running) {
 			return EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::NotInitialized,
 												"delivery engine has not been started"),
 				.sequence = 0U,
 			};
-		}
-
-		if (pending_queue_.size() + in_flight_record_count_ >= config_.max_queue_capacity) {
+		} else if (pending_queue_.size() + in_flight_record_count_ >= config_.max_queue_capacity) {
 			stats_.add_rejected_queue_full(1U);
 			stats_.record_discard(core::DiscardReason::QueueOverflow, category, 1U);
-			push_outcome(DeliveryOutcome{
+			rejected_outcome = DeliveryOutcome{
 				.kind = DeliveryOutcome::Kind::Dropped,
 				.error_code = core::ErrorCode::QueueFull,
 				.http_status_code = 0,
@@ -538,30 +550,41 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 				.event_ids = event_id.empty() ? std::vector<std::string>{}
 											  : std::vector<std::string>{event_id},
 				.message = "record rejected because bounded delivery queue is full",
-			});
-			return EnqueueResult{
+				.discard_reason = core::DiscardReason::QueueOverflow,
+				.dropped_categories = {CategoryCount{.category = category, .quantity = 1U}},
+				.diagnostic_level = core::SeverityLevel::Warning,
+				.synchronous_rejection = true,
+			};
+			rejected_result = EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::QueueFull,
 												"bounded delivery queue is full"),
 				.sequence = 0U,
 			};
+		} else {
+			assigned_seq = ++last_accepted_seq_;
+			if (pending_queue_.empty()) {
+				oldest_pending_time_ = std::chrono::steady_clock::now();
+				should_notify = true;
+			}
+			pending_queue_.push_back(PendingRecord{
+				.sequence = assigned_seq,
+				.priority = priority,
+				.category = category,
+				.event_id = std::move(event_id),
+				.payload = std::move(record),
+			});
+			stats_.add_accepted(1U);
+			if (pending_queue_.size() >= config_.batch_size) {
+				should_notify = true;
+			}
 		}
+	}
 
-		assigned_seq = ++last_accepted_seq_;
-		if (pending_queue_.empty()) {
-			oldest_pending_time_ = std::chrono::steady_clock::now();
-			should_notify = true;
-		}
-		pending_queue_.push_back(PendingRecord{
-			.sequence = assigned_seq,
-			.priority = priority,
-			.category = category,
-			.event_id = std::move(event_id),
-			.payload = std::move(record),
-		});
-		stats_.add_accepted(1U);
-		if (pending_queue_.size() >= config_.batch_size) {
-			should_notify = true;
-		}
+	if (rejected_outcome.has_value()) {
+		push_outcome(std::move(*rejected_outcome));
+	}
+	if (rejected_result.has_value()) {
+		return std::move(*rejected_result);
 	}
 
 	if (should_notify) {
@@ -694,8 +717,186 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 	return result;
 }
 
+AsyncFlushHandle DeliveryEngine::register_async_flush(AsyncFlushCallback callback) {
+	AsyncFlushHandle handle;
+	bool notify_worker = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (state_ == EngineState::NotStarted || state_ == EngineState::Stopped) {
+			handle.waiter_id = 0U;
+			handle.completed_immediately = true;
+			handle.immediate_result.status = core::Status::failure(
+				core::ErrorCode::NotInitialized, state_ == EngineState::Stopped
+													 ? "delivery engine has already been stopped"
+													 : "delivery engine has not been started");
+			handle.immediate_result.completed = false;
+			return handle;
+		}
+		if (state_ == EngineState::Disabled) {
+			handle.waiter_id = 0U;
+			handle.completed_immediately = true;
+			handle.immediate_result.status = core::Status::success();
+			handle.immediate_result.completed = true;
+			return handle;
+		}
+
+		const uint64_t watermark = last_accepted_seq_;
+		const uint64_t waiter_id = flush_tracker_.register_waiter(watermark);
+		flush_requested_watermark_ = std::max(flush_requested_watermark_, watermark);
+		bool wait_for_client_report = false;
+		if (stats_.has_pending_discards()) {
+			flush_client_report_requested_ = true;
+			wait_for_client_report = true;
+		} else if (client_report_in_flight_) {
+			wait_for_client_report = true;
+		}
+
+		const bool window_done = flush_tracker_.is_waiter_satisfied(waiter_id);
+		const bool report_done = !wait_for_client_report ||
+								 (!flush_client_report_requested_ && !client_report_in_flight_);
+		if (window_done && report_done) {
+			const uint64_t failures_in_window = flush_tracker_.complete_waiter(waiter_id);
+			handle.waiter_id = 0U;
+			handle.completed_immediately = true;
+			handle.immediate_result.watermark = watermark;
+			handle.immediate_result.completed = true;
+			handle.immediate_result.permanent_failures_in_watermark = failures_in_window;
+			if (failures_in_window > 0U) {
+				handle.immediate_result.status = core::Status::failure(
+					core::ErrorCode::PermanentFailure,
+					"one or more records in flush watermark permanently failed delivery");
+			} else {
+				handle.immediate_result.status = core::Status::success();
+			}
+			return handle;
+		}
+
+		async_flush_waiters_.push_back(AsyncFlushWaiter{
+			.waiter_id = waiter_id,
+			.watermark = watermark,
+			.wait_for_client_report = wait_for_client_report,
+			.callback = std::move(callback),
+		});
+		handle.waiter_id = waiter_id;
+		handle.completed_immediately = false;
+		handle.immediate_result.watermark = watermark;
+		handle.immediate_result.completed = false;
+		handle.immediate_result.status = core::Status::success();
+		notify_worker = true;
+	}
+
+	if (notify_worker) {
+		worker_cv_.notify_all();
+	}
+	return handle;
+}
+
+bool DeliveryEngine::cancel_async_flush(uint64_t waiter_id) {
+	if (waiter_id == 0U) {
+		return false;
+	}
+	AsyncFlushCallback discarded_callback;
+	bool cancelled = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for (auto it = async_flush_waiters_.begin(); it != async_flush_waiters_.end(); ++it) {
+			if (it->waiter_id == waiter_id) {
+				discarded_callback = std::move(it->callback);
+				async_flush_waiters_.erase(it);
+				flush_tracker_.cancel_waiter(waiter_id);
+				cancelled = true;
+				break;
+			}
+		}
+	}
+	return cancelled;
+}
+
+std::vector<DeliveryEngine::CompletedAsyncFlush>
+DeliveryEngine::collect_satisfied_async_flush_waiters_locked() {
+	std::vector<CompletedAsyncFlush> completed;
+	if (async_flush_waiters_.empty()) {
+		return completed;
+	}
+	auto it = async_flush_waiters_.begin();
+	while (it != async_flush_waiters_.end()) {
+		const bool window_done = flush_tracker_.is_waiter_satisfied(it->waiter_id);
+		const bool report_done = !it->wait_for_client_report ||
+								 (!flush_client_report_requested_ && !client_report_in_flight_);
+		if (window_done && report_done) {
+			const uint64_t failures_in_window = flush_tracker_.complete_waiter(it->waiter_id);
+			FlushResult result;
+			result.watermark = it->watermark;
+			result.completed = true;
+			result.permanent_failures_in_watermark = failures_in_window;
+			if (failures_in_window > 0U) {
+				result.status = core::Status::failure(
+					core::ErrorCode::PermanentFailure,
+					"one or more records in flush watermark permanently failed delivery");
+			} else {
+				result.status = core::Status::success();
+			}
+			completed.push_back(CompletedAsyncFlush{
+				.callback = std::move(it->callback),
+				.result = std::move(result),
+			});
+			it = async_flush_waiters_.erase(it);
+		} else {
+			++it;
+		}
+	}
+	return completed;
+}
+
+std::vector<DeliveryEngine::CompletedAsyncFlush>
+DeliveryEngine::collect_stopped_async_flush_waiters_locked() {
+	std::vector<CompletedAsyncFlush> completed;
+	if (async_flush_waiters_.empty()) {
+		return completed;
+	}
+	completed.reserve(async_flush_waiters_.size());
+	for (AsyncFlushWaiter &waiter : async_flush_waiters_) {
+		const bool window_satisfied = flush_tracker_.is_waiter_satisfied(waiter.waiter_id);
+		const uint64_t failures_in_window = flush_tracker_.waiter_failures(waiter.waiter_id);
+		flush_tracker_.cancel_waiter(waiter.waiter_id);
+
+		FlushResult result;
+		result.watermark = waiter.watermark;
+		result.permanent_failures_in_watermark = failures_in_window;
+		if (failures_in_window > 0U) {
+			result.completed = window_satisfied;
+			result.status = core::Status::failure(
+				core::ErrorCode::PermanentFailure,
+				"one or more records in flush watermark permanently failed delivery");
+		} else if (window_satisfied) {
+			result.completed = true;
+			result.status = core::Status::success();
+		} else {
+			result.completed = false;
+			result.status =
+				core::Status::failure(core::ErrorCode::ShuttingDown,
+									  "delivery engine stopped before flush watermark completed");
+		}
+		completed.push_back(CompletedAsyncFlush{
+			.callback = std::move(waiter.callback),
+			.result = std::move(result),
+		});
+	}
+	async_flush_waiters_.clear();
+	return completed;
+}
+
+void DeliveryEngine::invoke_async_flush_callbacks(std::vector<CompletedAsyncFlush> &completed) {
+	for (CompletedAsyncFlush &entry : completed) {
+		if (entry.callback) {
+			entry.callback(std::move(entry.result));
+		}
+	}
+}
+
 core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 	bool owns_join = false;
+	bool transition_without_worker = false;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
 		if (state_ == EngineState::Stopped) {
@@ -703,69 +904,104 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 		}
 		if (state_ == EngineState::Disabled || state_ == EngineState::NotStarted) {
 			state_ = EngineState::Stopped;
-			return core::Status::success();
-		}
-		if (state_ == EngineState::ShuttingDown) {
-			shutdown_done_cv_.wait(lock, [&]() { return state_ == EngineState::Stopped; });
+			shutdown_finalized_ = true;
+			transition_without_worker = true;
+		} else if (state_ == EngineState::ShuttingDown) {
+			shutdown_done_cv_.wait(
+				lock, [&]() { return state_ == EngineState::Stopped && shutdown_finalized_; });
 			return shutdown_status_;
-		}
-
-		owns_join = true;
-		state_ = EngineState::ShuttingDown;
-		flush_requested_watermark_ = std::max(flush_requested_watermark_, last_accepted_seq_);
-		if (stats_.has_pending_discards()) {
-			flush_client_report_requested_ = true;
-		}
-		if (timeout_ms == 0U) {
-			shutdown_deadline_expired_ = true;
-			attempt_cancel_flag_.store(true, std::memory_order_release);
-		}
-		worker_cv_.notify_all();
-
-		if (timeout_ms > 0U) {
-			const auto deadline =
-				std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-			const auto all_drained = [&]() -> bool {
-				return pending_queue_.empty() && in_flight_record_count_ == 0U &&
-					   flush_tracker_.recovered_completed() >=
-						   flush_tracker_.recovered_total_enqueued() &&
-					   !client_report_in_flight_ &&
-					   (!flush_client_report_requested_ || client_report_attempted_on_shutdown_) &&
-					   (!stats_.has_pending_discards() || client_report_attempted_on_shutdown_);
-			};
-			completion_cv_.wait_until(lock, deadline, all_drained);
-			if (!all_drained()) {
+		} else {
+			owns_join = true;
+			state_ = EngineState::ShuttingDown;
+			flush_requested_watermark_ = std::max(flush_requested_watermark_, last_accepted_seq_);
+			if (stats_.has_pending_discards()) {
+				flush_client_report_requested_ = true;
+			}
+			if (timeout_ms == 0U) {
 				shutdown_deadline_expired_ = true;
 				attempt_cancel_flag_.store(true, std::memory_order_release);
-				worker_cv_.notify_all();
+			}
+			worker_cv_.notify_all();
+
+			if (timeout_ms > 0U) {
+				const auto deadline =
+					std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+				const auto all_drained = [&]() -> bool {
+					return pending_queue_.empty() && in_flight_record_count_ == 0U &&
+						   flush_tracker_.recovered_completed() >=
+							   flush_tracker_.recovered_total_enqueued() &&
+						   !client_report_in_flight_ &&
+						   (!flush_client_report_requested_ ||
+							client_report_attempted_on_shutdown_) &&
+						   (!stats_.has_pending_discards() || client_report_attempted_on_shutdown_);
+				};
+				completion_cv_.wait_until(lock, deadline, all_drained);
+				if (!all_drained()) {
+					shutdown_deadline_expired_ = true;
+					attempt_cancel_flag_.store(true, std::memory_order_release);
+					worker_cv_.notify_all();
+				}
 			}
 		}
+	}
+
+	if (transition_without_worker) {
+		set_outcomes_available_callback({});
+		return core::Status::success();
 	}
 
 	if (owns_join && worker_thread_.joinable()) {
 		worker_thread_.join();
 	}
 
+	std::vector<CompletedAsyncFlush> completed_async_flushes;
 	core::Status final_status;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		state_ = EngineState::Stopped;
 		final_status = shutdown_status_;
+		completed_async_flushes = collect_stopped_async_flush_waiters_locked();
 	}
 	completion_cv_.notify_all();
+	invoke_async_flush_callbacks(completed_async_flushes);
+	set_outcomes_available_callback({});
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		shutdown_finalized_ = true;
+	}
 	shutdown_done_cv_.notify_all();
 	return final_status;
 }
 
-std::vector<DeliveryOutcome> DeliveryEngine::drain_outcomes() {
-	std::lock_guard<std::mutex> lock(outcomes_mutex_);
-	std::vector<DeliveryOutcome> out;
-	out.reserve(outcomes_.size());
-	while (!outcomes_.empty()) {
-		out.push_back(std::move(outcomes_.front()));
-		outcomes_.pop_front();
+void DeliveryEngine::set_outcomes_available_callback(OutcomesAvailableCallback callback) {
+	OutcomesAvailableCallback previous;
+	{
+		std::lock_guard<std::mutex> lock(outcomes_mutex_);
+		previous = std::move(outcomes_available_callback_);
+		outcomes_available_callback_ = std::move(callback);
 	}
-	return out;
+}
+
+DrainedOutcomes DeliveryEngine::drain_outcomes_with_overflow() {
+	std::deque<DeliveryOutcome> drained_queue;
+	uint64_t dropped = 0U;
+	{
+		std::lock_guard<std::mutex> lock(outcomes_mutex_);
+		drained_queue.swap(outcomes_);
+		dropped = std::exchange(pending_outcome_overflow_, 0U);
+	}
+	DrainedOutcomes result;
+	result.dropped_since_last_drain = dropped;
+	result.outcomes.reserve(drained_queue.size());
+	while (!drained_queue.empty()) {
+		result.outcomes.push_back(std::move(drained_queue.front()));
+		drained_queue.pop_front();
+	}
+	return result;
+}
+
+std::vector<DeliveryOutcome> DeliveryEngine::drain_outcomes() {
+	return drain_outcomes_with_overflow().outcomes;
 }
 
 DeliveryStats DeliveryEngine::stats() const noexcept {
@@ -794,29 +1030,45 @@ bool DeliveryEngine::is_running() const noexcept {
 
 void DeliveryEngine::push_outcome(DeliveryOutcome outcome) {
 	outcome.message = redact_diagnostic_message(outcome.message, config_.project_key);
-	std::lock_guard<std::mutex> lock(outcomes_mutex_);
-	if (outcomes_.size() >= max_outcomes_) {
-		outcomes_.pop_front();
+	OutcomesAvailableCallback wakeup_callback;
+	{
+		std::lock_guard<std::mutex> lock(outcomes_mutex_);
+		if (outcomes_.size() >= max_outcomes_) {
+			outcomes_.pop_front();
+			stats_.add_dropped_delivery_outcomes(1U);
+			++pending_outcome_overflow_;
+		}
+		outcomes_.push_back(std::move(outcome));
+		wakeup_callback = outcomes_available_callback_;
 	}
-	outcomes_.push_back(std::move(outcome));
+	if (wakeup_callback) {
+		wakeup_callback();
+	}
 }
 
-void DeliveryEngine::record_evicted_entries(const std::vector<SpoolEntry> &evicted) {
+std::vector<DeliveryOutcome>
+DeliveryEngine::record_evicted_entries_stats(const std::vector<SpoolEntry> &evicted) {
+	std::vector<DeliveryOutcome> outcomes;
+	outcomes.reserve(evicted.size());
 	for (const SpoolEntry &entry : evicted) {
 		stats_.add_evicted_spool(1U);
 		if (entry.is_client_report_only) {
 			continue;
 		}
+		std::vector<CategoryCount> dropped_categories;
 		if (entry.categories.empty()) {
 			stats_.record_discard(core::DiscardReason::SpoolOverflow,
 								  core::TelemetryCategory::Error, 1U);
+			dropped_categories.push_back(
+				CategoryCount{.category = core::TelemetryCategory::Error, .quantity = 1U});
 		} else {
+			dropped_categories = entry.categories;
 			for (const CategoryCount &cat : entry.categories) {
 				stats_.record_discard(core::DiscardReason::SpoolOverflow, cat.category,
 									  cat.quantity);
 			}
 		}
-		push_outcome(DeliveryOutcome{
+		outcomes.push_back(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Dropped,
 			.error_code = core::ErrorCode::SizeLimitExceeded,
 			.http_status_code = 0,
@@ -824,7 +1076,19 @@ void DeliveryEngine::record_evicted_entries(const std::vector<SpoolEntry> &evict
 			.event_ids = entry.event_id.empty() ? std::vector<std::string>{}
 												: std::vector<std::string>{entry.event_id},
 			.message = "spooled envelope evicted due to spool byte cap pressure",
+			.discard_reason = core::DiscardReason::SpoolOverflow,
+			.dropped_categories = std::move(dropped_categories),
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
 		});
+	}
+	return outcomes;
+}
+
+void DeliveryEngine::record_evicted_entries(const std::vector<SpoolEntry> &evicted) {
+	std::vector<DeliveryOutcome> outcomes = record_evicted_entries_stats(evicted);
+	for (DeliveryOutcome &outcome : outcomes) {
+		push_outcome(std::move(outcome));
 	}
 }
 
@@ -903,6 +1167,10 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 					.sequence = batch_max_seq,
 					.event_ids = event_ids,
 					.message = "envelope acknowledged",
+					.discard_reason = core::DiscardReason::InvalidRecord,
+					.dropped_categories = {},
+					.diagnostic_level = core::SeverityLevel::Warning,
+					.synchronous_rejection = false,
 				});
 			}
 			result.acknowledged = true;
@@ -921,11 +1189,11 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 			if (spool_ != nullptr && !spool_filename.empty()) {
 				(void)spool_->remove(spool_filename);
 			}
+			const core::DiscardReason discard_reason =
+				response.tls_error ? core::DiscardReason::NetworkError
+								   : core::DiscardReason::PermanentHttpError;
 			if (!is_client_report_only) {
 				stats_.add_permanent_failures(record_count);
-				const core::DiscardReason discard_reason =
-					response.tls_error ? core::DiscardReason::NetworkError
-									   : core::DiscardReason::PermanentHttpError;
 				for (const CategoryCount &cat : categories) {
 					stats_.record_discard(discard_reason, cat.category, cat.quantity);
 				}
@@ -945,6 +1213,11 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 				.message = is_client_report_only
 							   ? "standalone client report delivery failed: " + detail
 							   : detail,
+				.discard_reason = discard_reason,
+				.dropped_categories =
+					is_client_report_only ? std::vector<CategoryCount>{} : categories,
+				.diagnostic_level = core::SeverityLevel::Warning,
+				.synchronous_rejection = false,
 			});
 			result.permanent_failure = true;
 			result.error_code = core::ErrorCode::PermanentFailure;
@@ -961,11 +1234,11 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 					? core::ErrorCode::RateLimited
 					: (response.timed_out ? core::ErrorCode::TimedOut
 										  : core::ErrorCode::TransportError);
+			const core::DiscardReason discard_reason = response.status_code == 429
+														   ? core::DiscardReason::RateLimitBackoff
+														   : core::DiscardReason::NetworkError;
 			if (!is_client_report_only) {
 				stats_.add_permanent_failures(record_count);
-				const core::DiscardReason discard_reason =
-					response.status_code == 429 ? core::DiscardReason::RateLimitBackoff
-												: core::DiscardReason::NetworkError;
 				for (const CategoryCount &cat : categories) {
 					stats_.record_discard(discard_reason, cat.category, cat.quantity);
 				}
@@ -985,6 +1258,11 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 				.message = is_client_report_only
 							   ? "standalone client report delivery failed: " + detail
 							   : detail,
+				.discard_reason = discard_reason,
+				.dropped_categories =
+					is_client_report_only ? std::vector<CategoryCount>{} : categories,
+				.diagnostic_level = core::SeverityLevel::Warning,
+				.synchronous_rejection = false,
 			});
 			result.permanent_failure = true;
 			result.error_code = terminal_code;
@@ -1077,24 +1355,40 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 												  uint64_t completed_max_sequence,
 												  const std::optional<FailureRange> &failure_range,
 												  BatchProcessResult &result) {
-	std::lock_guard<std::mutex> lock(mutex_);
-	if (leaf_record_count > 0U) {
-		in_flight_record_count_ = in_flight_record_count_ >= leaf_record_count
-									  ? in_flight_record_count_ - leaf_record_count
-									  : 0U;
-		result.released_in_flight_count += leaf_record_count;
+	std::vector<CompletedAsyncFlush> completed_async_flushes;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (leaf_record_count > 0U) {
+			in_flight_record_count_ = in_flight_record_count_ >= leaf_record_count
+										  ? in_flight_record_count_ - leaf_record_count
+										  : 0U;
+			result.released_in_flight_count += leaf_record_count;
+		}
+		if (failure_range.has_value()) {
+			flush_tracker_.record_live_failure(failure_range->min_sequence,
+											   failure_range->max_sequence);
+		}
+		if (completed_max_sequence > 0U) {
+			flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
+		}
+		if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
+			if (!result.persistence_failure_status.ok()) {
+				shutdown_status_ = result.persistence_failure_status;
+			} else if (result.evicted_telemetry) {
+				shutdown_status_ = core::Status::failure(
+					core::ErrorCode::SizeLimitExceeded,
+					"Spool capacity exceeded during shutdown; older telemetry evicted");
+			}
+		}
+		result.persistence_failure_status = core::Status::success();
+		result.evicted_telemetry = false;
+		if (!stats_.has_pending_discards()) {
+			flush_client_report_requested_ = false;
+		}
+		completed_async_flushes = collect_satisfied_async_flush_waiters_locked();
+		completion_cv_.notify_all();
 	}
-	if (failure_range.has_value()) {
-		flush_tracker_.record_live_failure(failure_range->min_sequence,
-										   failure_range->max_sequence);
-	}
-	if (completed_max_sequence > 0U) {
-		flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
-	}
-	if (!stats_.has_pending_discards()) {
-		flush_client_report_requested_ = false;
-	}
-	completion_cv_.notify_all();
+	invoke_async_flush_callbacks(completed_async_flushes);
 }
 
 void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
@@ -1208,16 +1502,36 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		const core::DiscardReason reason = encode_status.code == core::ErrorCode::SizeLimitExceeded
 											   ? core::DiscardReason::SizeLimit
 											   : core::DiscardReason::InvalidRecord;
+		std::vector<CategoryCount> failed_categories;
+		failed_categories.reserve(category_totals.size());
 		for (const auto &[cat, count] : category_totals) {
 			stats_.record_discard(reason, cat, count);
+			failed_categories.push_back(CategoryCount{.category = cat, .quantity = count});
 		}
+		const std::string encode_detail = "wire encoding failed: " + encode_status.message;
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::PermanentFailure,
 			.error_code = encode_status.code,
 			.http_status_code = 0,
 			.sequence = batch_max_seq,
 			.event_ids = event_ids,
-			.message = "wire encoding failed: " + encode_status.message,
+			.message = encode_detail,
+			.discard_reason = reason,
+			.dropped_categories = failed_categories,
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
+		});
+		push_outcome(DeliveryOutcome{
+			.kind = DeliveryOutcome::Kind::Dropped,
+			.error_code = encode_status.code,
+			.http_status_code = 0,
+			.sequence = batch_max_seq,
+			.event_ids = event_ids,
+			.message = encode_detail,
+			.discard_reason = reason,
+			.dropped_categories = std::move(failed_categories),
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
 		});
 		const uint64_t completed_seq = effective_persist_only ? 0U : batch_max_seq;
 		if (completed_seq > 0U) {
@@ -1283,7 +1597,26 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.sequence = batch_max_seq,
 			.event_ids = event_ids,
 			.message = detail,
+			.discard_reason = core::DiscardReason::SpoolOverflow,
+			.dropped_categories =
+				persist_outcome.committed_on_disk ? std::vector<CategoryCount>{} : categories,
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
 		});
+		if (!persist_outcome.committed_on_disk) {
+			push_outcome(DeliveryOutcome{
+				.kind = DeliveryOutcome::Kind::Dropped,
+				.error_code = failure_code,
+				.http_status_code = 0,
+				.sequence = batch_max_seq,
+				.event_ids = event_ids,
+				.message = detail,
+				.discard_reason = core::DiscardReason::SpoolOverflow,
+				.dropped_categories = categories,
+				.diagnostic_level = core::SeverityLevel::Warning,
+				.synchronous_rejection = false,
+			});
+		}
 		const uint64_t completed_seq = effective_persist_only ? 0U : batch_max_seq;
 		if (completed_seq > 0U) {
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
@@ -1358,6 +1691,10 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 			.sequence = entry.sequence,
 			.event_ids = event_ids,
 			.message = "recovered spool entry unreadable and quarantined: " + read_status.message,
+			.discard_reason = core::DiscardReason::InvalidRecord,
+			.dropped_categories = {},
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
 		});
 		if (!entry.is_client_report_only) {
 			stats_.add_permanent_failures(record_count);
@@ -1374,6 +1711,10 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 				.message = "recovered spool entry permanently failed because it could not be "
 						   "read: " +
 						   read_status.message,
+				.discard_reason = core::DiscardReason::InvalidRecord,
+				.dropped_categories = entry.categories,
+				.diagnostic_level = core::SeverityLevel::Warning,
+				.synchronous_rejection = false,
 			});
 			result.permanent_failure = true;
 			result.failed_records = record_count;
@@ -1424,6 +1765,10 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 			.event_ids = {},
 			.message = "standalone client report encoding failed; discards restored: " +
 					   encode_status.message,
+			.discard_reason = core::DiscardReason::InvalidRecord,
+			.dropped_categories = {},
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
 		});
 		return;
 	}
@@ -1448,6 +1793,10 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 							  persist_outcome.status.message)
 						   : ("standalone client report spool persist failed; discards restored: " +
 							  persist_outcome.status.message),
+			.discard_reason = core::DiscardReason::InvalidRecord,
+			.dropped_categories = {},
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
 		});
 		return;
 	}
@@ -1478,7 +1827,14 @@ void DeliveryEngine::worker_main() {
 				}
 				flush_tracker_.advance_recovered_completed();
 			}
+			std::vector<CompletedAsyncFlush> completed_async_flushes =
+				collect_satisfied_async_flush_waiters_locked();
 			completion_cv_.notify_all();
+			if (!completed_async_flushes.empty()) {
+				lock.unlock();
+				invoke_async_flush_callbacks(completed_async_flushes);
+				lock.lock();
+			}
 			continue;
 		}
 
@@ -1555,7 +1911,14 @@ void DeliveryEngine::worker_main() {
 			if (!stats_.has_pending_discards()) {
 				flush_client_report_requested_ = false;
 			}
+			std::vector<CompletedAsyncFlush> completed_async_flushes =
+				collect_satisfied_async_flush_waiters_locked();
 			completion_cv_.notify_all();
+			if (!completed_async_flushes.empty()) {
+				lock.unlock();
+				invoke_async_flush_callbacks(completed_async_flushes);
+				lock.lock();
+			}
 			continue;
 		}
 
@@ -1581,7 +1944,14 @@ void DeliveryEngine::worker_main() {
 			send_standalone_client_report(persist_only);
 			lock.lock();
 			client_report_in_flight_ = false;
+			std::vector<CompletedAsyncFlush> completed_async_flushes =
+				collect_satisfied_async_flush_waiters_locked();
 			completion_cv_.notify_all();
+			if (!completed_async_flushes.empty()) {
+				lock.unlock();
+				invoke_async_flush_callbacks(completed_async_flushes);
+				lock.lock();
+			}
 			continue;
 		}
 
@@ -1595,7 +1965,13 @@ void DeliveryEngine::worker_main() {
 			if (pending_queue_.empty() && recovery_finished_or_deferred &&
 				!pending_shutdown_report) {
 				flush_client_report_requested_ = false;
+				std::vector<CompletedAsyncFlush> completed_async_flushes =
+					collect_satisfied_async_flush_waiters_locked();
 				completion_cv_.notify_all();
+				if (!completed_async_flushes.empty()) {
+					lock.unlock();
+					invoke_async_flush_callbacks(completed_async_flushes);
+				}
 				break;
 			}
 		}

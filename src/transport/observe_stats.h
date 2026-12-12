@@ -20,6 +20,7 @@ namespace observe::transport {
 // permanent_failures.
 // Attempt/envelope-granular counters: sent, retried, spooled, evicted_spool, quarantined,
 // recovered, client_reports_sent.
+// Notification-queue overflow counters: dropped_delivery_outcomes.
 struct DeliveryStats {
 	uint64_t accepted = 0U;
 	uint64_t sent = 0U;
@@ -37,6 +38,7 @@ struct DeliveryStats {
 	uint64_t recovered = 0U;
 	uint64_t permanent_failures = 0U;
 	uint64_t client_reports_sent = 0U;
+	uint64_t dropped_delivery_outcomes = 0U;
 
 	[[nodiscard]] bool operator==(const DeliveryStats &) const = default;
 };
@@ -65,6 +67,7 @@ public:
 	void add_recovered(uint64_t count = 1U) noexcept;
 	void add_permanent_failures(uint64_t count = 1U) noexcept;
 	void add_client_reports_sent(uint64_t count = 1U) noexcept;
+	void add_dropped_delivery_outcomes(uint64_t count = 1U) noexcept;
 
 	[[nodiscard]] DeliveryStats snapshot() const noexcept;
 
@@ -96,6 +99,7 @@ private:
 	std::atomic<uint64_t> recovered_{0U};
 	std::atomic<uint64_t> permanent_failures_{0U};
 	std::atomic<uint64_t> client_reports_sent_{0U};
+	std::atomic<uint64_t> dropped_delivery_outcomes_{0U};
 
 	mutable std::mutex discard_mutex_;
 	std::map<DiscardKey, uint64_t> pending_discards_;
