@@ -4,6 +4,27 @@ entry_symbol = "observe_library_init"
 compatibility_minimum = "4.7"
 reloadable = true
 
+; Icon paths are relative to this manifest so they survive a gpm
+; `install_as` rename of the addon directory.
+[icons]
+
+ObserveSDK = "icons/observe.svg"
+ObserveOptions = "icons/observe.svg"
+ObserveScope = "icons/observe.svg"
+ObserveEvent = "icons/observe.svg"
+ObserveBreadcrumb = "icons/observe.svg"
+ObserveAttachment = "icons/observe.svg"
+ObserveCaptureResult = "icons/observe.svg"
+ObserveDeliveryStats = "icons/observe.svg"
+ObserveFeedback = "icons/observe.svg"
+ObserveLog = "icons/observe.svg"
+ObserveLogger = "icons/observe.svg"
+ObserveMetric = "icons/observe.svg"
+ObserveMetrics = "icons/observe.svg"
+ObserveOperation = "icons/observe.svg"
+ObserveSpan = "icons/observe.svg"
+ObserveVersionInfo = "icons/observe.svg"
+
 [libraries]
 
 linux.debug.x86_64 = "res://addons/observe/bin/linux/x86_64/libobserve.linux.template_debug.x86_64.so"

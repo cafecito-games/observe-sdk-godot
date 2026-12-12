@@ -519,6 +519,7 @@ required_core = [
     "scripts/observe_feedback_form.gd",
     "resources/observe_feedback_form.tscn",
     "doc_classes/ObserveSDK.xml",
+    "icons/observe.svg",
 ]
 entry_set = set(entries)
 for req in required_core:
