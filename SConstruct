@@ -41,6 +41,11 @@ def parse_bool_arg(name, default):
 tests_only = parse_bool_arg("tests_only", False)
 use_asan = parse_bool_arg("use_asan", False)
 use_tsan = parse_bool_arg("use_tsan", False)
+use_libunwind = parse_bool_arg("use_libunwind", True)
+require_libunwind_arg = ARGUMENTS.get("require_libunwind")
+require_libunwind = (
+    parse_bool_arg("require_libunwind", False) if require_libunwind_arg is not None else None
+)
 build_tests = parse_bool_arg("build_tests", True)
 compiledb = parse_bool_arg("compiledb", True)
 godot_cpp_dir = ARGUMENTS.get("godot_cpp_dir", DEFAULT_GODOT_CPP_DIR)
@@ -48,6 +53,10 @@ doctest_dir = ARGUMENTS.get("doctest_dir", DEFAULT_DOCTEST_DIR)
 
 if use_asan and use_tsan:
     print("ERROR: use_asan=yes and use_tsan=yes cannot be enabled simultaneously.")
+    Exit(2)
+
+if not use_libunwind and require_libunwind is True:
+    print("ERROR: use_libunwind=no and require_libunwind=yes cannot be enabled simultaneously.")
     Exit(2)
 
 
@@ -89,7 +98,9 @@ def apply_sanitizers(env):
         env.AppendUnique(LINKFLAGS=["-fsanitize=thread"])
 
 
-def configure_linux_libunwind(env):
+def configure_linux_libunwind(env, required=False):
+    if not use_libunwind:
+        return
     libunwind_prefix = os.path.join(DEPS_CACHE, "build", "libunwind-linux-x86_64")
     libunwind_inc = os.path.join(libunwind_prefix, "include")
     libunwind_a = os.path.join(libunwind_prefix, "lib", "libunwind.a")
@@ -102,6 +113,14 @@ def configure_linux_libunwind(env):
         env.AppendUnique(CCFLAGS=[f"-isystem{libunwind_inc}"])
         env.AppendUnique(CPPDEFINES=["OBSERVE_HAS_LIBUNWIND=1"])
         env.Append(LIBS=[File(libunwind_a), File(libunwind_arch_a)])
+        return
+    if required:
+        print(
+            f"ERROR: Pinned static libunwind not found at '{libunwind_prefix}'. "
+            "Run './scripts/build-libunwind-linux.sh' first "
+            "(or pass use_libunwind=no for frame-pointer fallback testing)."
+        )
+        Exit(1)
 
 
 def configure_host_platform_flags(env):
@@ -116,7 +135,8 @@ def configure_host_platform_flags(env):
     elif host_sys.startswith("linux"):
         env.AppendUnique(LINKFLAGS=["-pthread"])
         env.AppendUnique(CCFLAGS=["-pthread"])
-        configure_linux_libunwind(env)
+        if py_platform.machine().lower() in ("x86_64", "amd64"):
+            configure_linux_libunwind(env, required=(require_libunwind is True))
         env.AppendUnique(LIBS=["dl"])
         env.AppendUnique(CPPDEFINES=["LINUX_ENABLED", "UNIX_ENABLED"])
 
@@ -360,6 +380,8 @@ else:
         "tests_only",
         "use_asan",
         "use_tsan",
+        "use_libunwind",
+        "require_libunwind",
         "build_tests",
         "compiledb",
         "godot_cpp_dir",
@@ -414,7 +436,11 @@ else:
     elif plat == "linux":
         observe_env.AppendUnique(CCFLAGS=["-pthread"])
         observe_env.AppendUnique(LINKFLAGS=["-pthread", "-Wl,--build-id=sha1"])
-        configure_linux_libunwind(observe_env)
+        if arch == "x86_64":
+            linux_libunwind_required = (
+                require_libunwind if require_libunwind is not None else use_libunwind
+            )
+            configure_linux_libunwind(observe_env, required=linux_libunwind_required)
         observe_env.AppendUnique(LIBS=["dl"])
     elif plat == "android":
         observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id=sha1"])

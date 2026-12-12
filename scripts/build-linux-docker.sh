@@ -146,40 +146,45 @@ docker run \
         case "${preset}" in
             core-debug)
                 ./scripts/fetch-deps.sh doctest
-                scons tests_only=yes build_dir=build/linux-core-debug -j"${jobs}"
+                ./scripts/build-libunwind-linux.sh
+                scons tests_only=yes require_libunwind=yes build_dir=build/linux-core-debug -j"${jobs}"
                 if [[ "${run_tests}" -eq 1 ]]; then
                     ./scripts/run-cpp-tests.sh build/linux-core-debug/bin
                 fi
                 ;;
             core-asan)
                 ./scripts/fetch-deps.sh doctest
-                scons tests_only=yes use_asan=yes build_dir=build/linux-core-asan -j"${jobs}"
+                ./scripts/build-libunwind-linux.sh
+                scons tests_only=yes use_asan=yes require_libunwind=yes build_dir=build/linux-core-asan -j"${jobs}"
                 if [[ "${run_tests}" -eq 1 ]]; then
                     ./scripts/run-cpp-tests.sh build/linux-core-asan/bin
                 fi
                 ;;
             core-tsan)
                 ./scripts/fetch-deps.sh doctest
-                scons tests_only=yes use_tsan=yes build_dir=build/linux-core-tsan -j"${jobs}"
+                ./scripts/build-libunwind-linux.sh
+                scons tests_only=yes use_tsan=yes require_libunwind=yes build_dir=build/linux-core-tsan -j"${jobs}"
                 if [[ "${run_tests}" -eq 1 ]]; then
                     ./scripts/run-cpp-tests.sh build/linux-core-tsan/bin
                 fi
                 ;;
             linux-x86_64-debug)
                 ./scripts/fetch-deps.sh godot-cpp
+                ./scripts/build-libunwind-linux.sh
                 if [[ ! -f ".cache/deps/src/godot-api/extension_api.json" ]]; then
                     ./scripts/fetch-deps.sh godot-linux-editor
                     ./scripts/dump-extension-api.sh --godot ".cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64"
                 fi
-                scons platform=linux arch=x86_64 target=template_debug -j"${jobs}"
+                scons platform=linux arch=x86_64 target=template_debug require_libunwind=yes -j"${jobs}"
                 ;;
             linux-x86_64-release)
                 ./scripts/fetch-deps.sh godot-cpp
+                ./scripts/build-libunwind-linux.sh
                 if [[ ! -f ".cache/deps/src/godot-api/extension_api.json" ]]; then
                     ./scripts/fetch-deps.sh godot-linux-editor
                     ./scripts/dump-extension-api.sh --godot ".cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64"
                 fi
-                scons platform=linux arch=x86_64 target=template_release debug_symbols=yes optimize=speed_trace -j"${jobs}"
+                scons platform=linux arch=x86_64 target=template_release debug_symbols=yes optimize=speed_trace require_libunwind=yes -j"${jobs}"
                 ;;
         esac
     '
