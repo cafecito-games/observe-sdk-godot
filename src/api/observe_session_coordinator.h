@@ -16,9 +16,13 @@ namespace observe::api {
 
 /// Tracks the active runtime session lifecycle and error-count updates.
 ///
-/// Lock discipline: `session_mutex_` is strictly a leaf lock guarding `active_session_`.
-/// Backend session enqueue callbacks and lifecycle predicates are always invoked outside
-/// `session_mutex_`, preventing lock inversion with reentrant observers or backend sinks.
+/// Lock discipline:
+/// - `transition_mutex_` (recursive) serializes cross-thread `start_session()` / `end_session()`
+///   transitions so a session's starting `Ok` record is always enqueued before any other thread
+///   can finalize and enqueue its terminal `Exited`/`Errored` record, while permitting same-thread
+///   reentrant calls from backend callbacks.
+/// - `session_mutex_` is strictly a leaf lock guarding `active_session_`. Backend session enqueue
+///   callbacks and lifecycle predicates are always invoked outside `session_mutex_`.
 class SessionCoordinator {
 public:
 	using ClockFn = std::function<double()>;
@@ -59,6 +63,7 @@ private:
 	void finalize_ending_session(core::SessionRecord &session) const noexcept;
 
 	ClockFn clock_;
+	std::recursive_mutex transition_mutex_;
 	mutable std::mutex session_mutex_;
 	std::optional<core::SessionRecord> active_session_;
 };

@@ -283,6 +283,34 @@ class OptionsSchemaSyncTests(unittest.TestCase):
                 self.assertIn(expected_msg, res.stderr)
                 self.assertEqual(xml_path.read_text(encoding="utf-8"), stale_xml)
 
+    def test_rejects_trailing_underscore_and_colliding_cpp_default_symbols(self) -> None:
+        # 1. Trailing underscore identifier like 'enabled_' is rejected by strict snake_case check.
+        tmp = self._make_temp_repo()
+        schema_path = tmp / "scripts/options-schema.json"
+        data = json.loads(schema_path.read_text(encoding="utf-8"))
+        for opt in data["options"]:
+            if opt["id"] == "debug":
+                opt["id"] = "enabled_"
+                break
+        schema_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        res = run_sync(["--check", "--repo-root", str(tmp)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("enabled_", res.stderr)
+
+        # 2. Distinct valid snake_case IDs whose PascalCase C++ default constant collides fail closed.
+        tmp2 = self._make_temp_repo()
+        schema_path2 = tmp2 / "scripts/options-schema.json"
+        data2 = json.loads(schema_path2.read_text(encoding="utf-8"))
+        for opt in data2["options"]:
+            if opt["id"] == "enabled":
+                opt["id"] = "sample_1"
+            elif opt["id"] == "debug":
+                opt["id"] = "sample1"
+        schema_path2.write_text(json.dumps(data2, indent=2) + "\n", encoding="utf-8")
+        res2 = run_sync(["--check", "--repo-root", str(tmp2)])
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("kDefaultSample1", res2.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

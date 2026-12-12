@@ -592,12 +592,13 @@ TEST_CASE("SessionCoordinator enforces start/end ordering, error counts, and inv
 	CHECK_FALSE(coordinator.active_session_snapshot().has_value());
 
 	// Concurrent stress across start_session, end_session, increment_active_session_errors,
-	// and active_session_snapshot (verified under ASan/TSan).
+	// and active_session_snapshot (verified under ASan/TSan), asserting every session's starting
+	// Ok record is always enqueued strictly before its terminal Exited/Errored record.
 	std::mutex enq_mutex;
-	uint64_t concurrent_enqueues = 0U;
-	auto thread_safe_enqueue = [&](core::SessionRecord /*session*/) -> core::Status {
+	std::vector<core::SessionRecord> concurrent_records;
+	auto thread_safe_enqueue = [&](core::SessionRecord session) -> core::Status {
 		std::lock_guard<std::mutex> lock(enq_mutex);
-		++concurrent_enqueues;
+		concurrent_records.push_back(std::move(session));
 		return core::Status::success();
 	};
 	std::vector<std::thread> workers;
@@ -620,7 +621,21 @@ TEST_CASE("SessionCoordinator enforces start/end ordering, error counts, and inv
 		th.join();
 	}
 	(void)coordinator.end_session(true, thread_safe_enqueue);
-	CHECK(concurrent_enqueues > 0U);
+	CHECK(!concurrent_records.empty());
+	std::map<std::string, bool> started_seen;
+	std::map<std::string, bool> ended_seen;
+	for (const core::SessionRecord &record : concurrent_records) {
+		if (record.status == core::SessionStatus::Ok) {
+			CHECK_FALSE(started_seen[record.session_id]);
+			CHECK_FALSE(ended_seen[record.session_id]);
+			started_seen[record.session_id] = true;
+		} else {
+			CHECK(started_seen[record.session_id]);
+			CHECK_FALSE(ended_seen[record.session_id]);
+			ended_seen[record.session_id] = true;
+		}
+	}
+	CHECK(started_seen.size() == ended_seen.size());
 }
 
 TEST_CASE("DeliveryEngineBackendSink standalone lifecycle, stage-1 overflow, and shutdown stats") {

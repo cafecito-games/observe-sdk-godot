@@ -53,6 +53,7 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 									 "Observe SDK is not initialized.");
 	}
 
+	std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
 	(void)end_session(true, enqueue_session);
 
 	auto [id_status, session_id] = core::generate_uuid_v4();
@@ -73,18 +74,9 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 		return valid;
 	}
 
-	std::optional<core::SessionRecord> raced_previous;
 	{
 		std::lock_guard<std::mutex> lock(session_mutex_);
-		if (active_session_.has_value()) {
-			raced_previous = std::move(active_session_);
-		}
 		active_session_ = session;
-	}
-
-	if (raced_previous.has_value() && enqueue_session) {
-		finalize_ending_session(*raced_previous);
-		(void)enqueue_session(std::move(*raced_previous));
 	}
 
 	if (!enqueue_session) {
@@ -96,6 +88,7 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 
 core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 											 const SessionEnqueueFn &enqueue_session) {
+	std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
 	std::optional<core::SessionRecord> ending;
 	{
 		std::lock_guard<std::mutex> lock(session_mutex_);
