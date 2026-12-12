@@ -9,6 +9,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 usage() {
     cat <<'EOF'
 Usage: scripts/extract-debug-symbols.sh [--platform auto|macos|ios|linux|android] [--no-strip] <binary> <output-dir>
@@ -82,7 +84,7 @@ BINARY_NAME="$(basename "${BINARY_PATH}")"
 
 detect_binary_format() {
     local target="$1"
-    python3 - "${target}" <<'PY'
+    "${SCRIPT_DIR}/run-python.sh" - "${target}" <<'PY'
 import sys
 
 with open(sys.argv[1], "rb") as handle:

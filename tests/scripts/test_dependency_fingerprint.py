@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
 
 from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,7 +41,7 @@ class DependencyFingerprintTests(unittest.TestCase):
     def run_fingerprint(self, *dependencies: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(SCRIPT),
                 "--manifest",
                 str(self.manifest_path),

@@ -712,7 +712,7 @@ TEST_CASE("Linux crash handler chains cleanly to a previously installed SIGSEGV 
 		const std::string marker_str = marker_path.string();
 		set_fixed_cstr(g_chain_marker_path, marker_str);
 
-		struct sigaction previous {};
+		struct sigaction previous = {};
 		previous.sa_handler = test_previous_segv_handler;
 		::sigemptyset(&previous.sa_mask);
 		if (::sigaction(SIGSEGV, &previous, nullptr) != 0) {

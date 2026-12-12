@@ -38,7 +38,7 @@ sha256_file() {
 query_manifest() {
     local dep_name="$1"
     local field_name="$2"
-    python3 -c '
+    "${SCRIPT_DIR}/run-python.sh" -c '
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as handle:
     data = json.load(handle)

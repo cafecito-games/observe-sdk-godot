@@ -52,8 +52,8 @@ done
 
 "${SCRIPT_DIR}/check-headers.sh"
 "${SCRIPT_DIR}/check-no-sentry.sh"
-python3 "${SCRIPT_DIR}/sync-options-schema.py" --check
-python3 "${SCRIPT_DIR}/test-options-schema.py"
+"${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/sync-options-schema.py" --check
+"${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/test-options-schema.py"
 
 run_shellcheck() {
     if ! command -v shellcheck >/dev/null 2>&1; then
@@ -76,8 +76,9 @@ run_shellcheck() {
 }
 
 run_python_tests() {
-    python3 "${REPO_ROOT}/tests/scripts/test_dependency_fingerprint.py"
-    python3 "${REPO_ROOT}/tests/scripts/test_release_version.py"
+    "${SCRIPT_DIR}/run-python.sh" "${REPO_ROOT}/tests/scripts/test_dependency_fingerprint.py"
+    "${SCRIPT_DIR}/run-python.sh" "${REPO_ROOT}/tests/scripts/test_release_version.py"
+    "${SCRIPT_DIR}/run-python.sh" "${REPO_ROOT}/tests/scripts/test_python_tooling.py"
     echo "[ok] Python utility tests passed"
 }
 
@@ -157,7 +158,7 @@ run_clang_tidy() {
             tidy_files+=("${file_path}")
         fi
     done < <(
-        python3 -c '
+        "${SCRIPT_DIR}/run-python.sh" -c '
 import json, os, sys
 db_path, src_root = sys.argv[1], os.path.realpath(sys.argv[2])
 with open(db_path, "r", encoding="utf-8") as handle:

@@ -296,7 +296,7 @@ std::vector<core::DebugImageRecord> enumerate_loaded_debug_images(std::size_t ma
 			if (offset + sizeof(struct load_command) > sizeofcmds) {
 				break;
 			}
-			struct load_command load_cmd {};
+			struct load_command load_cmd = {};
 			std::memcpy(&load_cmd, cmd_cursor + offset, sizeof(load_cmd));
 			if (load_cmd.cmdsize < sizeof(struct load_command) ||
 				load_cmd.cmdsize > sizeofcmds - offset) {
@@ -304,13 +304,13 @@ std::vector<core::DebugImageRecord> enumerate_loaded_debug_images(std::size_t ma
 			}
 
 			if (load_cmd.cmd == LC_UUID && load_cmd.cmdsize >= sizeof(struct uuid_command)) {
-				struct uuid_command uuid_cmd {};
+				struct uuid_command uuid_cmd = {};
 				std::memcpy(&uuid_cmd, cmd_cursor + offset, sizeof(uuid_cmd));
 				std::memcpy(uuid_bytes.data(), uuid_cmd.uuid, uuid_bytes.size());
 				found_uuid = true;
 			} else if (is_64bit && load_cmd.cmd == LC_SEGMENT_64 &&
 					   load_cmd.cmdsize >= sizeof(struct segment_command_64)) {
-				struct segment_command_64 seg {};
+				struct segment_command_64 seg = {};
 				std::memcpy(&seg, cmd_cursor + offset, sizeof(seg));
 				if (std::strncmp(seg.segname, "__TEXT", 16) == 0) {
 					text_vmaddr = seg.vmaddr;
@@ -319,7 +319,7 @@ std::vector<core::DebugImageRecord> enumerate_loaded_debug_images(std::size_t ma
 				}
 			} else if (!is_64bit && load_cmd.cmd == LC_SEGMENT &&
 					   load_cmd.cmdsize >= sizeof(struct segment_command)) {
-				struct segment_command seg {};
+				struct segment_command seg = {};
 				std::memcpy(&seg, cmd_cursor + offset, sizeof(seg));
 				if (std::strncmp(seg.segname, "__TEXT", 16) == 0) {
 					text_vmaddr = static_cast<uint64_t>(seg.vmaddr);

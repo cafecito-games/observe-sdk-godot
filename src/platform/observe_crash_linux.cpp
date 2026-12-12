@@ -315,7 +315,7 @@ void populate_raw_metadata(LinuxCrashFrozenMetadataRaw &destination,
 }
 
 void restore_default_and_reraise(int signal_number) noexcept {
-	struct sigaction default_action {};
+	struct sigaction default_action = {};
 	default_action.sa_handler = SIG_DFL;
 	::sigemptyset(&default_action.sa_mask);
 	::sigaction(signal_number, &default_action, nullptr);
@@ -382,7 +382,7 @@ void crash_signal_handler(int signal_number, siginfo_t *signal_info, void *raw_u
 	g_signal_artifact.fault_address =
 		(signal_info != nullptr) ? reinterpret_cast<uintptr_t>(signal_info->si_addr) : 0U;
 
-	struct timespec now_ts {};
+	struct timespec now_ts = {};
 	if (::clock_gettime(CLOCK_REALTIME, &now_ts) == 0 && now_ts.tv_sec >= 0) {
 		g_signal_artifact.crash_timestamp_nanoseconds =
 			static_cast<int64_t>(now_ts.tv_sec) * INT64_C(1000000000) +
@@ -689,7 +689,7 @@ core::FrozenSessionMetadata
 collect_linux_host_metadata(const core::FrozenSessionMetadata &base_metadata) {
 	core::FrozenSessionMetadata metadata = base_metadata;
 #if defined(__linux__)
-	struct utsname system_info {};
+	struct utsname system_info = {};
 	if (::uname(&system_info) == 0) {
 		if (metadata.os_name.empty()) {
 			metadata.os_name = system_info.sysname;
@@ -835,7 +835,7 @@ core::Status install_linux_crash_handler(const LinuxCrashHandlerConfig &config) 
 
 	g_handler_reentry_guard.store(0, std::memory_order_release);
 
-	struct sigaction action {};
+	struct sigaction action = {};
 	action.sa_sigaction = crash_signal_handler;
 	::sigemptyset(&action.sa_mask);
 	::sigaddset(&action.sa_mask, SIGPIPE);
@@ -1235,7 +1235,7 @@ discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_direct
 		}
 		++inspected;
 
-		struct stat file_stat {};
+		struct stat file_stat = {};
 		if (::lstat(file_path.c_str(), &file_stat) != 0) {
 			continue;
 		}
@@ -1261,7 +1261,7 @@ discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_direct
 			continue;
 		}
 
-		struct stat opened_stat {};
+		struct stat opened_stat = {};
 		if (::fstat(fd, &opened_stat) != 0 || !S_ISREG(opened_stat.st_mode) ||
 			opened_stat.st_size <= 0 ||
 			static_cast<uint64_t>(opened_stat.st_size) > kLinuxCrashMaxArtifactBytes) {
@@ -1333,7 +1333,7 @@ core::Status cleanup_linux_crash_artifact_file(const std::filesystem::path &cras
 									 "Invalid Linux crash artifact filename");
 	}
 	const std::filesystem::path target_path = crash_directory / std::string(source_filename);
-	struct stat target_stat {};
+	struct stat target_stat = {};
 	if (::lstat(target_path.c_str(), &target_stat) != 0) {
 		if (errno == ENOENT) {
 			return core::Status::success();

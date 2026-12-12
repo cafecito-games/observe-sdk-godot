@@ -207,7 +207,7 @@ core::Status validate_contained_path(const std::filesystem::path &candidate,
 									 "Candidate path could not be canonicalized");
 	}
 
-	struct stat file_stat {};
+	struct stat file_stat = {};
 	if (::lstat(canonical_candidate.c_str(), &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
 		return core::Status::failure(core::ErrorCode::PathRejected,
 									 "Candidate path must resolve to a regular file");

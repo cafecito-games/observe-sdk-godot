@@ -241,7 +241,7 @@ TEST_CASE(
 		CHECK(readonly_result.status.code == ErrorCode::IoError);
 
 		// Verify reconcile did not silently chmod the directory back to 0700.
-		struct stat dir_stat {};
+		struct stat dir_stat = {};
 		REQUIRE(::lstat(readonly_dir.c_str(), &dir_stat) == 0);
 		CHECK((dir_stat.st_mode & 0777) == 0500);
 		(void)::chmod(readonly_dir.c_str(), 0700);

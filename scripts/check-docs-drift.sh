@@ -153,7 +153,7 @@ resolve_extension_bin() {
 
 resolve_manifest_library_relpath() {
     local host_os="$1"
-    python3 -c '
+    "${SCRIPT_DIR}/run-python.sh" -c '
 import sys
 manifest_path, host_os = sys.argv[1], sys.argv[2]
 preferred_keys = (
@@ -191,9 +191,9 @@ if [[ ! -f "${GDEXTENSION_FILE}" ]]; then
 fi
 
 if [[ "${UPDATE_MODE}" -eq 1 ]]; then
-    python3 "${SCRIPT_DIR}/sync-options-schema.py" --write
+    "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/sync-options-schema.py" --write
 else
-    python3 "${SCRIPT_DIR}/sync-options-schema.py" --check
+    "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/sync-options-schema.py" --check
 fi
 
 resolved_godot=""
@@ -286,7 +286,7 @@ if [[ "${UPDATE_MODE}" -eq 1 ]]; then
         rm -f "${stale_xml}"
     done < <(find "${DOC_CLASSES_DIR}" -maxdepth 1 -type f -name 'Observe*.xml' -print0)
     cp "${generated_dir}"/Observe*.xml "${DOC_CLASSES_DIR}/"
-    python3 "${SCRIPT_DIR}/sync-options-schema.py" --check
+    "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/sync-options-schema.py" --check
     echo "[ok] updated ${generated_count} Observe XML doc file(s) in addons/observe/doc_classes/"
     exit 0
 fi

@@ -433,7 +433,7 @@ parse_ledger_state(std::string_view name) noexcept {
 		return Status::failure(ErrorCode::IoError, "failed to open artifact file");
 	}
 
-	struct stat st {};
+	struct stat st = {};
 	if (::fstat(fd, &st) != 0) {
 		::close(fd);
 		return Status::failure(ErrorCode::IoError, "failed to stat opened artifact file");
@@ -2037,7 +2037,7 @@ Status RecoveryLedger::load_ledger_locked() {
 	entries_.clear();
 	const std::filesystem::path ledger_path = ledger_file_path();
 
-	struct stat st {};
+	struct stat st = {};
 	if (::lstat(ledger_path.c_str(), &st) != 0) {
 		if (errno == ENOENT) {
 			return Status::success();
@@ -2137,7 +2137,7 @@ void RecoveryLedger::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
 			continue;
 		}
 		const std::filesystem::path full = qdir / std::string(name);
-		struct stat st {};
+		struct stat st = {};
 		if (::lstat(full.c_str(), &st) != 0) {
 			continue;
 		}
@@ -2278,7 +2278,7 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 				q_entry};
 	}
 
-	struct stat raw_stat {};
+	struct stat raw_stat = {};
 	if (::lstat(artifact_path.c_str(), &raw_stat) != 0) {
 		return {Status::failure(ErrorCode::PathRejected, "crash artifact path does not exist"), {}};
 	}
@@ -2410,7 +2410,7 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 			existing.artifact_filename != artifact_filename) {
 			const std::filesystem::path existing_path =
 				artifacts_directory() / existing.artifact_filename;
-			struct stat existing_stat {};
+			struct stat existing_stat = {};
 			if (::lstat(existing_path.c_str(), &existing_stat) == 0 &&
 				S_ISREG(existing_stat.st_mode)) {
 				quarantine_regular_file_locked(canonical_path, raw_bytes.size(),
@@ -2511,7 +2511,7 @@ RecoveryScanResult RecoveryLedger::initialize() {
 			const std::string name(ent->d_name);
 			if (name.rfind(".tmp-", 0U) == 0U) {
 				const std::filesystem::path target = dir_path / name;
-				struct stat st {};
+				struct stat st = {};
 				if (::lstat(target.c_str(), &st) == 0 &&
 					(S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
 					if (::unlink(target.c_str()) == 0) {
@@ -2582,7 +2582,7 @@ RecoveryScanResult RecoveryLedger::initialize() {
 				continue;
 			}
 			const std::filesystem::path staged = artifacts_dir / entry.artifact_filename;
-			struct stat st {};
+			struct stat st = {};
 			if (::lstat(staged.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
 				entry.state = RecoveryLedgerState::Quarantined;
 				entry.quarantine_reason = "missing_staged_artifact_file";
@@ -2593,7 +2593,7 @@ RecoveryScanResult RecoveryLedger::initialize() {
 		} else if (entry.state == RecoveryLedgerState::Acknowledged &&
 				   !entry.artifact_filename.empty()) {
 			const std::filesystem::path staged = artifacts_dir / entry.artifact_filename;
-			struct stat st {};
+			struct stat st = {};
 			if (::lstat(staged.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
 				if (::unlink(staged.c_str()) == 0) {
 					++result.acknowledged_leftovers_removed;
@@ -2665,7 +2665,7 @@ RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact, std::string_
 		if (!it->second.artifact_filename.empty()) {
 			const std::filesystem::path existing_staged =
 				artifacts_directory() / it->second.artifact_filename;
-			struct stat existing_stat {};
+			struct stat existing_stat = {};
 			if (::lstat(existing_staged.c_str(), &existing_stat) == 0 &&
 				S_ISREG(existing_stat.st_mode)) {
 				if (!source_token.empty() && it->second.source_token.empty()) {
@@ -2722,7 +2722,7 @@ RecoveryLedger::load_and_validate_entry_artifact_locked(RecoveryLedgerEntry &ent
 	}
 
 	const std::filesystem::path staged_path = artifacts_directory() / entry.artifact_filename;
-	struct stat raw_stat {};
+	struct stat raw_stat = {};
 	if (::lstat(staged_path.c_str(), &raw_stat) != 0 || S_ISLNK(raw_stat.st_mode) ||
 		!S_ISREG(raw_stat.st_mode)) {
 		if (S_ISLNK(raw_stat.st_mode)) {
@@ -3195,7 +3195,7 @@ Status RecoveryLedger::quarantine_entry(std::string_view recovery_id, std::strin
 
 	if (!entry.artifact_filename.empty() && is_valid_ledger_filename(entry.artifact_filename)) {
 		const std::filesystem::path staged = artifacts_directory() / entry.artifact_filename;
-		struct stat st {};
+		struct stat st = {};
 		if (::lstat(staged.c_str(), &st) == 0) {
 			if (S_ISREG(st.st_mode)) {
 				const std::size_t sz = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0U;
@@ -3260,7 +3260,7 @@ RecoveryLedger::load_artifact(std::string_view recovery_id) const {
 	}
 
 	const std::filesystem::path staged = artifacts_directory() / it->second.artifact_filename;
-	struct stat raw_stat {};
+	struct stat raw_stat = {};
 	if (::lstat(staged.c_str(), &raw_stat) != 0 || S_ISLNK(raw_stat.st_mode) ||
 		!S_ISREG(raw_stat.st_mode)) {
 		return {Status::failure(ErrorCode::PathRejected, "staged artifact is missing or unsafe"),
