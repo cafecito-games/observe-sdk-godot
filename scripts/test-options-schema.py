@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
 
 """Unit and negative-fixture tests for scripts/sync-options-schema.py."""
 
@@ -22,6 +26,11 @@ SCHEMA_PATH = REPO_ROOT / "scripts" / "options-schema.json"
 GEN_HEADER_REL = Path("src/core/observe_config_schema.gen.h")
 EDITOR_PLUGIN_REL = Path("addons/observe/scripts/observe_editor_plugin.gd")
 OPTIONS_XML_REL = Path("addons/observe/doc_classes/ObserveOptions.xml")
+
+
+def _write_utf8_lf(path: Path, content: str) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(content)
 
 
 def run_sync(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -49,7 +58,7 @@ class OptionsSchemaSyncTests(unittest.TestCase):
         schema_dest = tmp / "scripts" / "options-schema.json"
         schema_dest.parent.mkdir(parents=True, exist_ok=True)
         payload = self._base_schema if schema_override is None else schema_override
-        schema_dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+        _write_utf8_lf(schema_dest, json.dumps(payload, indent=2) + "\n")
         return tmp
 
     def _find_option(self, schema: dict[str, Any], option_id: str) -> dict[str, Any]:
@@ -217,7 +226,7 @@ class OptionsSchemaSyncTests(unittest.TestCase):
         tmp = self._make_temp_repo()
         header_path = tmp / GEN_HEADER_REL
         stale_text = header_path.read_text(encoding="utf-8").replace("kDefaultMaxAttempts = 3U;", "kDefaultMaxAttempts = 9U;")
-        header_path.write_text(stale_text, encoding="utf-8", newline="\n")
+        _write_utf8_lf(header_path, stale_text)
 
         res = run_sync(["--check", "--repo-root", str(tmp)])
         self.assertNotEqual(res.returncode, 0)
@@ -231,7 +240,7 @@ class OptionsSchemaSyncTests(unittest.TestCase):
             '_define_setting("observe/limits/max_attempts", 3,',
             '_define_setting("observe/limits/max_attempts", 7,',
         )
-        plugin_path.write_text(stale_text, encoding="utf-8", newline="\n")
+        _write_utf8_lf(plugin_path, stale_text)
 
         res = run_sync(["--check", "--repo-root", str(tmp)])
         self.assertNotEqual(res.returncode, 0)
@@ -276,7 +285,7 @@ class OptionsSchemaSyncTests(unittest.TestCase):
                 original = xml_path.read_text(encoding="utf-8")
                 self.assertIn(old, original)
                 stale_xml = original.replace(old, new, 1)
-                xml_path.write_text(stale_xml, encoding="utf-8", newline="\n")
+                _write_utf8_lf(xml_path, stale_xml)
 
                 res = run_sync(["--check", "--repo-root", str(tmp)])
                 self.assertNotEqual(res.returncode, 0)
@@ -292,7 +301,7 @@ class OptionsSchemaSyncTests(unittest.TestCase):
             if opt["id"] == "debug":
                 opt["id"] = "enabled_"
                 break
-        schema_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _write_utf8_lf(schema_path, json.dumps(data, indent=2) + "\n")
         res = run_sync(["--check", "--repo-root", str(tmp)])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("enabled_", res.stderr)
@@ -306,7 +315,7 @@ class OptionsSchemaSyncTests(unittest.TestCase):
                 opt["id"] = "sample_1"
             elif opt["id"] == "debug":
                 opt["id"] = "sample1"
-        schema_path2.write_text(json.dumps(data2, indent=2) + "\n", encoding="utf-8")
+        _write_utf8_lf(schema_path2, json.dumps(data2, indent=2) + "\n")
         res2 = run_sync(["--check", "--repo-root", str(tmp2)])
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn("kDefaultSample1", res2.stderr)

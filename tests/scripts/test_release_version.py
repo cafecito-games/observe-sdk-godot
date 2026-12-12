@@ -1,7 +1,13 @@
+#!/usr/bin/env python3
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
 
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +24,7 @@ class ReleaseVersionTests(unittest.TestCase):
 
             def bump(component):
                 return subprocess.check_output(
-                    ["python3", SCRIPT, "--increment", component], cwd=repo, text=True
+                    [sys.executable, SCRIPT, "--increment", component], cwd=repo, text=True
                 ).strip()
 
             git("init", "-q")
@@ -33,10 +39,10 @@ class ReleaseVersionTests(unittest.TestCase):
 
     def test_pushed_tag(self):
         self.assertEqual(subprocess.check_output(
-            ["python3", SCRIPT, "--tag", "v0.1.0"], text=True
+            [sys.executable, SCRIPT, "--tag", "v0.1.0"], text=True
         ), "0.1.0\n")
         for tag in ("1.2.3", "v01.2.3", "v1.2.3+build", "v1.2.3-rc", "v1.2"):
-            result = subprocess.run(["python3", SCRIPT, "--tag", tag], capture_output=True)
+            result = subprocess.run([sys.executable, SCRIPT, "--tag", tag], capture_output=True)
             self.assertNotEqual(result.returncode, 0, tag)
 
 

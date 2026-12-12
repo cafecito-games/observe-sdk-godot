@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
 """Print a stable fingerprint for selected pinned dependencies."""
 
 from __future__ import annotations

@@ -277,7 +277,7 @@ inspect_apple_package_pins() {
     fi
     local identities
     identities="$(
-        python3 -c '
+        "${SCRIPT_DIR}/run-python.sh" -c '
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as handle:
     data = json.load(handle)
