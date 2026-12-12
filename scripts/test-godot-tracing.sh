@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Runs headless Godot tracing, lifecycle-span, and session conformance against
-# a live pinned Observe v0.11.1 server and verifies every correlated trace_id,
+# a live pinned Observe v0.13.0 server and verifies every correlated trace_id,
 # span_id, child span, event, log, metric, feedback, and session rollup via the
 # public Observe Query API.
 
@@ -23,7 +23,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-godot-tracing.sh [--godot <path>] [--binary <path>]
 
-Starts a pinned Observe v0.11.1 server on ephemeral loopback ports, stages
+Starts a pinned Observe v0.13.0 server on ephemeral loopback ports, stages
 addons/observe with the built host GDExtension binary into a temporary Godot
 project, runs the headless tracing & sessions conformance fixture, and verifies
 every stored record via the Observe Query API.
@@ -292,7 +292,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting Observe v0.11.1 on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
+echo "[server] starting Observe v0.13.0 on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
 OBSERVE_TRACING_QUERY_TOKEN="${query_token}" \
 OBSERVE_TRACING_PROJECT_KEY="${project_key}" \
 "${observe_server}" serve --config "${config_file}" >"${server_log}" 2>&1 &
@@ -374,7 +374,7 @@ if [[ ! -s "${result_file}" ]]; then
     exit 1
 fi
 
-echo "[verify] querying live Observe v0.11.1 Query API for trace, transactions, logs, metrics, event, feedback, and sessions"
+echo "[verify] querying live Observe v0.13.0 Query API for trace, transactions, logs, metrics, event, feedback, and sessions"
 python3 - "${query_port}" "${query_token}" "${project_slug}" "${result_file}" <<'PY'
 import json
 import sys
@@ -529,7 +529,7 @@ assert sess["errored"] == 1, sess
 assert sess["crashed"] == 0, sess
 
 print(
-    "[ok] Verified live Observe v0.11.1 trace correlation, lifecycle spans, "
+    "[ok] Verified live Observe v0.13.0 trace correlation, lifecycle spans, "
     "and background/manual session rollups end-to-end."
 )
 PY

@@ -229,7 +229,7 @@ OBSERVE_DIF_UPLOAD_TOKEN="<project-upload-token>" \
 ## 7. Live Observe black-box conformance and `gpm` packaging
 
 ```bash
-# Run all 8 live Observe v0.11.1 black-box conformance suites + standalone demo/ smoke test
+# Run all 8 live Observe v0.13.0 black-box conformance suites + standalone demo/ smoke test
 task build:macos   # or task build:linux on Linux
 task integration   # invokes ./scripts/test-integration.sh
 
@@ -248,5 +248,5 @@ task package:test  # invokes ./scripts/test-package-addon
 | `gpm` fails with exit code 3 on macOS `.framework` symlinks | Upgrade `gpm` to `>= 0.6.1` (`./scripts/fetch-deps.sh gpm-darwin-arm64` or `gpm-linux-amd64`). |
 | `observe.gdextension` check fails mentioning `SwiftGodot` | Remove any `SwiftGodot` entry from `addons/observe/observe.gdextension`; `SwiftGodotEmbed` is the sole embedding owner ([ADR 0008](decisions/0008-cmake-build-and-platform-floors.md)). |
 | Docker Linux build fails with exec format error on Apple Silicon | Enable Rosetta/QEMU `linux/amd64` emulation in Docker Desktop or Colima before running `./scripts/build-linux-docker.sh`. |
-| Live metric Query API returns empty series right after `flush()` | Observe `v0.11.1` flushes metric rollup buckets on a 10-second cadence; integration tests poll `/v1/metrics/query` up to 30 seconds for bucket closure. |
+| Live metric Query API returns empty series right after `flush()` | Observe `v0.13.0` flushes metric rollup buckets on a 10-second cadence; integration tests poll `/v1/metrics/query` up to 30 seconds for bucket closure. |
 | `clang-tidy` skipped in `task lint` | Build `scons tests_only=yes` first to generate `build/core-debug/compile_commands.json`. |

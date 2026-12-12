@@ -50,7 +50,7 @@ Base URL: `https://github.com/cafecito-games/godot/releases/download/v4.7.2-2026
 | Java / Gradle / AGP / NDK | Temurin Java `17.0.19`, Gradle Wrapper `8.11.1`, AGP `8.6.1`, Android SDK `compileSdk 36` / `targetSdk 36` / `minSdk 24` / `buildTools 36.1.0`, NDK `29.0.14206865` | verified | Matches `cafecito-games/godot` `v4.7.2-20261128.1` `config.gradle`. `gradle-8.11.1-bin.zip` SHA-256 `f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6`. |
 | `gpm` | `cafecito-games/godot-package-manager` `>= v0.6.1` (commit `4648c73bdf33d3d99997e6b598499a62df825474`) | verified (ADR 0008) | Required for format-2 shared Android artifacts + contained relative symlinks in macOS `.framework` bundles. Tarball SHA-256s: `darwin_arm64` `4389adc93b69bfa6389d477a854b99bcaf80a2993521a59a667c2b31fb984ce2`, `linux_amd64` `215cfc86a6978bdd12165b1912f099a90a769bf8aceabb79acf4c88b07181c76`, `checksums.txt` `7f99da0ce7e063fac840fb025aff1c6819fca39b3dc4e22b74c7e5339c4ec782`. SPDX: `MIT`. |
 | Task | `go-task/task` `>= 3.40` (local `3.53.1`) | verified | Repository command runner (`Taskfile.yml`). |
-| Observe CLI / server | `cafecito-games/observe` `v0.11.1`, commit `5a3a871ae42642f238ea63f1ed8945b573b9ecf3` | verified | Minimum compatible server version `v0.11.1`. Release SHA-256s: `observe-server_0.11.1_darwin_arm64.tar.gz` `7170f554c0a0f45dc723dfcc4f2b26ebefe8e5a15e2a3117d16ac594e1228e14`, `observe-server_0.11.1_linux_amd64.tar.gz` `db5ad2998beac4aab466067411a4431096167bff070d4742d611f6086c73c08b`, `observe_0.11.1_darwin_arm64.tar.gz` `ec33fbd6785d3eb612484c24d7a45177f4d918f508d60348a64173ff8af2df6a`, `observe_0.11.1_linux_amd64.tar.gz` `727b22647069a0bd39eb83b4f247d674a13595788751dd97b360a0e5bfe48c52`. SPDX: `MIT`. |
+| Observe CLI / server | `cafecito-games/observe` `v0.13.0`, commit `91cf24df5d94543113704e44ec2cbe18cf901fb8` | verified | Minimum compatible server version `v0.11.1`; live conformance target `v0.13.0`. Release SHA-256s: `observe-server_0.13.0_darwin_arm64.tar.gz` `d8310ffd7d05eeff7fa71627d98a623856d113e07c09881ce8a81e204229ad02`, `observe-server_0.13.0_linux_amd64.tar.gz` `d5d44e1e74001ef92a4f51b4a110cdb3de70d6ad2bcf0217c5b1680a3f811ec7`, `observe_0.13.0_darwin_arm64.tar.gz` `d2ad49105bc3e87fca5fe3361674c8e97bb556794f6164e7ada8e57439cb2b06`, `observe_0.13.0_linux_amd64.tar.gz` `f69aed28322b375351d4252b494bcfeb112aa78974714000821185a89c01593d`. SPDX: `MIT`. |
 | doctest (test-only) | `doctest/doctest` tag `v2.5.3`, commit `2d0a9359a60c51affe2a9bebb1be1dca47868151` | verified | C++20 unit-test framework (`doctest/doctest.h`). Tarball `doctest-v2.5.3.tar.gz` (2,245,013 B), SHA-256 `174ebc4e769928959614789c5b4e9c3d0a0f81a62bb608756b127bfebfb21331`. Test-only; never linked into production binaries. SPDX: `MIT`. |
 
 ## Parity-only references
@@ -60,7 +60,7 @@ These inputs inform behavior but never enter a production dependency graph.
 | Reference | Identity | Allowed use |
 | --- | --- | --- |
 | sentry-godot | `2.6.0`, `dc25bf634b50dd52334bef3b5c761e6529aa0934` | API/capability review and independently authored conformance expectations; never a production dependency |
-| Observe source | `v0.11.1`, `5a3a871ae42642f238ea63f1ed8945b573b9ecf3` | Fixtures, protocol verification, and public ingest/Query API integration; no import of server internals |
+| Observe source | `v0.13.0`, `91cf24df5d94543113704e44ec2cbe18cf901fb8` | Fixtures, protocol verification, and public ingest/Query API integration; no import of server internals |
 
 ## License, notices, and security inventory
 

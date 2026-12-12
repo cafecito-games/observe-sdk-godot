@@ -50,11 +50,11 @@ Every item below must pass on the exact release-candidate commit before tagging 
 - [ ] `task docs:check` passes with zero drift between registered C++ API and
       `addons/observe/doc_classes/Observe*.xml`.
 
-### Core, sanitizer, and live Observe `v0.11.1` conformance
+### Core, sanitizer, and live Observe `v0.13.0` conformance
 
 - [ ] `task test` passes all C++20 `doctest` suites and Apple Swift Testing suites.
 - [ ] `task test:sanitizers` passes all C++20 `doctest` suites under both ASan/UBSan and TSan.
-- [ ] `./scripts/test-integration.sh` passes **all 8** live Observe `v0.11.1` black-box suites
+- [ ] `./scripts/test-integration.sh` passes **all 8** live Observe `v0.13.0` black-box suites
       (`wire-blackbox`, `godot-api`, `godot-logger`, `godot-attachments`, `godot-metrics`,
       `godot-tracing`, `crash-symbolication`, `demo-smoke`).
 

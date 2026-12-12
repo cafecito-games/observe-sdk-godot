@@ -4,7 +4,7 @@
 #
 # Runs headless Godot with automatic frame and memory metrics enabled alongside
 # manual increment, counter, gauge, distribution, and duration metrics inside an active ObserveSpan,
-# verifies stopped-SDK silence, flushes into a live Observe v0.11.1 server, and
+# verifies stopped-SDK silence, flushes into a live Observe v0.13.0 server, and
 # validates all stored metrics and trace correlation via the Observe Query API.
 
 set -euo pipefail
@@ -24,7 +24,7 @@ usage() {
 Usage: scripts/test-godot-metrics.sh [--godot <path>] [--binary <path>]
 
 Stages addons/observe with the built host GDExtension binary into a temporary
-project, launches a live Observe v0.11.1 server on ephemeral loopback ports,
+project, launches a live Observe v0.13.0 server on ephemeral loopback ports,
 runs the headless Godot metrics conformance suite, and verifies all stored
 metrics and trace correlation via the Observe Query API.
 
@@ -290,7 +290,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting Observe v0.11.1 on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
+echo "[server] starting Observe v0.13.0 on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
 OBSERVE_METRICS_QUERY_TOKEN="${query_token}" \
 OBSERVE_METRICS_PROJECT_KEY="${project_key}" \
 "${observe_server}" serve --config "${config_file}" >"${server_log}" 2>&1 &
@@ -373,7 +373,7 @@ if [[ ! -s "${trace_summary}" ]]; then
     exit 1
 fi
 
-echo "[verify] querying live Observe v0.11.1 Query API for stored manual and automatic metrics"
+echo "[verify] querying live Observe v0.13.0 Query API for stored manual and automatic metrics"
 python3 - "${query_port}" "${query_token}" "${project_slug}" "${trace_summary}" <<'PY'
 import json
 import sys
@@ -599,5 +599,5 @@ assert len(trace_resp.get("logs", [])) >= 1, trace_resp
 assert trace_resp["logs"][0]["trace_id"] == expected_trace_id, trace_resp
 assert trace_resp["logs"][0]["span_id"] == expected_span_id, trace_resp
 
-print("[ok] Live Observe v0.11.1 Query API verified all manual + automatic metrics, attributes, values, and trace correlation.")
+print("[ok] Live Observe v0.13.0 Query API verified all manual + automatic metrics, attributes, values, and trace correlation.")
 PY
