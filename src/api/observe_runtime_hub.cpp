@@ -51,6 +51,11 @@ public:
 		callback_ = std::move(callback);
 	}
 
+	void set_diagnostic_callback(BackendDiagnosticCallback callback) override {
+		std::lock_guard<std::mutex> lock(mutex_);
+		diagnostic_callback_ = std::move(callback);
+	}
+
 	core::Status start(const core::ObserveConfig &config) override {
 		std::shared_ptr<transport::DeliveryEngine> old_engine;
 		{
@@ -143,16 +148,18 @@ public:
 	core::Status shutdown(uint32_t timeout_ms) override {
 		std::shared_ptr<transport::DeliveryEngine> old_engine;
 		DeliveryOutcomeCallback callback_copy;
+		BackendDiagnosticCallback diagnostic_callback_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			old_engine = std::move(engine_);
 			callback_copy = callback_;
+			diagnostic_callback_copy = diagnostic_callback_;
 		}
 		if (!old_engine) {
 			return core::Status::success();
 		}
 		const core::Status shutdown_status = old_engine->shutdown(timeout_ms);
-		dispatch_outcomes(old_engine->drain_outcomes(), callback_copy);
+		dispatch_outcomes(old_engine->drain_outcomes(), callback_copy, diagnostic_callback_copy);
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			last_stats_ = to_snapshot(old_engine->stats());
@@ -170,6 +177,7 @@ public:
 	void poll_outcomes() override {
 		std::vector<transport::DeliveryOutcome> outcomes;
 		DeliveryOutcomeCallback callback_copy;
+		BackendDiagnosticCallback diagnostic_callback_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (!engine_) {
@@ -177,8 +185,9 @@ public:
 			}
 			outcomes = engine_->drain_outcomes();
 			callback_copy = callback_;
+			diagnostic_callback_copy = diagnostic_callback_;
 		}
-		dispatch_outcomes(outcomes, callback_copy);
+		dispatch_outcomes(outcomes, callback_copy, diagnostic_callback_copy);
 	}
 
 	DeliveryStatsSnapshot stats() const override {
@@ -212,22 +221,30 @@ private:
 	}
 
 	static void dispatch_outcomes(const std::vector<transport::DeliveryOutcome> &outcomes,
-								  const DeliveryOutcomeCallback &callback) {
-		if (!callback) {
-			return;
-		}
+								  const DeliveryOutcomeCallback &callback,
+								  const BackendDiagnosticCallback &diagnostic_callback) {
 		for (const transport::DeliveryOutcome &outcome : outcomes) {
 			if (outcome.kind == transport::DeliveryOutcome::Kind::Acknowledged) {
+				if (!callback) {
+					continue;
+				}
 				for (const std::string &event_id : outcome.event_ids) {
 					callback(event_id, core::ErrorCode::Ok, {});
 				}
 			} else if (outcome.kind == transport::DeliveryOutcome::Kind::PermanentFailure) {
+				if (!callback) {
+					continue;
+				}
 				if (outcome.event_ids.empty()) {
 					callback({}, outcome.error_code, outcome.message);
 				} else {
 					for (const std::string &event_id : outcome.event_ids) {
 						callback(event_id, outcome.error_code, outcome.message);
 					}
+				}
+			} else if (outcome.kind == transport::DeliveryOutcome::Kind::Diagnostic) {
+				if (diagnostic_callback && !outcome.message.empty()) {
+					diagnostic_callback(core::SeverityLevel::Warning, outcome.message);
 				}
 			}
 		}
@@ -237,6 +254,7 @@ private:
 	std::shared_ptr<transport::DeliveryEngine> engine_;
 	DeliveryStatsSnapshot last_stats_;
 	DeliveryOutcomeCallback callback_;
+	BackendDiagnosticCallback diagnostic_callback_;
 };
 
 } // namespace
@@ -246,6 +264,9 @@ ObserveRuntimeHub::ObserveRuntimeHub() : sink_(std::make_unique<DeliveryEngineBa
 		[this](const std::string &event_id, core::ErrorCode code, const std::string &message) {
 			on_delivery_outcome(event_id, code, message);
 		});
+	sink_->set_diagnostic_callback([this](core::SeverityLevel level, const std::string &message) {
+		record_diagnostic(level, message);
+	});
 	hook_registry_.set_diagnostic_callback(
 		[this](core::ErrorCode /*code*/, std::string_view message) {
 			record_diagnostic(core::SeverityLevel::Error, std::string(message));
@@ -278,6 +299,9 @@ void ObserveRuntimeHub::set_backend_sink(std::unique_ptr<TelemetryBackendSink> s
 		[this](const std::string &event_id, core::ErrorCode code, const std::string &message) {
 			on_delivery_outcome(event_id, code, message);
 		});
+	sink_->set_diagnostic_callback([this](core::SeverityLevel level, const std::string &message) {
+		record_diagnostic(level, message);
+	});
 }
 
 void ObserveRuntimeHub::set_main_thread_wakeup(std::function<void()> wakeup) {
@@ -325,6 +349,9 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	{
 		std::lock_guard<std::mutex> lock(sink_mutex_);
 		sink_status = sink_->start(config);
+		if (sink_status.ok()) {
+			last_shutdown_status_ = core::Status::success();
+		}
 	}
 	if (!sink_status.ok()) {
 		(void)lifecycle_.fail_initialize();
@@ -386,9 +413,12 @@ core::Status ObserveRuntimeHub::flush(uint32_t timeout_ms) {
 
 core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 	const core::LifecycleState state = lifecycle_.state();
-	if (state == core::LifecycleState::Uninitialized || state == core::LifecycleState::Stopped ||
-		state == core::LifecycleState::Disabled) {
+	if (state == core::LifecycleState::Uninitialized || state == core::LifecycleState::Disabled) {
 		return core::Status::success();
+	}
+	if (state == core::LifecycleState::Stopped) {
+		std::lock_guard<std::mutex> lock(sink_mutex_);
+		return last_shutdown_status_;
 	}
 
 	const core::ObserveConfig previous_config =
@@ -420,6 +450,7 @@ core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 		if (sink_) {
 			sink_status = sink_->shutdown(timeout_ms);
 		}
+		last_shutdown_status_ = sink_status;
 	}
 
 	(void)lifecycle_.complete_shutdown();

@@ -1230,8 +1230,9 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 												 : persist_outcome.status.code;
 		const std::string detail =
 			persist_outcome.rejected_due_to_cap
-				? "envelope failed permanently because spool cap is occupied by higher-priority "
-				  "work"
+				? (persist_outcome.status.message.empty()
+					   ? "envelope rejected due to spool byte cap"
+					   : "spool capacity rejection: " + persist_outcome.status.message)
 				: (persist_outcome.committed_on_disk
 					   ? "spool sync failed after file commit; preserving committed spool file: " +
 							 persist_outcome.status.message

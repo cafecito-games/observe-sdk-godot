@@ -1441,6 +1441,9 @@ TEST_CASE("spool persist failure and cap rejection never issue HTTP, fail flush 
 				if (outcome.kind == DeliveryOutcome::Kind::PermanentFailure &&
 					outcome.error_code == ErrorCode::SizeLimitExceeded) {
 					saw_size_limit_perm = true;
+					CHECK(outcome.message.find("exceeds total spool byte cap") !=
+						  std::string::npos);
+					CHECK(outcome.message.find("higher-priority") == std::string::npos);
 				}
 			}
 			CHECK(saw_size_limit_perm);
