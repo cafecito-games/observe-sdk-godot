@@ -19,7 +19,9 @@ DEFAULT_DOCTEST_DIR = os.path.join(DEPS_CACHE, "src", "doctest")
 SCONS_CACHE_DIR = os.environ.get("OBSERVE_SCONS_CACHE", "").strip()
 
 if SCONS_CACHE_DIR:
-    CacheDir(os.path.abspath(os.path.expanduser(SCONS_CACHE_DIR)))
+    scons_cache_dir = os.path.abspath(os.path.expanduser(SCONS_CACHE_DIR))
+    os.makedirs(os.path.dirname(scons_cache_dir), exist_ok=True)
+    CacheDir(scons_cache_dir)
 
 # Parse Observe-specific options before passing remaining arguments to godot-cpp.
 def parse_bool_arg(name, default):
