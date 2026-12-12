@@ -226,6 +226,7 @@ private:
 	ScopeBridge scope_bridge_;
 	core::HookRegistry hook_registry_;
 
+	mutable std::mutex shutdown_mutex_;
 	mutable std::mutex sink_mutex_;
 	std::unique_ptr<TelemetryBackendSink> sink_;
 	core::Status last_shutdown_status_ = core::Status::success();

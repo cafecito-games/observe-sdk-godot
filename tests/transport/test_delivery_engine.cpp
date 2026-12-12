@@ -2452,6 +2452,13 @@ TEST_CASE("standalone client reports restore counts on encode/persist failures w
 				std::string::npos);
 			CHECK(engine2.stats().client_reports_sent == 1U);
 			CHECK(engine2.stats().acknowledged == 0U);
+			for (const DeliveryOutcome &outcome : engine2.drain_outcomes()) {
+				CHECK(outcome.kind != DeliveryOutcome::Kind::Acknowledged);
+				CHECK(outcome.kind != DeliveryOutcome::Kind::PermanentFailure);
+				for (const std::string &event_id : outcome.event_ids) {
+					CHECK(event_id != "client_report");
+				}
+			}
 			REQUIRE(engine2.shutdown(2000U).ok());
 		}
 	}
@@ -2714,6 +2721,13 @@ TEST_CASE("post-rename spool sync failure preserves single ownership for client 
 				std::string::npos);
 			CHECK(engine2.stats().client_reports_sent == 1U);
 			CHECK(engine2.stats().acknowledged == 0U);
+			for (const DeliveryOutcome &outcome : engine2.drain_outcomes()) {
+				CHECK(outcome.kind != DeliveryOutcome::Kind::Acknowledged);
+				CHECK(outcome.kind != DeliveryOutcome::Kind::PermanentFailure);
+				for (const std::string &event_id : outcome.event_ids) {
+					CHECK(event_id != "client_report");
+				}
+			}
 			REQUIRE(engine2.shutdown(2000U).ok());
 		}
 	}
@@ -3115,6 +3129,122 @@ TEST_CASE("shutdown reports SizeLimitExceeded when persisting pending work evict
 			CHECK(!engine1.stats_tracker().has_pending_discards());
 		}
 	}
+}
+
+TEST_CASE("Split batch publishes first-half completion before second-half HTTP finishes") {
+	ScopedTempDir tmp("observe_split_batch_early_flush");
+
+	const EventRecord event2 =
+		make_event("81000000000000000000000000000002", std::string(1500U, 'a'));
+	const EventRecord event3 =
+		make_event("81000000000000000000000000000003", std::string(1500U, 'b'));
+	const std::vector<uint8_t> single_bytes =
+		make_encoded_event_bytes(event2.event_id, event2.message, PriorityClass::Error);
+	const std::size_t split_envelope_cap = single_bytes.size() + 256U;
+	REQUIRE(split_envelope_cap < single_bytes.size() * 2U);
+
+	std::mutex gate_mutex;
+	std::condition_variable gate_cv;
+	bool seq1_entered = false;
+	bool release_seq1 = false;
+	bool seq3_entered = false;
+	bool release_seq3 = false;
+
+	auto fake_http = std::make_shared<FakeHttpTransportAdapter>([&](const HttpRequest &request,
+																	const std::atomic<bool> &cancel,
+																	std::size_t) -> HttpResponse {
+		const std::string body = body_as_string(request.body);
+		if (body.find("81000000000000000000000000000001") != std::string::npos) {
+			{
+				std::lock_guard<std::mutex> lock(gate_mutex);
+				seq1_entered = true;
+			}
+			gate_cv.notify_all();
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			gate_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+				return release_seq1 || cancel.load(std::memory_order_acquire);
+			});
+			return make_http_status(200);
+		}
+		if (body.find(event2.event_id) != std::string::npos) {
+			return make_http_status(400);
+		}
+		if (body.find(event3.event_id) != std::string::npos) {
+			{
+				std::lock_guard<std::mutex> lock(gate_mutex);
+				seq3_entered = true;
+			}
+			gate_cv.notify_all();
+			std::unique_lock<std::mutex> lock(gate_mutex);
+			gate_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+				return release_seq3 || cancel.load(std::memory_order_acquire);
+			});
+			return make_http_status(200);
+		}
+		return make_http_status(200);
+	});
+
+	FlushRegistrationLatch registration_latch;
+	auto hooks = make_fast_hooks();
+	hooks.on_flush_waiter_registered_hook = [&](uint64_t live_watermark,
+												uint64_t recovery_watermark) {
+		registration_latch.record(live_watermark, recovery_watermark);
+	};
+
+	ObserveConfig config = make_test_config(tmp.path);
+	config.batch_size = 10U;
+	config.flush_interval_ms = 5U;
+	config.max_envelope_bytes = split_envelope_cap;
+	config.max_attachment_bytes = split_envelope_cap;
+
+	DeliveryEngine engine(config, fake_http, hooks);
+	REQUIRE(engine.start().ok());
+
+	// Hold the worker on sequence 1.
+	REQUIRE(
+		engine.enqueue_event(make_event("81000000000000000000000000000001", "hold")).accepted());
+	{
+		std::unique_lock<std::mutex> lock(gate_mutex);
+		REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return seq1_entered; }));
+	}
+
+	// Enqueue sequence 2 and register a flush waiter specifically at watermark 2.
+	REQUIRE(engine.enqueue_event(event2).accepted());
+	FlushResult flush_watermark2;
+	std::thread waiter2([&]() { flush_watermark2 = engine.flush(1500U); });
+	REQUIRE(registration_latch.wait_for_count(1U));
+
+	// Enqueue sequence 3 so sequences 2 and 3 batch together and split on size limit.
+	REQUIRE(engine.enqueue_event(event3).accepted());
+
+	{
+		std::lock_guard<std::mutex> lock(gate_mutex);
+		release_seq1 = true;
+	}
+	gate_cv.notify_all();
+
+	// Waiter 2 must complete with PermanentFailure(1) even while sequence 3 stays blocked in HTTP.
+	{
+		std::unique_lock<std::mutex> lock(gate_mutex);
+		REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return seq3_entered; }));
+	}
+	waiter2.join();
+	CHECK(flush_watermark2.completed);
+	CHECK(flush_watermark2.watermark == 2U);
+	CHECK(flush_watermark2.status.code == ErrorCode::PermanentFailure);
+	CHECK(flush_watermark2.permanent_failures_in_watermark == 1U);
+
+	{
+		std::lock_guard<std::mutex> lock(gate_mutex);
+		release_seq3 = true;
+	}
+	gate_cv.notify_all();
+
+	const FlushResult flush_watermark3 = engine.flush(2000U);
+	CHECK(flush_watermark3.completed);
+	CHECK(flush_watermark3.status.ok());
+	CHECK(flush_watermark3.permanent_failures_in_watermark == 0U);
+	REQUIRE(engine.shutdown(2000U).ok());
 }
 
 #if defined(__APPLE__)

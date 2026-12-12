@@ -268,6 +268,8 @@ private:
 	};
 
 	void worker_main();
+	void publish_live_leaf_completion(uint64_t completed_max_sequence,
+									  const std::optional<FailureRange> &failure_range);
 	void process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
 					   BatchProcessResult &result);
 	[[nodiscard]] PersistEnvelopeOutcome

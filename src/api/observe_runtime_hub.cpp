@@ -73,6 +73,7 @@ public:
 		}
 		std::lock_guard<std::mutex> lock(mutex_);
 		engine_ = std::move(new_engine);
+		last_shutdown_status_ = core::Status::success();
 		return core::Status::success();
 	}
 
@@ -156,13 +157,15 @@ public:
 			diagnostic_callback_copy = diagnostic_callback_;
 		}
 		if (!old_engine) {
-			return core::Status::success();
+			std::lock_guard<std::mutex> lock(mutex_);
+			return last_shutdown_status_;
 		}
 		const core::Status shutdown_status = old_engine->shutdown(timeout_ms);
 		dispatch_outcomes(old_engine->drain_outcomes(), callback_copy, diagnostic_callback_copy);
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			last_stats_ = to_snapshot(old_engine->stats());
+			last_shutdown_status_ = shutdown_status;
 		}
 		return shutdown_status;
 	}
@@ -253,6 +256,7 @@ private:
 	mutable std::mutex mutex_;
 	std::shared_ptr<transport::DeliveryEngine> engine_;
 	DeliveryStatsSnapshot last_stats_;
+	core::Status last_shutdown_status_ = core::Status::success();
 	DeliveryOutcomeCallback callback_;
 	BackendDiagnosticCallback diagnostic_callback_;
 };
@@ -412,6 +416,7 @@ core::Status ObserveRuntimeHub::flush(uint32_t timeout_ms) {
 }
 
 core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
+	std::lock_guard<std::mutex> shutdown_lock(shutdown_mutex_);
 	const core::LifecycleState state = lifecycle_.state();
 	if (state == core::LifecycleState::Uninitialized || state == core::LifecycleState::Disabled) {
 		return core::Status::success();

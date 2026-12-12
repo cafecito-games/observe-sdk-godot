@@ -895,14 +895,16 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 			if (has_client_report || is_client_report_only) {
 				stats_.add_client_reports_sent(1U);
 			}
-			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::Acknowledged,
-				.error_code = core::ErrorCode::Ok,
-				.http_status_code = response.status_code,
-				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = "envelope acknowledged",
-			});
+			if (!is_client_report_only) {
+				push_outcome(DeliveryOutcome{
+					.kind = DeliveryOutcome::Kind::Acknowledged,
+					.error_code = core::ErrorCode::Ok,
+					.http_status_code = response.status_code,
+					.sequence = batch_max_seq,
+					.event_ids = event_ids,
+					.message = "envelope acknowledged",
+				});
+			}
 			result.acknowledged = true;
 			result.error_code = core::ErrorCode::Ok;
 			return result;
@@ -934,12 +936,15 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 					: "permanent HTTP status " + std::to_string(response.status_code) +
 						  (response.diagnostic.empty() ? "" : (": " + response.diagnostic));
 			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::PermanentFailure,
+				.kind = is_client_report_only ? DeliveryOutcome::Kind::Diagnostic
+											  : DeliveryOutcome::Kind::PermanentFailure,
 				.error_code = core::ErrorCode::PermanentFailure,
 				.http_status_code = response.status_code,
 				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = detail,
+				.event_ids = is_client_report_only ? std::vector<std::string>{} : event_ids,
+				.message = is_client_report_only
+							   ? "standalone client report delivery failed: " + detail
+							   : detail,
 			});
 			result.permanent_failure = true;
 			result.error_code = core::ErrorCode::PermanentFailure;
@@ -971,12 +976,15 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 										  : "") +
 				(response.diagnostic.empty() ? "" : (": " + response.diagnostic));
 			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::PermanentFailure,
+				.kind = is_client_report_only ? DeliveryOutcome::Kind::Diagnostic
+											  : DeliveryOutcome::Kind::PermanentFailure,
 				.error_code = terminal_code,
 				.http_status_code = response.status_code,
 				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = detail,
+				.event_ids = is_client_report_only ? std::vector<std::string>{} : event_ids,
+				.message = is_client_report_only
+							   ? "standalone client report delivery failed: " + detail
+							   : detail,
 			});
 			result.permanent_failure = true;
 			result.error_code = terminal_code;
@@ -1063,6 +1071,19 @@ DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
 	outcome.entry = persist_result.entry;
 	outcome.status = core::Status::success();
 	return outcome;
+}
+
+void DeliveryEngine::publish_live_leaf_completion(
+	uint64_t completed_max_sequence, const std::optional<FailureRange> &failure_range) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (failure_range.has_value()) {
+		flush_tracker_.record_live_failure(failure_range->min_sequence,
+										   failure_range->max_sequence);
+	}
+	if (completed_max_sequence > 0U) {
+		flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
+	}
+	completion_cv_.notify_all();
 }
 
 void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
@@ -1164,11 +1185,12 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 
 		const uint64_t record_count = batch_items.size();
 		stats_.add_permanent_failures(record_count);
-		result.failed_ranges.push_back(FailureRange{
+		const FailureRange failure_range{
 			.min_sequence = batch_min_seq,
 			.max_sequence = batch_max_seq,
 			.count = record_count,
-		});
+		};
+		result.failed_ranges.push_back(failure_range);
 		if (result.persistence_failure_status.ok()) {
 			result.persistence_failure_status = encode_status;
 		}
@@ -1186,9 +1208,11 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.event_ids = event_ids,
 			.message = "wire encoding failed: " + encode_status.message,
 		});
-		if (!effective_persist_only) {
-			result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
+		const uint64_t completed_seq = effective_persist_only ? 0U : batch_max_seq;
+		if (completed_seq > 0U) {
+			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
+		publish_live_leaf_completion(completed_seq, failure_range);
 		return;
 	}
 
@@ -1211,11 +1235,12 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		}
 		const uint64_t record_count = batch_items.size();
 		stats_.add_permanent_failures(record_count);
-		result.failed_ranges.push_back(FailureRange{
+		const FailureRange failure_range{
 			.min_sequence = batch_min_seq,
 			.max_sequence = batch_max_seq,
 			.count = record_count,
-		});
+		};
+		result.failed_ranges.push_back(failure_range);
 		if (persist_outcome.rejected_due_to_cap) {
 			stats_.add_evicted_spool(1U);
 		}
@@ -1248,9 +1273,11 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.event_ids = event_ids,
 			.message = detail,
 		});
-		if (!effective_persist_only) {
-			result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
+		const uint64_t completed_seq = effective_persist_only ? 0U : batch_max_seq;
+		if (completed_seq > 0U) {
+			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
+		publish_live_leaf_completion(completed_seq, failure_range);
 		return;
 	}
 
@@ -1269,14 +1296,17 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		result.cancelled = true;
 		return;
 	}
+	std::optional<FailureRange> failure_range;
 	if (attempt_result.permanent_failure) {
-		result.failed_ranges.push_back(FailureRange{
+		failure_range = FailureRange{
 			.min_sequence = batch_min_seq,
 			.max_sequence = batch_max_seq,
 			.count = batch_items.size(),
-		});
+		};
+		result.failed_ranges.push_back(*failure_range);
 	}
 	result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
+	publish_live_leaf_completion(batch_max_seq, failure_range);
 }
 
 DeliveryEngine::RecoveredProcessResult
@@ -1300,7 +1330,8 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 	}
 
 	std::vector<std::string> event_ids;
-	if (!entry.event_id.empty() && entry.event_id != "batch") {
+	if (!entry.is_client_report_only && !entry.event_id.empty() && entry.event_id != "batch" &&
+		entry.event_id != "client_report") {
 		event_ids.push_back(entry.event_id);
 	}
 
@@ -1497,12 +1528,6 @@ void DeliveryEngine::worker_main() {
 			in_flight_record_count_ = in_flight_record_count_ >= batch_items.size()
 										  ? in_flight_record_count_ - batch_items.size()
 										  : 0U;
-			for (const FailureRange &range : batch_result.failed_ranges) {
-				flush_tracker_.record_live_failure(range.min_sequence, range.max_sequence);
-			}
-			if (batch_result.completed_max_sequence > 0U) {
-				flush_tracker_.advance_completed_live_sequence(batch_result.completed_max_sequence);
-			}
 			if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
 				if (!batch_result.persistence_failure_status.ok()) {
 					shutdown_status_ = batch_result.persistence_failure_status;
