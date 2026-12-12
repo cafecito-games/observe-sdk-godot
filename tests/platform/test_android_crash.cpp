@@ -301,10 +301,34 @@ TEST_CASE("Android JNI HTTP response marshalling, redaction, and cancellation") 
 		CHECK(response.headers[1].second == "30");
 		CHECK(response.body.size() == 256U);
 		CHECK(response.response_truncated);
+		CHECK(response.request_transmitted);
 		CHECK(response.diagnostic.find("supersecret123") == std::string::npos);
 		CHECK(response.diagnostic.find("tok999") == std::string::npos);
 		CHECK(response.diagnostic.find("[REDACTED]") != std::string::npos);
 		CHECK(redact_android_http_diagnostic("project_key=abc123") == "project_key=[REDACTED]");
+
+		// Lost acknowledgement: status_code == 0 with network_error == true preserves
+		// request_transmitted == true from Java HttpURLConnection output transmission.
+		AndroidNativeHttpResult lost_ack;
+		lost_ack.status_code = 0;
+		lost_ack.network_error = true;
+		lost_ack.request_transmitted = true;
+		lost_ack.diagnostic = "EOF reading response after body sent";
+		const HttpResponse lost_ack_resp = marshal_android_http_response(lost_ack, 256U);
+		CHECK(lost_ack_resp.status_code == 0);
+		CHECK(lost_ack_resp.network_error);
+		CHECK(lost_ack_resp.request_transmitted);
+
+		// True offline: status_code == 0 with request_transmitted == false remains false.
+		AndroidNativeHttpResult offline;
+		offline.status_code = 0;
+		offline.network_error = true;
+		offline.request_transmitted = false;
+		offline.diagnostic = "ConnectException";
+		const HttpResponse offline_resp = marshal_android_http_response(offline, 256U);
+		CHECK(offline_resp.status_code == 0);
+		CHECK(offline_resp.network_error);
+		CHECK_FALSE(offline_resp.request_transmitted);
 	}
 
 	SUBCASE("Delegating adapter forwards cross-thread cancellation promptly") {

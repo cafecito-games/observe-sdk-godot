@@ -32,6 +32,7 @@ public:
 	using ClockFn = std::function<double()>;
 	using SessionEnqueueFn = std::function<core::Status(core::SessionRecord)>;
 	using EmitPredicateFn = std::function<bool()>;
+	using SessionChangedFn = std::function<void(const std::optional<core::SessionRecord> &)>;
 
 	explicit SessionCoordinator(ClockFn clock = {});
 	~SessionCoordinator() = default;
@@ -68,6 +69,10 @@ public:
 	/// Increments the active session's error counter and updates its timestamp. Thread-safe.
 	void increment_active_session_errors();
 
+	/// Registers a callback invoked outside `session_mutex_` whenever the active session starts,
+	/// rotates, or ends. Pass an empty function to clear. Thread-safe.
+	void set_session_changed_callback(SessionChangedFn callback);
+
 	/// Returns a thread-safe snapshot copy of the currently active session, if any.
 	[[nodiscard]] std::optional<core::SessionRecord> active_session_snapshot() const;
 
@@ -86,6 +91,7 @@ private:
 
 	[[nodiscard]] double now_seconds() const noexcept;
 	void finalize_ending_session(core::SessionRecord &session) const noexcept;
+	void notify_session_changed(const std::optional<core::SessionRecord> &session);
 
 	ClockFn clock_;
 	std::recursive_mutex transition_mutex_;
@@ -96,6 +102,7 @@ private:
 	uint64_t next_session_token_ = 1U;
 	uint64_t next_end_id_ = 1U;
 	uint64_t committed_sequence_ = 0U;
+	SessionChangedFn on_session_changed_;
 };
 
 } // namespace observe::api

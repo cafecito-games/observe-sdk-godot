@@ -119,13 +119,28 @@ void DeliveryEngineBackendSink::set_outcomes_available_callback(std::function<vo
 	}
 }
 
+void DeliveryEngineBackendSink::set_recovery_lifecycle_callback(
+	transport::RecoveryLifecycleCallback callback) {
+	std::shared_ptr<transport::DeliveryEngine> engine_copy;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		recovery_lifecycle_callback_ = callback;
+		engine_copy = engine_;
+	}
+	if (engine_copy) {
+		engine_copy->set_recovery_lifecycle_callback(std::move(callback));
+	}
+}
+
 core::Status DeliveryEngineBackendSink::start(const core::ObserveConfig &config) {
 	std::shared_ptr<transport::DeliveryEngine> old_engine;
 	std::function<void()> outcomes_wakeup_copy;
+	transport::RecoveryLifecycleCallback recovery_callback_copy;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		old_engine = std::move(engine_);
 		outcomes_wakeup_copy = outcomes_available_callback_;
+		recovery_callback_copy = recovery_lifecycle_callback_;
 	}
 	if (old_engine) {
 		(void)old_engine->shutdown(0U);
@@ -135,9 +150,13 @@ core::Status DeliveryEngineBackendSink::start(const core::ObserveConfig &config)
 	if (outcomes_wakeup_copy) {
 		new_engine->set_outcomes_available_callback(outcomes_wakeup_copy);
 	}
+	if (recovery_callback_copy) {
+		new_engine->set_recovery_lifecycle_callback(recovery_callback_copy);
+	}
 	const core::Status start_status = new_engine->start();
 	if (!start_status.ok()) {
 		new_engine->set_outcomes_available_callback({});
+		new_engine->set_recovery_lifecycle_callback({});
 		return start_status;
 	}
 	{
@@ -201,6 +220,28 @@ core::Status DeliveryEngineBackendSink::enqueue_session(core::SessionRecord reco
 									 "Delivery engine is not running.");
 	}
 	return engine_copy->enqueue_session(std::move(record)).status;
+}
+
+core::Status DeliveryEngineBackendSink::enqueue_recovery_batch(std::string recovery_id,
+															   core::TelemetryBatch batch,
+															   bool includes_crashed_session) {
+	std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+	if (!engine_copy) {
+		return core::Status::failure(core::ErrorCode::ShuttingDown,
+									 "Delivery engine is not running.");
+	}
+	return engine_copy
+		->enqueue_recovery_batch(std::move(recovery_id), std::move(batch), includes_crashed_session)
+		.status;
+}
+
+std::vector<transport::SpoolEntry>
+DeliveryEngineBackendSink::active_recovery_spool_entries() const {
+	std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+	if (!engine_copy) {
+		return {};
+	}
+	return engine_copy->active_recovery_spool_entries();
 }
 
 core::Status DeliveryEngineBackendSink::flush(uint32_t timeout_ms) {

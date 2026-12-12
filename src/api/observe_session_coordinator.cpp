@@ -154,26 +154,36 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 
 	bool admitted = false;
 	ScopeExit finish_start_guard([this, installed_token, &admitted]() {
-		std::lock_guard<std::mutex> lock(session_mutex_);
-		if (admitted) {
-			++committed_sequence_;
-			pending_ends_.clear();
-			return;
-		}
-		if (active_session_.has_value() && active_session_->token == installed_token) {
-			if (!pending_ends_.empty() && active_session_->record.error_count > 0U) {
-				PendingEndState &outer_end = pending_ends_.back();
-				outer_end.concurrent_errors += active_session_->record.error_count;
-				if (std::isfinite(active_session_->record.timestamp_seconds)) {
-					outer_end.latest_error_timestamp_seconds =
-						outer_end.has_error_timestamp
-							? std::max(outer_end.latest_error_timestamp_seconds,
-									   active_session_->record.timestamp_seconds)
-							: active_session_->record.timestamp_seconds;
-					outer_end.has_error_timestamp = true;
+		std::optional<core::SessionRecord> snapshot;
+		bool should_notify = false;
+		{
+			std::lock_guard<std::mutex> lock(session_mutex_);
+			if (admitted) {
+				++committed_sequence_;
+				pending_ends_.clear();
+				if (active_session_.has_value()) {
+					snapshot = active_session_->record;
 				}
+				should_notify = true;
+			} else if (active_session_.has_value() && active_session_->token == installed_token) {
+				if (!pending_ends_.empty() && active_session_->record.error_count > 0U) {
+					PendingEndState &outer_end = pending_ends_.back();
+					outer_end.concurrent_errors += active_session_->record.error_count;
+					if (std::isfinite(active_session_->record.timestamp_seconds)) {
+						outer_end.latest_error_timestamp_seconds =
+							outer_end.has_error_timestamp
+								? std::max(outer_end.latest_error_timestamp_seconds,
+										   active_session_->record.timestamp_seconds)
+								: active_session_->record.timestamp_seconds;
+						outer_end.has_error_timestamp = true;
+					}
+				}
+				active_session_.reset();
+				should_notify = true;
 			}
-			active_session_.reset();
+		}
+		if (should_notify) {
+			notify_session_changed(snapshot);
 		}
 	});
 
@@ -198,11 +208,18 @@ core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 
 	const bool should_emit = !can_emit || can_emit();
 	if (!should_emit) {
-		std::lock_guard<std::mutex> lock(session_mutex_);
-		if (active_session_.has_value() && active_session_->token == initial_token) {
-			active_session_.reset();
-			pending_ends_.clear();
-			++committed_sequence_;
+		bool cleared = false;
+		{
+			std::lock_guard<std::mutex> lock(session_mutex_);
+			if (active_session_.has_value() && active_session_->token == initial_token) {
+				active_session_.reset();
+				pending_ends_.clear();
+				++committed_sequence_;
+				cleared = true;
+			}
+		}
+		if (cleared) {
+			notify_session_changed(std::nullopt);
 		}
 		return core::Status::success();
 	}
@@ -230,32 +247,43 @@ core::Status SessionCoordinator::end_session(const EmitPredicateFn &can_emit,
 
 	bool admitted = false;
 	ScopeExit reconcile_guard([this, end_id, end_committed_sequence, &saved_slot, &admitted]() {
-		std::lock_guard<std::mutex> lock(session_mutex_);
-		std::optional<PendingEndState> matching_pending;
-		for (auto it = pending_ends_.rbegin(); it != pending_ends_.rend(); ++it) {
-			if (it->end_id == end_id) {
-				matching_pending = *it;
-				pending_ends_.erase(std::next(it).base());
-				break;
-			}
-		}
-
-		if (admitted) {
-			++committed_sequence_;
-			pending_ends_.clear();
-			return;
-		}
-
-		if (!active_session_.has_value() && committed_sequence_ == end_committed_sequence) {
-			if (matching_pending.has_value()) {
-				saved_slot.record.error_count += matching_pending->concurrent_errors;
-				if (matching_pending->has_error_timestamp) {
-					saved_slot.record.timestamp_seconds =
-						std::max(saved_slot.record.timestamp_seconds,
-								 matching_pending->latest_error_timestamp_seconds);
+		std::optional<core::SessionRecord> snapshot;
+		bool should_notify = false;
+		{
+			std::lock_guard<std::mutex> lock(session_mutex_);
+			std::optional<PendingEndState> matching_pending;
+			for (auto it = pending_ends_.rbegin(); it != pending_ends_.rend(); ++it) {
+				if (it->end_id == end_id) {
+					matching_pending = *it;
+					pending_ends_.erase(std::next(it).base());
+					break;
 				}
 			}
-			active_session_ = std::move(saved_slot);
+
+			if (admitted) {
+				++committed_sequence_;
+				pending_ends_.clear();
+				if (active_session_.has_value()) {
+					snapshot = active_session_->record;
+				}
+				should_notify = true;
+			} else if (!active_session_.has_value() &&
+					   committed_sequence_ == end_committed_sequence) {
+				if (matching_pending.has_value()) {
+					saved_slot.record.error_count += matching_pending->concurrent_errors;
+					if (matching_pending->has_error_timestamp) {
+						saved_slot.record.timestamp_seconds =
+							std::max(saved_slot.record.timestamp_seconds,
+									 matching_pending->latest_error_timestamp_seconds);
+					}
+				}
+				active_session_ = std::move(saved_slot);
+				snapshot = active_session_->record;
+				should_notify = true;
+			}
+		}
+		if (should_notify) {
+			notify_session_changed(snapshot);
 		}
 	});
 
@@ -275,10 +303,13 @@ core::Status SessionCoordinator::end_session(bool emit_to_backend,
 
 void SessionCoordinator::clear_active_session() {
 	std::lock_guard<std::recursive_mutex> transition_lock(transition_mutex_);
-	std::lock_guard<std::mutex> lock(session_mutex_);
-	active_session_.reset();
-	pending_ends_.clear();
-	++committed_sequence_;
+	{
+		std::lock_guard<std::mutex> lock(session_mutex_);
+		active_session_.reset();
+		pending_ends_.clear();
+		++committed_sequence_;
+	}
+	notify_session_changed(std::nullopt);
 }
 
 void SessionCoordinator::increment_active_session_errors() {
@@ -299,6 +330,25 @@ void SessionCoordinator::increment_active_session_errors() {
 					? std::max(pending_end.latest_error_timestamp_seconds, now)
 					: now;
 			pending_end.has_error_timestamp = true;
+		}
+	}
+}
+
+void SessionCoordinator::set_session_changed_callback(SessionChangedFn callback) {
+	std::lock_guard<std::mutex> lock(session_mutex_);
+	on_session_changed_ = std::move(callback);
+}
+
+void SessionCoordinator::notify_session_changed(const std::optional<core::SessionRecord> &session) {
+	SessionChangedFn callback;
+	{
+		std::lock_guard<std::mutex> lock(session_mutex_);
+		callback = on_session_changed_;
+	}
+	if (callback) {
+		try {
+			callback(session);
+		} catch (...) {
 		}
 	}
 }

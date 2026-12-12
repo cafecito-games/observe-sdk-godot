@@ -60,7 +60,10 @@ func _exit_tree() -> void:
 ```
 
 That is enough for native crash capture, session tracking, and structured logs. Everything
-below is opt-in depth.
+below is opt-in depth. (Runtime native crash capture and next-launch recovery are wired into
+`ObserveSDK` across Linux, macOS, Android, and iOS; live GDExtension subprocess crash/relaunch
+verification currently runs on Linux `x86_64`, while macOS/iOS/Android runtime device smoke
+remains an explicit release-candidate gate in [docs/parity-matrix.md](docs/parity-matrix.md).)
 
 <details>
 <summary><strong>A fuller tour: spans, metrics, scopes, events, and attachments</strong></summary>
@@ -238,12 +241,24 @@ boolean variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`.
 ## Crash symbolication
 
 Fatal handlers never perform HTTP I/O, never allocate heap memory, and never call into Godot
-objects. They write a bounded recovery artifact holding locally unwound `instruction_addr`
-frames and runtime `debug_meta.images` (36-character lowercase UUID `debug_id`s). On the next
-healthy launch, a durable recovery ledger emits the crash event, the raw evidence attachment,
-and exactly one crashed-session transition — preserving artifacts across offline launches and
-lost acknowledgements until the server confirms receipt
+objects. When `ObserveSDK.initialize()` enables native crash capture (outside the editor by
+default and when no debugger is attached), the runtime arms the platform crash handler, keeps
+frozen session metadata synchronized across session start/rotation/end (never inventing a session
+when none is active), and runs off-game-thread next-launch recovery. Fatal handlers write a bounded
+recovery artifact holding locally unwound `instruction_addr` frames and runtime `debug_meta.images`
+(36-character lowercase UUID `debug_id`s). On the next healthy launch, the runtime's durable
+recovery ledger binds recovery, event, optional tracked session, and spool identities together,
+reconciles existing spooled envelopes before scheduling another copy, persists acknowledgement
+before cleaning up spool or source artifacts, and fails closed on foreign projects — preserving
+evidence across offline launches and lost acknowledgements until the server confirms receipt
 ([ADR 0006](docs/decisions/0006-local-unwinding-crash-backends.md)).
+
+Linux `x86_64` production-path GDExtension crash capture and next-launch recovery are verified
+end-to-end against live Observe (`scripts/test-godot-crash-recovery.sh`), alongside the retained
+standalone symbolication fixture (`scripts/test-crash-symbolication.sh`). macOS `arm64`, Android
+`arm64-v8a`/`x86_64`, and iOS `arm64` runtime bridges are wired into `ObserveSDK` with host/unit
+coverage; target-device runtime crash smoke remains pending on hosts without those toolchains or
+devices (see [docs/parity-matrix.md](docs/parity-matrix.md)).
 
 To turn those addresses back into function names:
 

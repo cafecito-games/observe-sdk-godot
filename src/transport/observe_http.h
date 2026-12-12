@@ -35,6 +35,7 @@ struct HttpResponse {
 	bool tls_error = false;
 	bool cancelled = false;
 	bool response_truncated = false;
+	bool request_transmitted = false;
 	std::string diagnostic;
 };
 

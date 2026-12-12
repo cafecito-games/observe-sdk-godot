@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -72,12 +73,42 @@ encode_android_process_state_summary(const AndroidProcessStateSummary &summary);
 [[nodiscard]] std::optional<AndroidProcessStateSummary>
 parse_android_process_state_summary(std::span<const uint8_t> bytes);
 
+/// File suffix used for Android recovery JSON artifacts on disk.
+inline constexpr std::string_view kAndroidRecoveryArtifactSuffix = ".observe-recovery.json";
+
+/// One parsed Android recovery artifact paired with its source filename.
+struct DiscoveredAndroidCrashArtifact {
+	core::CrashArtifactRecord artifact;
+	std::string source_filename;
+};
+
+/// Result of bounded discovery over an Android recovery artifact directory.
+struct AndroidCrashDiscoveryResult {
+	std::vector<DiscoveredAndroidCrashArtifact> artifacts;
+	std::vector<std::string> diagnostics;
+	std::size_t quarantined_count = 0U;
+};
+
 /// Parses an Android recovery artifact JSON payload (written by Java JVM/ANR/ApplicationExitInfo
 /// collectors or the Android POSIX native crash handler) into `out`.
 /// Validation: rejects empty, oversized (> 2 MiB), deeply nested (> 32), malformed JSON, or
 /// invalid UUID/Base64 inputs fail-closed.
 [[nodiscard]] core::Status parse_android_recovery_artifact_json(std::string_view json_text,
 																core::CrashArtifactRecord &out);
+
+/// Bounded discovery scan over `recovery_directory` using `lstat`/`O_NOFOLLOW`.
+/// Valid `.observe-recovery.json` artifacts are returned without deleting source files. Malformed
+/// or oversized regular files are quarantined when `quarantine_directory` is non-empty.
+[[nodiscard]] AndroidCrashDiscoveryResult
+discover_android_recovery_artifacts_bounded(const std::filesystem::path &recovery_directory,
+											const std::filesystem::path &quarantine_directory = {},
+											std::size_t max_files = 64U);
+
+/// Safely removes one acknowledged `.observe-recovery.json` file from `recovery_directory`.
+/// Validates filename containment and ignores missing files idempotently.
+[[nodiscard]] core::Status
+cleanup_android_recovery_artifact_file(const std::filesystem::path &recovery_directory,
+									   std::string_view source_filename) noexcept;
 
 /// Installs the async-signal-safe Android POSIX crash handler (`sigaltstack` + `sigaction`
 /// cooperating with ART `libsigchain`, pre-snapshotted `dl_iterate_phdr` ELF image table, Stage 1

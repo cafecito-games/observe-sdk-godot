@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Unified live Observe v0.13.0 black-box conformance runner.
-# Executes all seven SDK conformance suites plus the standalone demo/ headless
+# Executes all eight SDK conformance suites plus the standalone demo/ headless
 # smoke test against live pinned Observe v0.13.0 servers and prints a summary.
 
 set -euo pipefail
@@ -30,7 +30,8 @@ Runs the complete live Observe v0.13.0 black-box conformance matrix sequentially
   5. godot-metrics        (manual + automatic frame/memory/RSS metrics, trace correlation)
   6. godot-tracing        (W3C traceparent, lifecycle spans, sessions, /v1/traces/{id})
   7. crash-symbolication  (stripped native crash + DIF upload -> symbolicated + 1 crashed session)
-  8. demo-smoke           (standalone demo/ project headless smoke against Observe v0.13.0)
+  8. godot-crash-recovery (real GDExtension subprocess SIGSEGV + relaunch recovery + Query API)
+  9. demo-smoke           (standalone demo/ project headless smoke against Observe v0.13.0)
 
 Options:
   --godot <path>   Path to the Godot editor binary (or set GODOT_BIN)
@@ -595,7 +596,7 @@ run_suite() {
     fi
 }
 
-TOTAL_SUITES=8
+TOTAL_SUITES=9
 
 run_suite 1 "${TOTAL_SUITES}" "wire-blackbox" \
     "${SCRIPT_DIR}/test-wire-blackbox.sh"
@@ -618,7 +619,10 @@ run_suite 6 "${TOTAL_SUITES}" "godot-tracing" \
 run_suite 7 "${TOTAL_SUITES}" "crash-symbolication" \
     "${SCRIPT_DIR}/test-crash-symbolication.sh"
 
-run_suite 8 "${TOTAL_SUITES}" "demo-smoke" \
+run_suite 8 "${TOTAL_SUITES}" "godot-crash-recovery" \
+    "${SCRIPT_DIR}/test-godot-crash-recovery.sh" ${GODOT_ARGS[@]+"${GODOT_ARGS[@]}"}
+
+run_suite 9 "${TOTAL_SUITES}" "demo-smoke" \
     run_demo_smoke_suite
 
 TOTAL_END="$(date +%s)"

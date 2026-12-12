@@ -55,6 +55,22 @@ public struct ObserveKSCrashConfiguration: Sendable, Equatable {
     }
 }
 
+/// Raw pending KSCrash JSON report paired with its KSCrash store identifier.
+public struct ObserveKSCrashRawPendingReport: Codable, Sendable, Equatable {
+    public let reportId: Int64
+    public let rawReportJson: String
+
+    public init(reportId: Int64, rawReportJson: String) {
+        self.reportId = reportId
+        self.rawReportJson = rawReportJson
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case reportId = "report_id"
+        case rawReportJson = "raw_report_json"
+    }
+}
+
 /// Pending report recovered from KSCrash on-disk storage prior to ledger acknowledgement.
 public struct ObserveKSCrashPendingReport: Sendable, Equatable {
     public let reportId: Int64
@@ -93,6 +109,7 @@ public struct ObserveKSCrashInstallState: Sendable, Equatable {
 public final class ObserveKSCrashBridge: Sendable {
     /// Keys stored in the mmap-backed `KSCrash+UserInfo` store (zero crash-time cost).
     public enum FrozenUserInfoKey {
+        public static let projectIdentity = "observe_project_identity"
         public static let sessionId = "observe_session_id"
         public static let sessionStartedSeconds = "observe_session_started_seconds"
         public static let service = "observe_service"
@@ -115,6 +132,8 @@ public final class ObserveKSCrashBridge: Sendable {
             activeMonitorMask: 0
         )
         var configuration: ObserveKSCrashConfiguration?
+        var backendConfiguration: ObserveKSCrashConfiguration?
+        var backendMonitorMask: UInt = 0
     }
 
     private let lockedState = OSAllocatedUnfairLock(initialState: State())
@@ -239,12 +258,28 @@ public final class ObserveKSCrashBridge: Sendable {
             frozenMetadata: frozenMetadata,
             isDebuggerAttached: isDebuggerAttached
         )
+        let monitorMask = ksConfig.monitors.rawValue
 
+        let existingBackend = lockedState.withLock { state in
+            (state.backendConfiguration, state.backendMonitorMask)
+        }
         let crash = KSCrash.shared
-        do {
-            try crash.install(with: ksConfig)
-        } catch {
-            throw ObserveKSCrashBridgeError.installationFailed(error.localizedDescription)
+        if let activeBackend = existingBackend.0 {
+            let compatible = activeBackend.installPath == configuration.installPath
+                && existingBackend.1 == monitorMask
+                && activeBackend.metricKitPluginEnabled == configuration.metricKitPluginEnabled
+                && activeBackend.maxReportCount == configuration.maxReportCount
+            guard compatible else {
+                throw ObserveKSCrashBridgeError.installationFailed(
+                    "KSCrash 2.6.1 cannot change installPath or monitors after initial install"
+                )
+            }
+        } else {
+            do {
+                try crash.install(with: ksConfig)
+            } catch {
+                throw ObserveKSCrashBridgeError.installationFailed(error.localizedDescription)
+            }
         }
 
         updateFrozenMetadata(frozenMetadata)
@@ -255,15 +290,50 @@ public final class ObserveKSCrashBridge: Sendable {
             isInstalled: true,
             debuggerSuppressed: debuggerSuppressed,
             watchdogEnabled: watchdogActive,
-            activeMonitorMask: ksConfig.monitors.rawValue
+            activeMonitorMask: monitorMask
         )
 
         lockedState.withLock { state in
             state.installState = newState
             state.configuration = configuration
+            if state.backendConfiguration == nil {
+                state.backendConfiguration = configuration
+                state.backendMonitorMask = monitorMask
+            }
         }
 
         return newState
+    }
+
+    /// Updates the frozen project identity key in KSCrash's mmap-backed `userInfo` store.
+    ///
+    /// Thread affinity: safe from any thread after installation.
+    /// Failure behavior: never throws; removes the key when empty.
+    public func updateProjectIdentity(_ projectIdentity: String) {
+        let crash = KSCrash.shared
+        if projectIdentity.isEmpty {
+            crash.removeUserInfoValue(forKey: FrozenUserInfoKey.projectIdentity)
+        } else {
+            crash.setUserInfo(projectIdentity, forKey: FrozenUserInfoKey.projectIdentity)
+        }
+    }
+
+    /// Detaches runtime metadata tracking for shutdown without discarding pending crash reports.
+    ///
+    /// Thread affinity: safe from any thread.
+    /// Failure behavior: never throws.
+    public func detach() {
+        updateFrozenMetadata(ObserveAppleFrozenMetadata())
+        updateProjectIdentity("")
+        lockedState.withLock { state in
+            state.installState = ObserveKSCrashInstallState(
+                isInstalled: false,
+                debuggerSuppressed: false,
+                watchdogEnabled: false,
+                activeMonitorMask: 0
+            )
+            state.configuration = nil
+        }
     }
 
     /// Updates frozen session, release, environment, and device metadata in KSCrash's
@@ -289,6 +359,43 @@ public final class ObserveKSCrashBridge: Sendable {
                 crash.setUserInfo(value, forKey: key)
             }
         }
+    }
+
+    /// Reads raw pending KSCrash JSON reports from the installed report store without deleting
+    /// them.
+    ///
+    /// Reports remain on disk until ``deleteReport(reportId:)`` is called after durable
+    /// recovery ledger acknowledgement.
+    public func discoverRawPendingReports() throws -> [ObserveKSCrashRawPendingReport] {
+        guard let store = KSCrash.shared.reportStore else {
+            throw ObserveKSCrashBridgeError.notInstalled
+        }
+
+        let maxBytes = lockedState.withLock { $0.configuration?.maxReportBytes }
+            ?? ObserveKSCrashConfiguration.defaultMaxReportBytes
+
+        var results: [ObserveKSCrashRawPendingReport] = []
+        for reportIdNumber in store.reportIDs {
+            let reportId = reportIdNumber.int64Value
+            guard let rawReport = store.report(for: reportId),
+                  JSONSerialization.isValidJSONObject(rawReport.value)
+            else {
+                continue
+            }
+            let jsonData = try JSONSerialization.data(
+                withJSONObject: rawReport.value,
+                options: [.sortedKeys]
+            )
+            guard jsonData.count <= maxBytes,
+                  let jsonText = String(data: jsonData, encoding: .utf8)
+            else {
+                continue
+            }
+            results.append(
+                ObserveKSCrashRawPendingReport(reportId: reportId, rawReportJson: jsonText)
+            )
+        }
+        return results
     }
 
     /// Reads and translates all pending KSCrash reports from the installed report store.

@@ -151,6 +151,7 @@ struct JniBridgeHandle {
 	jfieldID field_tls_error = nullptr;
 	jfieldID field_cancelled = nullptr;
 	jfieldID field_response_truncated = nullptr;
+	jfieldID field_request_transmitted = nullptr;
 	jfieldID field_diagnostic = nullptr;
 };
 
@@ -257,6 +258,7 @@ AndroidNativeHttpResult invoke_java_http_request(int64_t request_id,
 	jfieldID f_tls_err = nullptr;
 	jfieldID f_cancelled = nullptr;
 	jfieldID f_truncated = nullptr;
+	jfieldID f_transmitted = nullptr;
 	jfieldID f_diag = nullptr;
 
 	{
@@ -273,6 +275,7 @@ AndroidNativeHttpResult invoke_java_http_request(int64_t request_id,
 		f_tls_err = jni_handle().field_tls_error;
 		f_cancelled = jni_handle().field_cancelled;
 		f_truncated = jni_handle().field_response_truncated;
+		f_transmitted = jni_handle().field_request_transmitted;
 		f_diag = jni_handle().field_diagnostic;
 	}
 
@@ -351,6 +354,8 @@ AndroidNativeHttpResult invoke_java_http_request(int64_t request_id,
 	result.tls_error = env->GetBooleanField(j_result, f_tls_err) == JNI_TRUE;
 	result.cancelled = env->GetBooleanField(j_result, f_cancelled) == JNI_TRUE;
 	result.response_truncated = env->GetBooleanField(j_result, f_truncated) == JNI_TRUE;
+	result.request_transmitted =
+		(f_transmitted != nullptr) && (env->GetBooleanField(j_result, f_transmitted) == JNI_TRUE);
 
 	auto *j_resp_keys = static_cast<jobjectArray>(env->GetObjectField(j_result, f_keys));
 	auto *j_resp_vals = static_cast<jobjectArray>(env->GetObjectField(j_result, f_values));
@@ -579,6 +584,8 @@ transport::HttpResponse marshal_android_http_response(const AndroidNativeHttpRes
 	response.tls_error = native_result.tls_error;
 	response.cancelled = native_result.cancelled;
 	response.response_truncated = native_result.response_truncated;
+	response.request_transmitted =
+		native_result.request_transmitted || (native_result.status_code > 0);
 	response.diagnostic = redact_android_http_diagnostic(native_result.diagnostic);
 
 	const std::size_t header_count =
@@ -649,13 +656,14 @@ JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeRegi
 	jfieldID f_tls_err = env->GetFieldID(local_result_class, "tlsError", "Z");
 	jfieldID f_cancelled = env->GetFieldID(local_result_class, "cancelled", "Z");
 	jfieldID f_truncated = env->GetFieldID(local_result_class, "responseTruncated", "Z");
+	jfieldID f_transmitted = env->GetFieldID(local_result_class, "requestTransmitted", "Z");
 	jfieldID f_diag = env->GetFieldID(local_result_class, "diagnostic", "Ljava/lang/String;");
 
 	if (env->ExceptionCheck() == JNI_TRUE || execute_method == nullptr ||
 		cancel_method == nullptr || f_status == nullptr || f_keys == nullptr ||
 		f_values == nullptr || f_body == nullptr || f_net_err == nullptr ||
 		f_timed_out == nullptr || f_tls_err == nullptr || f_cancelled == nullptr ||
-		f_truncated == nullptr || f_diag == nullptr) {
+		f_truncated == nullptr || f_transmitted == nullptr || f_diag == nullptr) {
 		observe::platform::clear_jni_exception(env);
 		env->DeleteLocalRef(local_result_class);
 		return;
@@ -697,6 +705,7 @@ JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeRegi
 		observe::platform::jni_handle().field_tls_error = f_tls_err;
 		observe::platform::jni_handle().field_cancelled = f_cancelled;
 		observe::platform::jni_handle().field_response_truncated = f_truncated;
+		observe::platform::jni_handle().field_request_transmitted = f_transmitted;
 		observe::platform::jni_handle().field_diagnostic = f_diag;
 	}
 

@@ -19,6 +19,7 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <sys/sysctl.h>
@@ -1465,6 +1466,8 @@ core::Status parse_apple_kscrash_report_json(std::string_view json_payload,
 		}
 	}
 
+	out_record.frozen_metadata.project_identity =
+		read_user_or_system("observe_project_identity", {});
 	out_record.frozen_metadata.session_id = read_user_or_system("observe_session_id", {});
 	if (user_obj != nullptr) {
 		out_record.frozen_metadata.session_started_seconds =
@@ -1689,6 +1692,253 @@ parse_apple_metrickit_diagnostic_json(std::string_view json_payload,
 	}
 
 	return core::Status::success();
+}
+
+namespace {
+
+void append_json_escaped_string(std::string &out, std::string_view value) {
+	out.push_back('"');
+	for (const unsigned char ch : value) {
+		switch (ch) {
+		case '"':
+			out.append("\\\"");
+			break;
+		case '\\':
+			out.append("\\\\");
+			break;
+		case '\n':
+			out.append("\\n");
+			break;
+		case '\r':
+			out.append("\\r");
+			break;
+		case '\t':
+			out.append("\\t");
+			break;
+		default:
+			if (ch >= 0x20U) {
+				out.push_back(static_cast<char>(ch));
+			}
+			break;
+		}
+	}
+	out.push_back('"');
+}
+
+std::string serialize_apple_frozen_metadata_json(const core::FrozenSessionMetadata &metadata) {
+	std::string out;
+	out.reserve(512U);
+	out.push_back('{');
+	out.append("\"project_identity\":");
+	append_json_escaped_string(out, metadata.project_identity);
+	out.append(",\"session_id\":");
+	append_json_escaped_string(out, metadata.session_id);
+	out.append(",\"session_started_seconds\":");
+	if (std::isfinite(metadata.session_started_seconds) && metadata.session_started_seconds > 0.0) {
+		char buffer[64]{};
+		const int len =
+			std::snprintf(buffer, sizeof(buffer), "%.6f", metadata.session_started_seconds);
+		out.append(len > 0 ? std::string_view(buffer, static_cast<std::size_t>(len))
+						   : std::string_view("0"));
+	} else {
+		out.push_back('0');
+	}
+	out.append(",\"service\":");
+	append_json_escaped_string(out, metadata.common.service);
+	out.append(",\"server_id\":");
+	append_json_escaped_string(out, metadata.common.server_id);
+	out.append(",\"environment\":");
+	append_json_escaped_string(out, metadata.common.environment);
+	out.append(",\"release\":");
+	append_json_escaped_string(out, metadata.common.release);
+	out.append(",\"distribution\":");
+	append_json_escaped_string(out, metadata.common.distribution);
+	out.append(",\"os_name\":");
+	append_json_escaped_string(out, metadata.os_name);
+	out.append(",\"os_version\":");
+	append_json_escaped_string(out, metadata.os_version);
+	out.append(",\"architecture\":");
+	append_json_escaped_string(out, metadata.architecture);
+	out.append(",\"device_model\":");
+	append_json_escaped_string(out, metadata.device_model);
+	out.append(",\"process_id\":");
+	append_json_escaped_string(out, metadata.process_id);
+	out.push_back('}');
+	return out;
+}
+
+#ifdef __APPLE__
+template <typename FnPtr> FnPtr resolve_apple_cabi_symbol(const char *symbol_name) noexcept {
+	void *symbol = ::dlsym(RTLD_DEFAULT, symbol_name);
+	if (symbol == nullptr) {
+		return nullptr;
+	}
+	FnPtr fn = nullptr;
+	std::memcpy(&fn, &symbol, sizeof(fn));
+	return fn;
+}
+#endif
+
+} // namespace
+
+core::Status install_apple_crash_handler(const AppleCrashHandlerConfig &config) {
+	if (config.running_in_editor && !config.crash_capture_in_editor) {
+		return core::Status::failure(
+			core::ErrorCode::Disabled,
+			"Apple native crash capture is disabled in the editor by default");
+	}
+	if (config.install_path.empty()) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "Apple KSCrash install_path must not be empty");
+	}
+#ifdef __APPLE__
+	using InstallFn =
+		int32_t (*)(const char *, bool, bool, uint32_t, bool, const char *, std::size_t);
+	const auto install_fn = resolve_apple_cabi_symbol<InstallFn>("observe_apple_install_kscrash");
+	if (install_fn == nullptr) {
+		return core::Status::failure(
+			core::ErrorCode::Unavailable,
+			"ObserveApple Swift bridge is not loaded; Apple crash capture unavailable");
+	}
+	const std::string metadata_json = serialize_apple_frozen_metadata_json(config.frozen_metadata);
+	const int32_t result =
+		install_fn(config.install_path.c_str(), true, config.app_hang_tracking_enabled,
+				   config.app_hang_timeout_milliseconds, config.suppress_under_debugger,
+				   metadata_json.data(), metadata_json.size());
+	if (result == 1) {
+		return core::Status::failure(
+			core::ErrorCode::Disabled,
+			"Apple native crash capture is suppressed while a debugger is attached");
+	}
+	if (result != 0) {
+		return core::Status::failure(core::ErrorCode::InternalError,
+									 "Apple KSCrash installation failed");
+	}
+	return core::Status::success();
+#else
+	(void)serialize_apple_frozen_metadata_json;
+	return core::Status::failure(core::ErrorCode::Unavailable,
+								 "Apple KSCrash bridge is only available on Apple targets");
+#endif
+}
+
+core::Status update_apple_crash_frozen_metadata(const core::FrozenSessionMetadata &metadata) {
+#ifdef __APPLE__
+	using UpdateFn = int32_t (*)(const char *, std::size_t);
+	const auto update_fn =
+		resolve_apple_cabi_symbol<UpdateFn>("observe_apple_update_frozen_metadata");
+	if (update_fn == nullptr) {
+		return core::Status::failure(core::ErrorCode::Unavailable,
+									 "ObserveApple Swift bridge is not loaded");
+	}
+	const std::string metadata_json = serialize_apple_frozen_metadata_json(metadata);
+	return update_fn(metadata_json.data(), metadata_json.size()) == 0
+			   ? core::Status::success()
+			   : core::Status::failure(core::ErrorCode::InternalError,
+									   "Failed to update Apple frozen crash metadata");
+#else
+	(void)metadata;
+	return core::Status::failure(core::ErrorCode::Unavailable,
+								 "Apple KSCrash bridge is only available on Apple targets");
+#endif
+}
+
+core::Status uninstall_apple_crash_handler() noexcept {
+#ifdef __APPLE__
+	using DetachFn = int32_t (*)();
+	const auto detach_fn = resolve_apple_cabi_symbol<DetachFn>("observe_apple_detach_kscrash");
+	if (detach_fn != nullptr) {
+		(void)detach_fn();
+	}
+#endif
+	return core::Status::success();
+}
+
+AppleCrashDiscoveryResult discover_apple_crash_artifacts(const AppleKSCrashParseOptions &options) {
+	AppleCrashDiscoveryResult result;
+#ifdef __APPLE__
+	using DiscoverFn = char *(*)();
+	using FreeFn = void (*)(char *);
+	const auto discover_fn = resolve_apple_cabi_symbol<DiscoverFn>(
+		"observe_apple_discover_pending_kscrash_reports_json");
+	const auto free_fn = resolve_apple_cabi_symbol<FreeFn>("observe_apple_free_string");
+	if (discover_fn == nullptr || free_fn == nullptr) {
+		return result;
+	}
+	char *raw_json = discover_fn();
+	if (raw_json == nullptr) {
+		return result;
+	}
+	const std::string payload(raw_json);
+	free_fn(raw_json);
+
+	ParsedJson root;
+	BoundedJsonParser parser(payload, options.max_json_depth);
+	const core::Status parse_status = parser.parse(root);
+	if (!parse_status.ok()) {
+		result.diagnostics.push_back("Failed to parse pending Apple KSCrash discovery payload");
+		return result;
+	}
+	const ParsedJson::Array *items = root.as_array();
+	if (items == nullptr) {
+		return result;
+	}
+	for (const ParsedJson &entry : *items) {
+		const ParsedJson::Object *obj = entry.as_object();
+		if (obj == nullptr) {
+			continue;
+		}
+		const std::optional<int64_t> report_id = get_int64_field(*obj, "report_id");
+		const std::string raw_report = get_string_field(*obj, "raw_report_json");
+		if (!report_id.has_value() || raw_report.empty()) {
+			continue;
+		}
+		core::CrashArtifactRecord record{};
+		const core::Status report_status =
+			parse_apple_kscrash_report_json(raw_report, record, options);
+		if (report_status.ok()) {
+			DiscoveredAppleCrashArtifact discovered{};
+			discovered.artifact = std::move(record);
+			discovered.source_token = std::to_string(*report_id);
+			result.artifacts.push_back(std::move(discovered));
+		} else if (report_status.code != core::ErrorCode::FilteredOut &&
+				   result.diagnostics.size() < 16U) {
+			result.diagnostics.push_back("Rejected malformed Apple KSCrash report " +
+										 std::to_string(*report_id) + ": " + report_status.message);
+		}
+	}
+#else
+	(void)options;
+#endif
+	return result;
+}
+
+core::Status delete_apple_crash_artifact_by_token(std::string_view source_token) noexcept {
+	if (source_token.empty()) {
+		return core::Status::success();
+	}
+	int64_t report_id = 0;
+	const auto [ptr, ec] =
+		std::from_chars(source_token.data(), source_token.data() + source_token.size(), report_id);
+	if (ec != std::errc{} || ptr != source_token.data() + source_token.size() || report_id < 0) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "Invalid Apple KSCrash report identifier");
+	}
+#ifdef __APPLE__
+	using DeleteFn = int32_t (*)(int64_t);
+	const auto delete_fn =
+		resolve_apple_cabi_symbol<DeleteFn>("observe_apple_delete_kscrash_report");
+	if (delete_fn == nullptr) {
+		return core::Status::failure(core::ErrorCode::Unavailable,
+									 "ObserveApple Swift bridge is not loaded");
+	}
+	return delete_fn(report_id) == 0
+			   ? core::Status::success()
+			   : core::Status::failure(core::ErrorCode::IoError,
+									   "Failed to delete Apple KSCrash report");
+#else
+	return core::Status::success();
+#endif
 }
 
 } // namespace observe::platform

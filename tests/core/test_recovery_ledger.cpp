@@ -377,10 +377,11 @@ TEST_CASE("RecoveryLedger enforces offline durability, lost-ack once-only crashe
 	RecoveryLedgerHooks hooks;
 	hooks.wall_clock_seconds = [&]() { return fake_clock; };
 
-	// Launch 1: stage a crash artifact WITHOUT pre-filled event/session IDs so ledger freezes them.
+	// Launch 1: stage a crash artifact with a tracked session and empty frozen_event_id so the
+	// ledger freezes event_id and preserves the tracked session_id.
 	CrashArtifactRecord artifact = make_sample_artifact("crash-launch-1");
 	artifact.frozen_event_id.clear();
-	artifact.frozen_metadata.session_id.clear();
+	artifact.frozen_metadata.session_id = "11111111-2222-4333-8444-555555555555";
 
 	std::string frozen_event_id;
 	std::string frozen_session_id;
@@ -645,7 +646,7 @@ TEST_CASE(
 					"thread-" + std::to_string(worker) + "-" + std::to_string(index);
 				CrashArtifactRecord artifact = make_sample_artifact(id);
 				artifact.frozen_event_id.clear();
-				artifact.frozen_metadata.session_id.clear();
+				artifact.frozen_metadata.session_id = "22222222-3333-4444-8555-666666666666";
 
 				const auto [stage_status, entry] = ledger.stage_artifact(artifact);
 				if (stage_status.ok() && entry.recovery_id == id) {
@@ -668,4 +669,255 @@ TEST_CASE(
 	CHECK(staged_ok.load() == kWorkers * kPerWorker);
 	CHECK(prepared_ok.load() == kWorkers * kPerWorker);
 	CHECK(ledger.list_pending().size() == static_cast<std::size_t>(kWorkers * kPerWorker));
+}
+
+TEST_CASE("RecoveryLedger never invents a session when crash occurred without an active session") {
+	ScopedTempDir tmp;
+	const ObserveConfig config = make_test_config();
+	const std::string project_identity =
+		compute_project_identity(config.endpoint, config.project_id);
+
+	CrashArtifactRecord artifact = make_sample_artifact("crash-no-session");
+	artifact.frozen_event_id.clear();
+	artifact.frozen_metadata.project_identity = project_identity;
+	artifact.frozen_metadata.session_id.clear();
+	artifact.frozen_metadata.session_started_seconds = 0.0;
+
+	RecoveryLedger ledger(tmp.path());
+	REQUIRE(ledger.initialize().status.ok());
+
+	const auto [stage_status, staged] = ledger.stage_artifact(artifact, "crash-no-session.obsraw");
+	REQUIRE(stage_status.ok());
+	CHECK(is_valid_event_id(staged.frozen_event_id));
+	CHECK(staged.frozen_session_id.empty());
+	CHECK(staged.project_identity == project_identity);
+	CHECK(staged.source_token == "crash-no-session.obsraw");
+
+	const RecoveryDeliveryPreparation prep =
+		ledger.begin_delivery_intent("crash-no-session", config);
+	REQUIRE(prep.status.ok());
+	CHECK(prep.batch.events.size() == 1U);
+	CHECK(prep.batch.sessions.empty());
+	CHECK_FALSE(prep.intent.includes_crashed_session);
+	CHECK(prep.intent.session_id.empty());
+
+	REQUIRE(ledger.commit_delivery_intent("crash-no-session", "env_0001.env", false).ok());
+	const auto committed = ledger.find_entry("crash-no-session");
+	REQUIRE(committed.has_value());
+	CHECK_FALSE(committed->crashed_session_emitted);
+	CHECK(committed->state == RecoveryLedgerState::Accepted);
+}
+
+TEST_CASE("RecoveryLedger two-phase durable handoff survives faults at every boundary") {
+	ScopedTempDir tmp;
+	const ObserveConfig config = make_test_config();
+	const std::string project_identity =
+		compute_project_identity(config.endpoint, config.project_id);
+
+	bool fail_atomic_writes = false;
+	RecoveryLedgerHooks hooks;
+	hooks.atomic_write_override = [&](const std::filesystem::path &path,
+									  std::span<const uint8_t> bytes) -> Status {
+		if (fail_atomic_writes) {
+			return Status::failure(ErrorCode::IoError, "injected durable write failure");
+		}
+		return observe::platform::atomic_write_file(path, bytes);
+	};
+
+	CrashArtifactRecord artifact = make_sample_artifact("crash-fault-boundaries");
+	artifact.frozen_metadata.project_identity = project_identity;
+	artifact.frozen_metadata.session_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+	// Stage cleanly first.
+	std::string staged_filename;
+	{
+		RecoveryLedger ledger(tmp.path(), {}, hooks);
+		REQUIRE(ledger.initialize().status.ok());
+		const auto [st, entry] = ledger.stage_artifact(artifact, "raw-1.obsraw");
+		REQUIRE(st.ok());
+		staged_filename = entry.artifact_filename;
+	}
+
+	// Boundary 1: Fault while persisting begin_delivery_intent leaves entry Discovered and
+	// crashed_session_emitted == false.
+	{
+		RecoveryLedger ledger(tmp.path(), {}, hooks);
+		REQUIRE(ledger.initialize().status.ok());
+		fail_atomic_writes = true;
+		const RecoveryDeliveryPreparation prep =
+			ledger.begin_delivery_intent("crash-fault-boundaries", config);
+		fail_atomic_writes = false;
+		CHECK(prep.status.code == ErrorCode::IoError);
+
+		const auto entry = ledger.find_entry("crash-fault-boundaries");
+		REQUIRE(entry.has_value());
+		CHECK(entry->state == RecoveryLedgerState::Discovered);
+		CHECK_FALSE(entry->crashed_session_emitted);
+		CHECK_FALSE(entry->active_intent.has_value());
+	}
+
+	// Boundary 2: Process dies AFTER begin_delivery_intent persists, BEFORE spool commit.
+	// Reload must STILL emit BOTH crash event and crashed session (never lost!).
+	{
+		RecoveryLedger ledger(tmp.path(), {}, hooks);
+		REQUIRE(ledger.initialize().status.ok());
+		const RecoveryDeliveryPreparation prep1 =
+			ledger.begin_delivery_intent("crash-fault-boundaries", config);
+		REQUIRE(prep1.status.ok());
+		CHECK(prep1.batch.sessions.size() == 1U);
+		CHECK(prep1.intent.includes_crashed_session);
+		CHECK_FALSE(prep1.intent.spool_committed);
+
+		const auto entry = ledger.find_entry("crash-fault-boundaries");
+		REQUIRE(entry.has_value());
+		CHECK(entry->state == RecoveryLedgerState::Discovered);
+		CHECK_FALSE(entry->crashed_session_emitted);
+		REQUIRE(entry->active_intent.has_value());
+		CHECK_FALSE(entry->active_intent->spool_committed);
+	}
+	{
+		RecoveryLedger reloaded(tmp.path(), {}, hooks);
+		REQUIRE(reloaded.initialize().status.ok());
+		const RecoveryDeliveryPreparation prep2 =
+			reloaded.begin_delivery_intent("crash-fault-boundaries", config);
+		REQUIRE(prep2.status.ok());
+		CHECK(prep2.batch.events.size() == 1U);
+		CHECK(prep2.batch.sessions.size() == 1U);
+		CHECK(prep2.intent.includes_crashed_session);
+		CHECK(prep2.batch.events[0].event_id == artifact.frozen_event_id);
+		CHECK(prep2.batch.sessions[0].session_id == artifact.frozen_metadata.session_id);
+	}
+
+	// Boundary 3: Process dies AFTER spool file exists on disk, BEFORE commit_delivery_intent ran.
+	// reconcile_spooled_intent reconciles the spool entry and records crashed_session_emitted.
+	{
+		RecoveryLedger reloaded(tmp.path(), {}, hooks);
+		REQUIRE(reloaded.initialize().status.ok());
+		const Status rec_status =
+			reloaded.reconcile_spooled_intent("crash-fault-boundaries", project_identity,
+											  "env_0007.env", artifact.frozen_event_id, true);
+		REQUIRE(rec_status.ok());
+		const auto entry = reloaded.find_entry("crash-fault-boundaries");
+		REQUIRE(entry.has_value());
+		CHECK(entry->state == RecoveryLedgerState::Accepted);
+		CHECK(entry->crashed_session_emitted);
+		REQUIRE(entry->active_intent.has_value());
+		CHECK(entry->active_intent->spool_committed);
+		CHECK(entry->active_intent->spool_filename == "env_0007.env");
+	}
+
+	// Boundary 4: Lost ack + vanished spool -> clear_committed_intent_for_retry allows retry
+	// without emitting a duplicate crashed session.
+	{
+		RecoveryLedger reloaded(tmp.path(), {}, hooks);
+		REQUIRE(reloaded.initialize().status.ok());
+		REQUIRE(reloaded.clear_committed_intent_for_retry("crash-fault-boundaries", "env_0007.env")
+					.ok());
+		const RecoveryDeliveryPreparation retry_prep =
+			reloaded.begin_delivery_intent("crash-fault-boundaries", config);
+		REQUIRE(retry_prep.status.ok());
+		CHECK(retry_prep.batch.events.size() == 1U);
+		CHECK(retry_prep.batch.sessions.empty());
+		CHECK_FALSE(retry_prep.intent.includes_crashed_session);
+		CHECK(retry_prep.batch.events[0].event_id == artifact.frozen_event_id);
+		REQUIRE(
+			reloaded.commit_delivery_intent("crash-fault-boundaries", "env_0008.env", false).ok());
+	}
+
+	// Boundary 5: Fault persisting mark_acknowledged rolls back in-memory state and preserves
+	// staged artifact on disk.
+	{
+		RecoveryLedger reloaded(tmp.path(), {}, hooks);
+		REQUIRE(reloaded.initialize().status.ok());
+		fail_atomic_writes = true;
+		const Status ack_fail =
+			reloaded.mark_acknowledged("crash-fault-boundaries", project_identity);
+		fail_atomic_writes = false;
+		CHECK(ack_fail.code == ErrorCode::IoError);
+		const auto entry = reloaded.find_entry("crash-fault-boundaries");
+		REQUIRE(entry.has_value());
+		CHECK(entry->state == RecoveryLedgerState::Accepted);
+		CHECK(std::filesystem::exists(reloaded.artifacts_directory() / staged_filename));
+
+		// Successful ack persists before unlinking staged artifact.
+		REQUIRE(reloaded.mark_acknowledged("crash-fault-boundaries", project_identity).ok());
+		CHECK_FALSE(std::filesystem::exists(reloaded.artifacts_directory() / staged_filename));
+	}
+
+	// Boundary 6: Simulate process death AFTER ack persisted BEFORE artifact cleanup by recreating
+	// leftover staged file; next launch cleans leftover and rejects stale spool files cleanly.
+	{
+		const auto [ser_status, ser_bytes] = serialize_crash_artifact(artifact);
+		REQUIRE(ser_status.ok());
+		REQUIRE(observe::platform::atomic_write_file(tmp.path() / "artifacts" / staged_filename,
+													 ser_bytes)
+					.ok());
+
+		RecoveryLedger relaunch(tmp.path(), {}, hooks);
+		const RecoveryScanResult scan = relaunch.initialize();
+		REQUIRE(scan.status.ok());
+		CHECK(scan.acknowledged_leftovers_removed == 1U);
+		CHECK_FALSE(std::filesystem::exists(relaunch.artifacts_directory() / staged_filename));
+		CHECK(relaunch.list_pending().empty());
+
+		const Status stale_spool =
+			relaunch.reconcile_spooled_intent("crash-fault-boundaries", project_identity,
+											  "env_0008.env", artifact.frozen_event_id, false);
+		CHECK(stale_spool.code == ErrorCode::FilteredOut);
+	}
+}
+
+TEST_CASE("RecoveryLedger fails closed on foreign project identity and mismatched frozen IDs") {
+	ScopedTempDir tmp;
+	ObserveConfig project_a = make_test_config();
+	project_a.project_id = "proj_alpha";
+
+	ObserveConfig project_b = make_test_config();
+	project_b.project_id = "proj_beta";
+
+	const std::string identity_a =
+		compute_project_identity(project_a.endpoint, project_a.project_id);
+	const std::string identity_b =
+		compute_project_identity(project_b.endpoint, project_b.project_id);
+	REQUIRE(identity_a != identity_b);
+
+	CrashArtifactRecord artifact = make_sample_artifact("crash-project-a");
+	artifact.frozen_metadata.project_identity = identity_a;
+	artifact.frozen_metadata.session_id = "33333333-4444-4555-8666-777777777777";
+
+	RecoveryLedger ledger(tmp.path());
+	REQUIRE(ledger.initialize().status.ok());
+	const auto [stage_status, staged] = ledger.stage_artifact(artifact, "raw-a.obsraw");
+	REQUIRE(stage_status.ok());
+	const std::filesystem::path staged_path =
+		ledger.artifacts_directory() / staged.artifact_filename;
+
+	// Project B must not prepare, reconcile, or acknowledge Project A's artifact.
+	const RecoveryDeliveryPreparation foreign_prep =
+		ledger.begin_delivery_intent("crash-project-a", project_b);
+	CHECK(foreign_prep.status.code == ErrorCode::InvalidProjectId);
+
+	const Status foreign_reconcile = ledger.reconcile_spooled_intent(
+		"crash-project-a", identity_b, "env_0001.env", artifact.frozen_event_id, true);
+	CHECK(foreign_reconcile.code == ErrorCode::InvalidProjectId);
+
+	const Status foreign_ack = ledger.mark_acknowledged("crash-project-a", identity_b);
+	CHECK(foreign_ack.code == ErrorCode::InvalidProjectId);
+
+	// Mismatched event ID fails closed even for Project A.
+	const Status bad_event_reconcile = ledger.reconcile_spooled_intent(
+		"crash-project-a", identity_a, "env_0001.env", "ffffffffffffffffffffffffffffffff", true);
+	CHECK(bad_event_reconcile.code == ErrorCode::InvalidArgument);
+
+	// Foreign artifact remains completely preserved and still recoverable by Project A.
+	CHECK(std::filesystem::exists(staged_path));
+	const auto entry = ledger.find_entry("crash-project-a");
+	REQUIRE(entry.has_value());
+	CHECK(entry->state == RecoveryLedgerState::Discovered);
+
+	const RecoveryDeliveryPreparation valid_prep =
+		ledger.begin_delivery_intent("crash-project-a", project_a);
+	REQUIRE(valid_prep.status.ok());
+	CHECK(valid_prep.batch.events.size() == 1U);
+	CHECK(valid_prep.batch.sessions.size() == 1U);
 }

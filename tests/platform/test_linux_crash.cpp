@@ -75,6 +75,7 @@ LinuxCrashRawArtifact make_valid_raw_artifact() {
 
 	set_fixed_cstr(raw.metadata.recovery_id, "11111111-2222-4333-8444-555555555555");
 	set_fixed_cstr(raw.metadata.frozen_event_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+	set_fixed_cstr(raw.metadata.project_identity, "0123456789abcdef0123456789abcdef");
 	set_fixed_cstr(raw.metadata.session_id, "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff");
 	raw.metadata.session_started_seconds = 1765459900.25;
 	set_fixed_cstr(raw.metadata.service, "game-client");
@@ -224,6 +225,7 @@ TEST_CASE("Valid raw Linux crash artifact parses into wire-compatible CrashArtif
 	CHECK(artifact.frozen_event_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 	CHECK(artifact.timestamp_seconds == doctest::Approx(1765460000.123456789));
 
+	CHECK(artifact.frozen_metadata.project_identity == "0123456789abcdef0123456789abcdef");
 	CHECK(artifact.frozen_metadata.session_id == "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff");
 	CHECK(artifact.frozen_metadata.session_started_seconds == doctest::Approx(1765459900.25));
 	CHECK(artifact.frozen_metadata.common.service == "game-client");
@@ -391,6 +393,26 @@ TEST_CASE("Discovery filters invalid files and preserves valid artifacts across 
 	REQUIRE(second_pass.size() == 1U);
 	CHECK(second_pass[0] == first_pass[0]);
 	CHECK(std::filesystem::exists(valid_file));
+
+	// Bounded discovery quarantines corrupt regular .obsraw files and emits diagnostics without
+	// touching valid files or following symlinks.
+	const std::filesystem::path quarantine_dir = dir.path / "quarantine";
+	const LinuxCrashDiscoveryResult bounded =
+		discover_linux_crash_artifacts_bounded(dir.path, quarantine_dir);
+	REQUIRE(bounded.artifacts.size() == 1U);
+	CHECK(bounded.artifacts[0].source_filename == "crash-valid.obsraw");
+	CHECK(bounded.quarantined_count == 1U);
+	CHECK(std::filesystem::exists(quarantine_dir / "crash-corrupt.obsraw"));
+	CHECK(std::filesystem::exists(valid_file));
+
+	// Cleanup rejects path traversal and removes acknowledged regular .obsraw files idempotently.
+	CHECK(cleanup_linux_crash_artifact_file(dir.path, "../escape.obsraw").code ==
+		  ErrorCode::InvalidArgument);
+	CHECK(cleanup_linux_crash_artifact_file(dir.path, "crash-link.obsraw").code ==
+		  ErrorCode::InvalidArgument);
+	CHECK(cleanup_linux_crash_artifact_file(dir.path, "crash-valid.obsraw").ok());
+	CHECK_FALSE(std::filesystem::exists(valid_file));
+	CHECK(cleanup_linux_crash_artifact_file(dir.path, "crash-valid.obsraw").ok());
 }
 
 #if defined(__linux__)
@@ -423,6 +445,26 @@ TEST_CASE("Linux crash handler refuses installation in editor unless explicitly 
 
 	const Status status = install_linux_crash_handler(config);
 	CHECK(status.code == ErrorCode::Disabled);
+	CHECK_FALSE(is_linux_crash_handler_installed());
+}
+
+TEST_CASE("Linux crash handler supports clean install, uninstall, and reinstall cycles") {
+	TempDirGuard dir("install-reinstall");
+	LinuxCrashHandlerConfig config{};
+	config.crash_directory = dir.path;
+	config.allow_when_debugger_attached = true;
+	config.frozen_metadata.project_identity = "fedcba9876543210fedcba9876543210";
+
+	REQUIRE(install_linux_crash_handler(config).ok());
+	CHECK(is_linux_crash_handler_installed());
+	CHECK(install_linux_crash_handler(config).code == ErrorCode::AlreadyInitialized);
+	REQUIRE(uninstall_linux_crash_handler().ok());
+	CHECK_FALSE(is_linux_crash_handler_installed());
+
+	// Reinstall after clean uninstall succeeds cleanly.
+	REQUIRE(install_linux_crash_handler(config).ok());
+	CHECK(is_linux_crash_handler_installed());
+	REQUIRE(uninstall_linux_crash_handler().ok());
 	CHECK_FALSE(is_linux_crash_handler_installed());
 }
 

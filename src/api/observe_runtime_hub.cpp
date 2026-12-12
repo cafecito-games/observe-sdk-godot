@@ -123,6 +123,10 @@ struct ObserveRuntimeHub::AsyncCoordinator {
 
 ObserveRuntimeHub::ObserveRuntimeHub()
 	: session_coordinator_(&ObserveRuntimeHub::current_unix_timestamp_seconds),
+	  crash_coordinator_(std::make_unique<CrashRecoveryCoordinator>(
+		  [this](core::SeverityLevel level, std::string message) {
+			  record_diagnostic(level, std::move(message));
+		  })),
 	  sink_(create_delivery_engine_backend_sink()),
 	  producer_pipeline_(ProducerPipeline::Dependencies{
 		  .lifecycle = &lifecycle_,
@@ -141,6 +145,12 @@ ObserveRuntimeHub::ObserveRuntimeHub()
 		callback_bridge_->hub = this;
 	}
 	wire_sink_callbacks(sink_);
+	session_coordinator_.set_session_changed_callback(
+		[this](const std::optional<core::SessionRecord> &session) {
+			if (crash_coordinator_) {
+				crash_coordinator_->on_session_changed(session);
+			}
+		});
 	hook_registry_.set_diagnostic_callback(
 		[this](core::ErrorCode /*code*/, std::string_view message) {
 			record_diagnostic(core::SeverityLevel::Error, std::string(message));
@@ -149,8 +159,12 @@ ObserveRuntimeHub::ObserveRuntimeHub()
 
 ObserveRuntimeHub::~ObserveRuntimeHub() {
 	dispatcher_.clear_wakeup();
+	session_coordinator_.set_session_changed_callback({});
 	hook_registry_.clear_all();
 	(void)shutdown(0U);
+	if (crash_coordinator_) {
+		crash_coordinator_->shutdown();
+	}
 	stop_coordinator(/*permanent=*/true);
 	if (callback_bridge_) {
 		callback_bridge_->detach();
@@ -198,6 +212,16 @@ void ObserveRuntimeHub::wire_sink_callbacks(const std::shared_ptr<TelemetryBacke
 			guard.hub->dispatcher_.notify_outcomes_available();
 		}
 	});
+	sink->set_recovery_lifecycle_callback([bridge](const transport::RecoveryDeliveryEvent &event)
+											  -> transport::RecoveryLifecycleDecision {
+		const CallbackBridge::Scope guard(bridge);
+		if (guard.hub != nullptr && guard.hub->crash_coordinator_) {
+			return guard.hub->crash_coordinator_->handle_recovery_lifecycle_event(event);
+		}
+		return event.kind == transport::RecoveryDeliveryEventKind::BeforeSendRecovered
+				   ? transport::RecoveryLifecycleDecision::DeferPreserveSpool
+				   : transport::RecoveryLifecycleDecision::Continue;
+	});
 }
 
 void ObserveRuntimeHub::clear_sink_callbacks(const std::shared_ptr<TelemetryBackendSink> &sink) {
@@ -208,6 +232,7 @@ void ObserveRuntimeHub::clear_sink_callbacks(const std::shared_ptr<TelemetryBack
 	sink->set_drop_callback({});
 	sink->set_diagnostic_callback({});
 	sink->set_outcomes_available_callback({});
+	sink->set_recovery_lifecycle_callback({});
 }
 
 std::shared_ptr<TelemetryBackendSink> ObserveRuntimeHub::current_sink() const {
@@ -249,6 +274,26 @@ void ObserveRuntimeHub::set_main_thread_wakeup(std::function<void()> wakeup) {
 
 void ObserveRuntimeHub::set_max_pending_main_thread_events_for_testing(std::size_t max_events) {
 	dispatcher_.set_max_pending_events(max_events);
+}
+
+void ObserveRuntimeHub::set_crash_platform_hooks(CrashPlatformHooks hooks) {
+	if (crash_coordinator_) {
+		crash_coordinator_->set_platform_hooks(std::move(hooks));
+	}
+}
+
+void ObserveRuntimeHub::reset_crash_platform_hooks() {
+	if (crash_coordinator_) {
+		crash_coordinator_->reset_platform_hooks();
+	}
+}
+
+void ObserveRuntimeHub::set_running_in_editor(bool running_in_editor) noexcept {
+	running_in_editor_.store(running_in_editor, std::memory_order_release);
+}
+
+bool ObserveRuntimeHub::is_crash_handler_installed() const {
+	return crash_coordinator_ ? crash_coordinator_->is_handler_installed() : false;
 }
 
 void ObserveRuntimeHub::add_lifecycle_observer(LifecycleObserver observer) {
@@ -308,12 +353,20 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 
 	scope_bridge_.set_global_max_breadcrumbs(config.max_breadcrumbs);
 
+	const uint64_t crash_gen = crash_generation_.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+	if (crash_coordinator_) {
+		crash_coordinator_->prepare_runtime_context(config, crash_gen);
+	}
+
 	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
 	core::Status sink_status = sink_copy
 								   ? sink_copy->start(config)
 								   : core::Status::failure(core::ErrorCode::InternalError,
 														   "Delivery backend sink is unavailable.");
 	if (!sink_status.ok()) {
+		if (crash_coordinator_) {
+			crash_coordinator_->clear_runtime_context();
+		}
 		(void)lifecycle_.fail_initialize();
 		record_diagnostic(core::SeverityLevel::Error,
 						  redact_project_key(sink_status.message, config.project_key));
@@ -336,6 +389,9 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 
 	if (const core::Status complete_status = lifecycle_.complete_initialize();
 		!complete_status.ok()) {
+		if (crash_coordinator_) {
+			crash_coordinator_->shutdown();
+		}
 		if (sink_copy) {
 			(void)sink_copy->shutdown(0U);
 		}
@@ -351,6 +407,12 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 								  std::string(core::error_code_name(session_status.code)) + "): " +
 								  redact_project_key(session_status.message, config.project_key));
 		}
+	}
+
+	if (crash_coordinator_) {
+		crash_coordinator_->start_capture_and_recovery(
+			config, sink_copy, session_coordinator_.active_session_snapshot(),
+			running_in_editor_.load(std::memory_order_acquire), crash_gen);
 	}
 
 	{
@@ -388,7 +450,24 @@ core::Status ObserveRuntimeHub::flush(uint32_t timeout_ms) {
 		return core::Status::failure(core::ErrorCode::NotInitialized,
 									 "Delivery backend sink is unavailable.");
 	}
-	return sink_copy->flush(timeout_ms);
+
+	uint32_t remaining_ms = timeout_ms;
+	if (crash_coordinator_) {
+		const auto start_time = std::chrono::steady_clock::now();
+		if (!crash_coordinator_->wait_for_startup_recovery(timeout_ms)) {
+			return core::Status::failure(core::ErrorCode::TimedOut, "Observe flush timed out.");
+		}
+		if (timeout_ms > 0U) {
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - start_time);
+			const auto elapsed_count = elapsed.count() > 0 ? elapsed.count() : 0;
+			remaining_ms = (static_cast<uint64_t>(elapsed_count) >= timeout_ms)
+							   ? 0U
+							   : static_cast<uint32_t>(timeout_ms - elapsed_count);
+		}
+	}
+
+	return sink_copy->flush(remaining_ms);
 }
 
 std::shared_ptr<OperationState> ObserveRuntimeHub::flush_async(uint32_t timeout_ms) {
@@ -411,53 +490,122 @@ std::shared_ptr<OperationState> ObserveRuntimeHub::flush_async(uint32_t timeout_
 	std::shared_ptr<CallbackBridge> bridge = callback_bridge_;
 	std::weak_ptr<AsyncCoordinator> weak_coord = coordinator_;
 	const uint64_t op_id = op_state->operation_id;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 
-	const SinkAsyncFlushHandle handle =
-		sink_copy->register_async_flush([bridge, weak_coord, op_state, op_id](core::Status status) {
-			{
+	auto register_sink_flush = [bridge, weak_coord, op_state, op_id, sink_copy, timeout_ms,
+								deadline](bool direct_call) -> void {
+		if (op_state->is_done()) {
+			return;
+		}
+		const SinkAsyncFlushHandle handle = sink_copy->register_async_flush(
+			[bridge, weak_coord, op_state, op_id](core::Status status) {
+				{
+					const CallbackBridge::Scope guard(bridge);
+					if (guard.hub != nullptr) {
+						guard.hub->complete_async_operation(op_state, status);
+					} else {
+						(void)op_state->try_complete(status.code, status.message);
+					}
+				}
+				remove_flush_timer(weak_coord, op_id);
+			});
+
+		if (handle.completed_immediately) {
+			remove_flush_timer(weak_coord, op_id);
+			if (direct_call) {
+				op_state->operation_id = 0U;
+				(void)op_state->try_complete(handle.immediate_status.code,
+											 handle.immediate_status.message);
+				op_state->completed_emitted.store(true, std::memory_order_release);
+			} else {
 				const CallbackBridge::Scope guard(bridge);
 				if (guard.hub != nullptr) {
-					guard.hub->complete_async_operation(op_state, status);
+					guard.hub->complete_async_operation(op_state, handle.immediate_status);
 				} else {
-					(void)op_state->try_complete(status.code, status.message);
+					(void)op_state->try_complete(handle.immediate_status.code,
+												 handle.immediate_status.message);
 				}
 			}
+			return;
+		}
+
+		if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
 			remove_flush_timer(weak_coord, op_id);
-		});
-
-	if (handle.completed_immediately) {
-		op_state->operation_id = 0U;
-		(void)op_state->try_complete(handle.immediate_status.code, handle.immediate_status.message);
-		op_state->completed_emitted.store(true, std::memory_order_release);
-		return op_state;
-	}
-
-	if (timeout_ms == 0U) {
-		if (sink_copy->cancel_async_flush(handle.waiter_id)) {
-			op_state->operation_id = 0U;
-			(void)op_state->try_complete(core::ErrorCode::TimedOut, "Observe flush timed out.");
-			op_state->completed_emitted.store(true, std::memory_order_release);
+			if (sink_copy->cancel_async_flush(handle.waiter_id)) {
+				const core::Status timeout_status =
+					core::Status::failure(core::ErrorCode::TimedOut, "Observe flush timed out.");
+				if (direct_call) {
+					op_state->operation_id = 0U;
+					(void)op_state->try_complete(timeout_status.code, timeout_status.message);
+					op_state->completed_emitted.store(true, std::memory_order_release);
+				} else {
+					const CallbackBridge::Scope guard(bridge);
+					if (guard.hub != nullptr) {
+						guard.hub->complete_async_operation(op_state, timeout_status);
+					} else {
+						(void)op_state->try_complete(timeout_status.code, timeout_status.message);
+					}
+				}
+			}
+			return;
 		}
-		return op_state;
-	}
 
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	bool still_pending = false;
-	{
-		std::lock_guard<std::mutex> lock(op_state->mutex);
-		if (!op_state->done) {
-			const uint64_t waiter_id = handle.waiter_id;
-			op_state->on_cancel = [sink_copy, weak_coord, waiter_id, op_id]() {
-				(void)sink_copy->cancel_async_flush(waiter_id);
-				remove_flush_timer(weak_coord, op_id);
-			};
-			still_pending = true;
+		bool still_pending = false;
+		{
+			std::lock_guard<std::mutex> lock(op_state->mutex);
+			if (!op_state->done) {
+				const uint64_t waiter_id = handle.waiter_id;
+				op_state->on_cancel = [sink_copy, weak_coord, waiter_id, op_id]() {
+					(void)sink_copy->cancel_async_flush(waiter_id);
+					remove_flush_timer(weak_coord, op_id);
+				};
+				still_pending = true;
+			}
+		}
+
+		if (still_pending) {
+			remove_flush_timer(weak_coord, op_id);
+			const CallbackBridge::Scope guard(bridge);
+			if (guard.hub != nullptr) {
+				guard.hub->schedule_flush_timer(deadline, op_state, sink_copy, handle.waiter_id);
+			}
+		} else {
+			(void)sink_copy->cancel_async_flush(handle.waiter_id);
+			remove_flush_timer(weak_coord, op_id);
+		}
+	};
+
+	const uint64_t crash_gen = crash_generation_.load(std::memory_order_acquire);
+	if (crash_coordinator_) {
+		if (timeout_ms == 0U) {
+			if (!crash_coordinator_->wait_for_startup_recovery(0U)) {
+				op_state->operation_id = 0U;
+				(void)op_state->try_complete(core::ErrorCode::TimedOut, "Observe flush timed out.");
+				op_state->completed_emitted.store(true, std::memory_order_release);
+				return op_state;
+			}
+		} else {
+			{
+				std::lock_guard<std::mutex> lock(op_state->mutex);
+				op_state->on_cancel = [weak_coord, op_id]() {
+					remove_flush_timer(weak_coord, op_id);
+				};
+			}
+			schedule_flush_timer(deadline, op_state, sink_copy, /*waiter_id=*/0U);
+			if (!crash_coordinator_->run_after_startup_recovery(crash_gen, [register_sink_flush]() {
+					register_sink_flush(/*direct_call=*/false);
+				})) {
+				return op_state;
+			}
+			remove_flush_timer(weak_coord, op_id);
+			{
+				std::lock_guard<std::mutex> lock(op_state->mutex);
+				op_state->on_cancel = {};
+			}
 		}
 	}
 
-	if (still_pending) {
-		schedule_flush_timer(deadline, op_state, std::move(sink_copy), handle.waiter_id);
-	}
+	register_sink_flush(/*direct_call=*/true);
 	return op_state;
 }
 
@@ -487,12 +635,19 @@ void ObserveRuntimeHub::run_shutdown_preamble(core::LifecycleState previous_stat
 		}
 	}
 
+	if (crash_coordinator_) {
+		crash_coordinator_->detach_capture_and_cancel_discovery();
+	}
+
 	(void)lifecycle_.begin_shutdown();
 	session_coordinator_.clear_active_session();
 }
 
 void ObserveRuntimeHub::finalize_shutdown_teardown(const core::Status &sink_status) {
 	session_coordinator_.clear_active_session();
+	if (crash_coordinator_) {
+		crash_coordinator_->finalize_shutdown();
+	}
 	std::vector<std::shared_ptr<OperationState>> waiters;
 	{
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
@@ -918,7 +1073,8 @@ void ObserveRuntimeHub::timer_loop() {
 		}
 
 		for (AsyncCoordinator::FlushTimerEntry &timer : expired_timers) {
-			if (timer.sink && timer.sink->cancel_async_flush(timer.waiter_id)) {
+			if (timer.waiter_id == 0U ||
+				(timer.sink && timer.sink->cancel_async_flush(timer.waiter_id))) {
 				complete_async_operation(
 					timer.state,
 					core::Status::failure(core::ErrorCode::TimedOut, "Observe flush timed out."));

@@ -98,11 +98,35 @@ public final class ObserveAndroidHttpAdapter {
             boolean tlsError,
             boolean cancelled,
             boolean responseTruncated,
+            boolean requestTransmitted,
             String diagnostic) {
         public HttpResponse {
             headers = headers == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(headers));
             body = body == null ? new byte[0] : Arrays.copyOf(body, body.length);
             diagnostic = diagnostic == null ? "" : diagnostic;
+        }
+
+        public HttpResponse(
+                int statusCode,
+                Map<String, String> headers,
+                byte[] body,
+                boolean networkError,
+                boolean timedOut,
+                boolean tlsError,
+                boolean cancelled,
+                boolean responseTruncated,
+                String diagnostic) {
+            this(
+                    statusCode,
+                    headers,
+                    body,
+                    networkError,
+                    timedOut,
+                    tlsError,
+                    cancelled,
+                    responseTruncated,
+                    statusCode > 0,
+                    diagnostic);
         }
 
         @Override
@@ -175,6 +199,7 @@ public final class ObserveAndroidHttpAdapter {
         public final boolean tlsError;
         public final boolean cancelled;
         public final boolean responseTruncated;
+        public final boolean requestTransmitted;
         public final String diagnostic;
 
         NativeHttpResult(HttpResponse response) {
@@ -193,6 +218,7 @@ public final class ObserveAndroidHttpAdapter {
             this.tlsError = response.tlsError();
             this.cancelled = response.cancelled();
             this.responseTruncated = response.responseTruncated();
+            this.requestTransmitted = response.requestTransmitted();
             this.diagnostic = response.diagnostic();
         }
     }
@@ -225,11 +251,14 @@ public final class ObserveAndroidHttpAdapter {
             return errorResponse(false, false, "Invalid request URL: " + redactDiagnostic(exc.getMessage()));
         }
 
+        boolean requestTransmitted = false;
+        int receivedStatusCode = 0;
+        Map<String, String> receivedHeaders = Map.of();
         HttpURLConnection connection = null;
         try {
             var rawConnection = targetUrl.openConnection();
             if (!(rawConnection instanceof HttpURLConnection httpConnection)) {
-                return errorResponse(false, false, "URL did not open an HTTP connection");
+                return errorResponse(false, false, false, "URL did not open an HTTP connection");
             }
             connection = httpConnection;
             connection.setInstanceFollowRedirects(false);
@@ -249,7 +278,7 @@ public final class ObserveAndroidHttpAdapter {
 
             cancel.bind(connection);
             if (cancel.isCancelled()) {
-                return cancelledResponse();
+                return cancelledResponse(false);
             }
 
             try (var output = connection.getOutputStream()) {
@@ -257,46 +286,67 @@ public final class ObserveAndroidHttpAdapter {
                     output.write(payload);
                 }
                 output.flush();
+                requestTransmitted = true;
             }
 
             if (cancel.isCancelled()) {
-                return cancelledResponse();
+                return cancelledResponse(requestTransmitted);
             }
 
-            int statusCode = connection.getResponseCode();
-            var responseHeaders = extractHeaders(connection);
-            var stream = selectResponseStream(connection, statusCode);
+            receivedStatusCode = connection.getResponseCode();
+            requestTransmitted = true;
+            receivedHeaders = extractHeaders(connection);
+            var stream = selectResponseStream(connection, receivedStatusCode);
             var readOutcome = readBoundedBody(stream, request.maxResponseBytes(), cancel, connection);
 
             if (cancel.isCancelled()) {
-                return cancelledResponse();
+                return cancelledResponse(requestTransmitted);
             }
 
             return new HttpResponse(
-                    statusCode,
-                    responseHeaders,
+                    receivedStatusCode,
+                    receivedHeaders,
                     readOutcome.bytes(),
                     false,
                     false,
                     false,
                     false,
                     readOutcome.truncated(),
+                    true,
                     "");
         } catch (SocketTimeoutException exc) {
             if (cancel.isCancelled()) {
-                return cancelledResponse();
+                return cancelledResponse(requestTransmitted);
             }
-            return errorResponse(true, false, "HTTP request timed out: " + redactDiagnostic(exc.getMessage()));
+            return errorResponse(
+                    receivedStatusCode,
+                    receivedHeaders,
+                    true,
+                    false,
+                    requestTransmitted,
+                    "HTTP request timed out: " + redactDiagnostic(exc.getMessage()));
         } catch (SSLException exc) {
             if (cancel.isCancelled()) {
-                return cancelledResponse();
+                return cancelledResponse(requestTransmitted);
             }
-            return errorResponse(false, true, "TLS handshake or verification failed: " + redactDiagnostic(exc.getMessage()));
+            return errorResponse(
+                    receivedStatusCode,
+                    receivedHeaders,
+                    false,
+                    true,
+                    requestTransmitted,
+                    "TLS handshake or verification failed: " + redactDiagnostic(exc.getMessage()));
         } catch (IOException exc) {
             if (cancel.isCancelled()) {
-                return cancelledResponse();
+                return cancelledResponse(requestTransmitted);
             }
-            return errorResponse(false, false, "HTTP transport error: " + redactDiagnostic(exc.getMessage()));
+            return errorResponse(
+                    receivedStatusCode,
+                    receivedHeaders,
+                    false,
+                    false,
+                    requestTransmitted,
+                    "HTTP transport error: " + redactDiagnostic(exc.getMessage()));
         } finally {
             cancel.clear();
             if (connection != null) {
@@ -478,20 +528,49 @@ public final class ObserveAndroidHttpAdapter {
     }
 
     private static HttpResponse cancelledResponse() {
-        return new HttpResponse(
-                0, Map.of(), new byte[0], false, false, false, true, false, "Request cancelled");
+        return cancelledResponse(false);
     }
 
-    private static HttpResponse errorResponse(boolean timedOut, boolean tlsError, String diagnostic) {
+    private static HttpResponse cancelledResponse(boolean requestTransmitted) {
         return new HttpResponse(
                 0,
                 Map.of(),
+                new byte[0],
+                false,
+                false,
+                false,
+                true,
+                false,
+                requestTransmitted,
+                "Request cancelled");
+    }
+
+    private static HttpResponse errorResponse(boolean timedOut, boolean tlsError, String diagnostic) {
+        return errorResponse(timedOut, tlsError, false, diagnostic);
+    }
+
+    private static HttpResponse errorResponse(
+            boolean timedOut, boolean tlsError, boolean requestTransmitted, String diagnostic) {
+        return errorResponse(0, Map.of(), timedOut, tlsError, requestTransmitted, diagnostic);
+    }
+
+    private static HttpResponse errorResponse(
+            int statusCode,
+            Map<String, String> headers,
+            boolean timedOut,
+            boolean tlsError,
+            boolean requestTransmitted,
+            String diagnostic) {
+        return new HttpResponse(
+                statusCode,
+                headers,
                 new byte[0],
                 !timedOut && !tlsError,
                 timedOut,
                 tlsError,
                 false,
-                false,
+                statusCode > 0,
+                requestTransmitted || statusCode > 0,
                 diagnostic);
     }
 }

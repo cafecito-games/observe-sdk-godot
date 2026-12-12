@@ -46,6 +46,27 @@ char *observe_apple_translate_metrickit_json(const char *utf8_data, std::size_t 
 /// Returns `1` when valid and `0` if a violation is detected.
 int32_t observe_apple_verify_single_swiftgodot_embedding(void);
 
+/// Installs the Apple KSCrash 2.6.1 bridge and seeds frozen metadata.
+/// Returns `0` on active installation, `1` when suppressed under a debugger, or `-1` on failure.
+int32_t observe_apple_install_kscrash(const char *install_path, bool native_crash_capture_enabled,
+									  bool app_hang_tracking_enabled,
+									  uint32_t app_hang_timeout_milliseconds,
+									  bool suppress_under_debugger, const char *metadata_json,
+									  std::size_t metadata_length);
+
+/// Updates frozen session and project metadata in KSCrash's mmap-backed `userInfo` store.
+int32_t observe_apple_update_frozen_metadata(const char *metadata_json,
+											 std::size_t metadata_length);
+
+/// Detaches runtime metadata updates for KSCrash during SDK shutdown.
+int32_t observe_apple_detach_kscrash(void);
+
+/// Returns JSON-encoded array of raw pending KSCrash reports without deleting them.
+char *observe_apple_discover_pending_kscrash_reports_json(void);
+
+/// Deletes one KSCrash report by identifier after durable recovery ledger acknowledgement.
+int32_t observe_apple_delete_kscrash_report(int64_t report_id);
+
 #ifdef __cplusplus
 }
 #endif
@@ -157,6 +178,29 @@ parse_apple_kscrash_report_json(std::string_view json_payload,
 								core::CrashArtifactRecord &out_record,
 								const AppleKSCrashParseOptions &options = {});
 
+/// Configuration passed to `install_apple_crash_handler()`.
+struct AppleCrashHandlerConfig {
+	std::string install_path;
+	core::FrozenSessionMetadata frozen_metadata;
+	bool running_in_editor = false;
+	bool crash_capture_in_editor = false;
+	bool app_hang_tracking_enabled = true;
+	uint32_t app_hang_timeout_milliseconds = kDefaultAppleHangTimeoutMilliseconds;
+	bool suppress_under_debugger = true;
+};
+
+/// One discovered Apple crash artifact paired with its KSCrash store token.
+struct DiscoveredAppleCrashArtifact {
+	core::CrashArtifactRecord artifact;
+	std::string source_token;
+};
+
+/// Result of querying pending Apple crash artifacts via the runtime bridge.
+struct AppleCrashDiscoveryResult {
+	std::vector<DiscoveredAppleCrashArtifact> artifacts;
+	std::vector<std::string> diagnostics;
+};
+
 /// Parses and validates an Apple MetricKit `MXDiagnosticPayload` JSON payload into one or more
 /// `CrashArtifactRecord` entries (crash, hang, CPU exception, disk-write exception).
 /// Suppresses MetricKit hang entries when `options.watchdog_hang_tracking_enabled` and
@@ -165,5 +209,25 @@ parse_apple_kscrash_report_json(std::string_view json_payload,
 parse_apple_metrickit_diagnostic_json(std::string_view json_payload,
 									  std::vector<core::CrashArtifactRecord> &out_records,
 									  const AppleMetricKitParseOptions &options = {});
+
+/// Installs the Apple KSCrash runtime handler when the `ObserveApple` C ABI bridge is loaded in
+/// the current process. Enforces editor default-off and debugger suppression policies, returning
+/// `ErrorCode::Disabled` when suppressed or `ErrorCode::Unavailable` when the bridge is absent.
+[[nodiscard]] core::Status install_apple_crash_handler(const AppleCrashHandlerConfig &config);
+
+/// Updates frozen session and project metadata in the Apple KSCrash mmap-backed userInfo store.
+[[nodiscard]] core::Status
+update_apple_crash_frozen_metadata(const core::FrozenSessionMetadata &metadata);
+
+/// Detaches Apple crash runtime metadata tracking during SDK shutdown. Idempotent.
+[[nodiscard]] core::Status uninstall_apple_crash_handler() noexcept;
+
+/// Discovers pending Apple KSCrash reports without deleting them.
+[[nodiscard]] AppleCrashDiscoveryResult
+discover_apple_crash_artifacts(const AppleKSCrashParseOptions &options = {});
+
+/// Deletes one acknowledged Apple KSCrash report identified by `source_token` (decimal report ID).
+[[nodiscard]] core::Status
+delete_apple_crash_artifact_by_token(std::string_view source_token) noexcept;
 
 } // namespace observe::platform

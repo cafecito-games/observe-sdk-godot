@@ -26,11 +26,244 @@ namespace observe::core {
 namespace {
 
 constexpr std::array<uint8_t, 8> kArtifactMagic = {'O', 'B', 'S', 'V', 'C', 'R', 'S', 'H'};
-constexpr uint32_t kArtifactFormatVersion = 1U;
+constexpr uint32_t kArtifactFormatVersionLegacy = 1U;
+constexpr uint32_t kArtifactFormatVersion = 2U;
 constexpr std::size_t kArtifactHeaderBytes = 20U;
 constexpr std::size_t kMaxRecoveryIdLength = 128U;
+constexpr std::size_t kMaxProjectIdentityLength = 64U;
+constexpr std::size_t kMaxSourceTokenLength = 512U;
 constexpr std::size_t kMaxLedgerFileBytes = std::size_t{2} * 1024U * 1024U;
 constexpr std::size_t kMaxContextLines = 32U;
+
+[[nodiscard]] constexpr uint32_t rotate_right_32(uint32_t value, uint32_t bits) noexcept {
+	return (value >> bits) | (value << (32U - bits));
+}
+
+[[nodiscard]] std::array<uint8_t, 32> compute_sha256_bytes(std::string_view input) {
+	static constexpr std::array<uint32_t, 64> kRoundConstants = {
+		0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
+		0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
+		0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
+		0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+		0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
+		0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
+		0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U,
+		0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+		0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U,
+		0xc67178f2U,
+	};
+
+	std::array<uint32_t, 8> state = {
+		0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+		0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+	};
+
+	const uint64_t message_bit_length = static_cast<uint64_t>(input.size()) * 8U;
+	const std::size_t remainder = (input.size() + 1U) % 64U;
+	const std::size_t zero_padding = remainder <= 56U ? (56U - remainder) : (120U - remainder);
+	std::vector<uint8_t> padded;
+	padded.reserve(input.size() + 1U + zero_padding + 8U);
+	for (const char ch : input) {
+		padded.push_back(static_cast<uint8_t>(static_cast<unsigned char>(ch)));
+	}
+	padded.push_back(0x80U);
+	padded.insert(padded.end(), zero_padding, 0x00U);
+	for (int shift = 56; shift >= 0; shift -= 8) {
+		padded.push_back(
+			static_cast<uint8_t>((message_bit_length >> static_cast<unsigned>(shift)) & 0xFFU));
+	}
+
+	std::array<uint32_t, 64> schedule{};
+	for (std::size_t block_offset = 0U; block_offset < padded.size(); block_offset += 64U) {
+		for (std::size_t word_index = 0U; word_index < 16U; ++word_index) {
+			const std::size_t byte_offset = block_offset + word_index * 4U;
+			schedule[word_index] = (static_cast<uint32_t>(padded[byte_offset]) << 24U) |
+								   (static_cast<uint32_t>(padded[byte_offset + 1U]) << 16U) |
+								   (static_cast<uint32_t>(padded[byte_offset + 2U]) << 8U) |
+								   static_cast<uint32_t>(padded[byte_offset + 3U]);
+		}
+		for (std::size_t word_index = 16U; word_index < 64U; ++word_index) {
+			const uint32_t sigma0 = rotate_right_32(schedule[word_index - 15U], 7U) ^
+									rotate_right_32(schedule[word_index - 15U], 18U) ^
+									(schedule[word_index - 15U] >> 3U);
+			const uint32_t sigma1 = rotate_right_32(schedule[word_index - 2U], 17U) ^
+									rotate_right_32(schedule[word_index - 2U], 19U) ^
+									(schedule[word_index - 2U] >> 10U);
+			schedule[word_index] =
+				schedule[word_index - 16U] + sigma0 + schedule[word_index - 7U] + sigma1;
+		}
+
+		uint32_t word_a = state[0];
+		uint32_t word_b = state[1];
+		uint32_t word_c = state[2];
+		uint32_t word_d = state[3];
+		uint32_t word_e = state[4];
+		uint32_t word_f = state[5];
+		uint32_t word_g = state[6];
+		uint32_t word_h = state[7];
+
+		for (std::size_t round = 0U; round < 64U; ++round) {
+			const uint32_t upper_sigma1 = rotate_right_32(word_e, 6U) ^
+										  rotate_right_32(word_e, 11U) ^
+										  rotate_right_32(word_e, 25U);
+			const uint32_t choice = (word_e & word_f) ^ ((~word_e) & word_g);
+			const uint32_t temp1 =
+				word_h + upper_sigma1 + choice + kRoundConstants[round] + schedule[round];
+			const uint32_t upper_sigma0 = rotate_right_32(word_a, 2U) ^
+										  rotate_right_32(word_a, 13U) ^
+										  rotate_right_32(word_a, 22U);
+			const uint32_t majority = (word_a & word_b) ^ (word_a & word_c) ^ (word_b & word_c);
+			const uint32_t temp2 = upper_sigma0 + majority;
+
+			word_h = word_g;
+			word_g = word_f;
+			word_f = word_e;
+			word_e = word_d + temp1;
+			word_d = word_c;
+			word_c = word_b;
+			word_b = word_a;
+			word_a = temp1 + temp2;
+		}
+
+		state[0] += word_a;
+		state[1] += word_b;
+		state[2] += word_c;
+		state[3] += word_d;
+		state[4] += word_e;
+		state[5] += word_f;
+		state[6] += word_g;
+		state[7] += word_h;
+	}
+
+	std::array<uint8_t, 32> digest{};
+	for (std::size_t index = 0U; index < state.size(); ++index) {
+		digest[index * 4U] = static_cast<uint8_t>((state[index] >> 24U) & 0xFFU);
+		digest[index * 4U + 1U] = static_cast<uint8_t>((state[index] >> 16U) & 0xFFU);
+		digest[index * 4U + 2U] = static_cast<uint8_t>((state[index] >> 8U) & 0xFFU);
+		digest[index * 4U + 3U] = static_cast<uint8_t>(state[index] & 0xFFU);
+	}
+	return digest;
+}
+
+[[nodiscard]] std::string ascii_lower_copy(std::string_view text) {
+	std::string lowered;
+	lowered.reserve(text.size());
+	for (const char ch : text) {
+		lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+	}
+	return lowered;
+}
+
+[[nodiscard]] bool has_control_or_whitespace_char(std::string_view text) noexcept {
+	for (const char ch : text) {
+		const unsigned char byte = static_cast<unsigned char>(ch);
+		if (byte <= 0x20U || byte >= 0x7FU) {
+			return true;
+		}
+	}
+	return false;
+}
+
+[[nodiscard]] std::optional<uint32_t> parse_port_text(std::string_view port_text) noexcept {
+	if (port_text.empty() || port_text.size() > 5U) {
+		return std::nullopt;
+	}
+	uint32_t port_value = 0U;
+	for (const char ch : port_text) {
+		if (ch < '0' || ch > '9') {
+			return std::nullopt;
+		}
+		port_value = port_value * 10U + static_cast<uint32_t>(ch - '0');
+	}
+	if (port_value < 1U || port_value > 65535U) {
+		return std::nullopt;
+	}
+	return port_value;
+}
+
+[[nodiscard]] std::optional<std::string> normalize_endpoint_identity(std::string_view endpoint) {
+	if (endpoint.empty() || has_control_or_whitespace_char(endpoint)) {
+		return std::nullopt;
+	}
+	if (endpoint.find('?') != std::string_view::npos ||
+		endpoint.find('#') != std::string_view::npos) {
+		return std::nullopt;
+	}
+	const std::size_t scheme_sep = endpoint.find("://");
+	if (scheme_sep == std::string_view::npos) {
+		return std::nullopt;
+	}
+	const std::string scheme = ascii_lower_copy(endpoint.substr(0U, scheme_sep));
+	if (scheme != "http" && scheme != "https") {
+		return std::nullopt;
+	}
+	const std::string_view remainder = endpoint.substr(scheme_sep + 3U);
+	const std::size_t slash_pos = remainder.find('/');
+	const std::string_view authority =
+		slash_pos == std::string_view::npos ? remainder : remainder.substr(0U, slash_pos);
+	std::string_view path =
+		slash_pos == std::string_view::npos ? std::string_view{} : remainder.substr(slash_pos);
+	if (authority.empty() || authority.find('@') != std::string_view::npos) {
+		return std::nullopt;
+	}
+	std::string normalized_host;
+	std::optional<uint32_t> port;
+	if (authority.front() == '[') {
+		const std::size_t close_bracket = authority.find(']');
+		if (close_bracket == std::string_view::npos || close_bracket <= 1U) {
+			return std::nullopt;
+		}
+		normalized_host = ascii_lower_copy(authority.substr(0U, close_bracket + 1U));
+		const std::string_view after = authority.substr(close_bracket + 1U);
+		if (!after.empty()) {
+			if (after.front() != ':') {
+				return std::nullopt;
+			}
+			port = parse_port_text(after.substr(1U));
+			if (!port.has_value()) {
+				return std::nullopt;
+			}
+		}
+	} else {
+		const std::size_t colon_pos = authority.find(':');
+		std::string_view host_view = authority;
+		if (colon_pos != std::string_view::npos) {
+			if (authority.find(':', colon_pos + 1U) != std::string_view::npos) {
+				return std::nullopt;
+			}
+			host_view = authority.substr(0U, colon_pos);
+			port = parse_port_text(authority.substr(colon_pos + 1U));
+			if (!port.has_value()) {
+				return std::nullopt;
+			}
+		}
+		if (host_view.empty()) {
+			return std::nullopt;
+		}
+		normalized_host = ascii_lower_copy(host_view);
+	}
+	while (!path.empty() && path.back() == '/') {
+		path.remove_suffix(1U);
+	}
+	std::string normalized = scheme + "://" + normalized_host;
+	if (port.has_value()) {
+		const bool is_default_port =
+			(scheme == "http" && *port == 80U) || (scheme == "https" && *port == 443U);
+		if (!is_default_port) {
+			normalized.push_back(':');
+			normalized.append(std::to_string(*port));
+		}
+	}
+	normalized.append(path);
+	return normalized;
+}
+
+[[nodiscard]] bool is_safe_source_token(std::string_view token) noexcept {
+	if (token.size() > kMaxSourceTokenLength) {
+		return false;
+	}
+	return token.find('\0') == std::string_view::npos;
+}
 
 [[nodiscard]] uint32_t compute_crc32(std::span<const uint8_t> data) noexcept {
 	uint32_t crc = 0xFFFFFFFFU;
@@ -638,8 +871,8 @@ void append_json_escaped(std::string &out, std::string_view text) {
 [[nodiscard]] std::string
 serialize_ledger_json(const std::map<std::string, RecoveryLedgerEntry> &entries) {
 	std::string out;
-	out.reserve(128U + entries.size() * 256U);
-	out.append("{\"version\":1,\"entries\":[");
+	out.reserve(128U + entries.size() * 384U);
+	out.append("{\"version\":2,\"entries\":[");
 	bool first = true;
 	for (const auto &[id, entry] : entries) {
 		(void)id;
@@ -649,6 +882,8 @@ serialize_ledger_json(const std::map<std::string, RecoveryLedgerEntry> &entries)
 		first = false;
 		out.append("{\"recovery_id\":");
 		append_json_escaped(out, entry.recovery_id);
+		out.append(",\"project_identity\":");
+		append_json_escaped(out, entry.project_identity);
 		out.append(",\"frozen_event_id\":");
 		append_json_escaped(out, entry.frozen_event_id);
 		out.append(",\"frozen_session_id\":");
@@ -665,8 +900,28 @@ serialize_ledger_json(const std::map<std::string, RecoveryLedgerEntry> &entries)
 		out.append(format_double_json(entry.updated_timestamp_seconds));
 		out.append(",\"artifact_filename\":");
 		append_json_escaped(out, entry.artifact_filename);
+		out.append(",\"source_token\":");
+		append_json_escaped(out, entry.source_token);
 		out.append(",\"quarantine_reason\":");
 		append_json_escaped(out, entry.quarantine_reason);
+		if (entry.active_intent.has_value()) {
+			const RecoveryDeliveryIntent &intent = *entry.active_intent;
+			out.append(",\"active_intent\":{\"spool_filename\":");
+			append_json_escaped(out, intent.spool_filename);
+			out.append(",\"event_id\":");
+			append_json_escaped(out, intent.event_id);
+			out.append(",\"session_id\":");
+			append_json_escaped(out, intent.session_id);
+			out.append(",\"includes_crashed_session\":");
+			out.append(intent.includes_crashed_session ? "true" : "false");
+			out.append(",\"spool_committed\":");
+			out.append(intent.spool_committed ? "true" : "false");
+			out.append(",\"session_transmitted\":");
+			out.append(intent.session_transmitted ? "true" : "false");
+			out.append(",\"created_timestamp_seconds\":");
+			out.append(format_double_json(intent.created_timestamp_seconds));
+			out.push_back('}');
+		}
 		out.push_back('}');
 	}
 	out.append("]}\n");
@@ -701,7 +956,7 @@ public:
 				skip_ws();
 				if (key == "version") {
 					uint64_t version = 0U;
-					if (!parse_uint64(version) || version != 1U) {
+					if (!parse_uint64(version) || (version != 1U && version != 2U)) {
 						return false;
 					}
 					saw_version = true;
@@ -938,6 +1193,80 @@ private:
 		}
 	}
 
+	[[nodiscard]] bool parse_active_intent_object(RecoveryDeliveryIntent &intent) {
+		if (!consume('{')) {
+			return false;
+		}
+		skip_ws();
+		if (consume('}')) {
+			return false;
+		}
+		while (true) {
+			skip_ws();
+			std::string key;
+			if (!parse_string(key)) {
+				return false;
+			}
+			skip_ws();
+			if (!consume(':')) {
+				return false;
+			}
+			skip_ws();
+			if (key == "spool_filename") {
+				if (!parse_string(intent.spool_filename)) {
+					return false;
+				}
+			} else if (key == "event_id") {
+				if (!parse_string(intent.event_id)) {
+					return false;
+				}
+			} else if (key == "session_id") {
+				if (!parse_string(intent.session_id)) {
+					return false;
+				}
+			} else if (key == "includes_crashed_session") {
+				if (!parse_bool(intent.includes_crashed_session)) {
+					return false;
+				}
+			} else if (key == "spool_committed") {
+				if (!parse_bool(intent.spool_committed)) {
+					return false;
+				}
+			} else if (key == "session_transmitted") {
+				if (!parse_bool(intent.session_transmitted)) {
+					return false;
+				}
+			} else if (key == "created_timestamp_seconds") {
+				if (!parse_double(intent.created_timestamp_seconds)) {
+					return false;
+				}
+			} else {
+				return false;
+			}
+			skip_ws();
+			if (consume(',')) {
+				continue;
+			}
+			if (consume('}')) {
+				break;
+			}
+			return false;
+		}
+		if (!intent.spool_filename.empty() && !is_valid_ledger_filename(intent.spool_filename)) {
+			return false;
+		}
+		if (!is_valid_event_id(intent.event_id)) {
+			return false;
+		}
+		if (!intent.session_id.empty() && !is_valid_uuid(intent.session_id)) {
+			return false;
+		}
+		if (intent.spool_committed && intent.spool_filename.empty()) {
+			return false;
+		}
+		return true;
+	}
+
 	[[nodiscard]] bool parse_entry_object(RecoveryLedgerEntry &entry) {
 		if (!consume('{')) {
 			return false;
@@ -964,6 +1293,10 @@ private:
 					return false;
 				}
 				saw_id = true;
+			} else if (key == "project_identity") {
+				if (!parse_string(entry.project_identity)) {
+					return false;
+				}
 			} else if (key == "frozen_event_id") {
 				if (!parse_string(entry.frozen_event_id)) {
 					return false;
@@ -1006,9 +1339,24 @@ private:
 				if (!parse_string(entry.artifact_filename)) {
 					return false;
 				}
+			} else if (key == "source_token") {
+				if (!parse_string(entry.source_token)) {
+					return false;
+				}
 			} else if (key == "quarantine_reason") {
 				if (!parse_string(entry.quarantine_reason)) {
 					return false;
+				}
+			} else if (key == "active_intent") {
+				if (input_.substr(pos_, 4U) == "null") {
+					pos_ += 4U;
+					entry.active_intent.reset();
+				} else {
+					RecoveryDeliveryIntent intent;
+					if (!parse_active_intent_object(intent)) {
+						return false;
+					}
+					entry.active_intent = std::move(intent);
 				}
 			} else {
 				return false;
@@ -1026,13 +1374,30 @@ private:
 		if (!saw_id || !saw_state) {
 			return false;
 		}
+		if (!entry.project_identity.empty() && !is_valid_project_identity(entry.project_identity)) {
+			return false;
+		}
+		if (!is_safe_source_token(entry.source_token)) {
+			return false;
+		}
 		if (!entry.artifact_filename.empty() &&
 			!is_valid_ledger_filename(entry.artifact_filename)) {
 			return false;
 		}
 		if (entry.state != RecoveryLedgerState::Quarantined) {
-			if (!is_valid_event_id(entry.frozen_event_id) ||
-				!is_valid_uuid(entry.frozen_session_id)) {
+			if (!is_valid_event_id(entry.frozen_event_id)) {
+				return false;
+			}
+			if (!entry.frozen_session_id.empty() && !is_valid_uuid(entry.frozen_session_id)) {
+				return false;
+			}
+		}
+		if (entry.active_intent.has_value()) {
+			if (entry.active_intent->event_id != entry.frozen_event_id) {
+				return false;
+			}
+			if (!entry.active_intent->session_id.empty() &&
+				entry.active_intent->session_id != entry.frozen_session_id) {
 				return false;
 			}
 		}
@@ -1085,6 +1450,45 @@ std::string_view recovery_ledger_state_name(RecoveryLedgerState state) noexcept 
 	return "discovered";
 }
 
+std::string compute_project_identity(std::string_view endpoint, std::string_view project_id) {
+	if (endpoint.empty() || project_id.empty() || has_control_or_whitespace_char(project_id)) {
+		return {};
+	}
+	const std::optional<std::string> normalized = normalize_endpoint_identity(endpoint);
+	if (!normalized.has_value()) {
+		return {};
+	}
+	std::string combined;
+	combined.reserve(normalized->size() + 1U + project_id.size());
+	combined.append(*normalized);
+	combined.push_back('\n');
+	combined.append(project_id);
+
+	const std::array<uint8_t, 32> digest = compute_sha256_bytes(combined);
+	static constexpr char kHex[] = "0123456789abcdef";
+	std::string out;
+	out.resize(32U);
+	for (std::size_t idx = 0U; idx < 16U; ++idx) {
+		out[idx * 2U] = kHex[(digest[idx] >> 4U) & 0x0FU];
+		out[idx * 2U + 1U] = kHex[digest[idx] & 0x0FU];
+	}
+	return out;
+}
+
+bool is_valid_project_identity(std::string_view identity) noexcept {
+	if (identity.empty() || identity.size() > kMaxProjectIdentityLength) {
+		return false;
+	}
+	for (const char ch : identity) {
+		const unsigned char uc = static_cast<unsigned char>(ch);
+		const bool allowed = (std::isalnum(uc) != 0) || ch == '-' || ch == '_';
+		if (!allowed) {
+			return false;
+		}
+	}
+	return true;
+}
+
 std::pair<Status, std::vector<uint8_t>>
 serialize_crash_artifact(const CrashArtifactRecord &artifact, const RecoveryLedgerLimits &limits) {
 	if (limits.max_artifact_bytes <= kArtifactHeaderBytes) {
@@ -1113,6 +1517,12 @@ serialize_crash_artifact(const CrashArtifactRecord &artifact, const RecoveryLedg
 		!is_valid_uuid(artifact.frozen_metadata.session_id)) {
 		return {Status::failure(ErrorCode::InvalidArgument,
 								"crash artifact session_id must be a canonical lowercase UUID"),
+				{}};
+	}
+	if (!artifact.frozen_metadata.project_identity.empty() &&
+		!is_valid_project_identity(artifact.frozen_metadata.project_identity)) {
+		return {Status::failure(ErrorCode::InvalidArgument,
+								"crash artifact project_identity contains forbidden characters"),
 				{}};
 	}
 	if (artifact.exceptions.size() > limits.max_exceptions ||
@@ -1150,7 +1560,8 @@ serialize_crash_artifact(const CrashArtifactRecord &artifact, const RecoveryLedg
 		!payload.write_string(meta.os_version, limits.max_string_bytes) ||
 		!payload.write_string(meta.architecture, limits.max_string_bytes) ||
 		!payload.write_string(meta.device_model, limits.max_string_bytes) ||
-		!payload.write_string(meta.process_id, limits.max_string_bytes)) {
+		!payload.write_string(meta.process_id, limits.max_string_bytes) ||
+		!payload.write_string(meta.project_identity, kMaxProjectIdentityLength)) {
 		return {payload.status(), {}};
 	}
 
@@ -1259,7 +1670,7 @@ deserialize_crash_artifact(std::span<const uint8_t> bytes, const RecoveryLedgerL
 	const uint32_t payload_length = read_header_u32(12U);
 	const uint32_t expected_crc = read_header_u32(16U);
 
-	if (version != kArtifactFormatVersion) {
+	if (version != kArtifactFormatVersionLegacy && version != kArtifactFormatVersion) {
 		return {Status::failure(ErrorCode::EncodingError,
 								"unsupported crash artifact container version"),
 				{}};
@@ -1321,6 +1732,16 @@ deserialize_crash_artifact(std::span<const uint8_t> bytes, const RecoveryLedgerL
 		!reader.read_string(meta.device_model, limits.max_string_bytes) ||
 		!reader.read_string(meta.process_id, limits.max_string_bytes)) {
 		return {reader.status(), {}};
+	}
+	if (version >= kArtifactFormatVersion) {
+		if (!reader.read_string(meta.project_identity, kMaxProjectIdentityLength)) {
+			return {reader.status(), {}};
+		}
+		if (!meta.project_identity.empty() && !is_valid_project_identity(meta.project_identity)) {
+			return {Status::failure(ErrorCode::EncodingError,
+									"invalid project_identity in crash artifact"),
+					{}};
+		}
 	}
 	if (meta.session_started_seconds < 0.0) {
 		return {Status::failure(ErrorCode::EncodingError, "negative session_started_seconds"), {}};
@@ -1534,7 +1955,7 @@ TelemetryBatch build_recovery_batch(const CrashArtifactRecord &artifact,
 
 	batch.events.push_back(std::move(event));
 
-	if (include_crashed_session) {
+	if (include_crashed_session && is_valid_uuid(artifact.frozen_metadata.session_id)) {
 		SessionRecord session;
 		session.session_id = artifact.frozen_metadata.session_id;
 		session.started_timestamp_seconds = artifact.frozen_metadata.session_started_seconds > 0.0
@@ -1684,6 +2105,9 @@ Status RecoveryLedger::persist_ledger_locked() const {
 	const std::string json = serialize_ledger_json(entries_);
 	const std::span<const uint8_t> span(reinterpret_cast<const uint8_t *>(json.data()),
 										json.size());
+	if (hooks_.atomic_write_override) {
+		return hooks_.atomic_write_override(ledger_file_path(), span);
+	}
 	return platform::atomic_write_file(ledger_file_path(), span);
 }
 
@@ -1840,7 +2264,7 @@ Status RecoveryLedger::remove_staged_artifact_locked(const std::string &artifact
 
 std::pair<Status, RecoveryLedgerEntry>
 RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
-									 bool allow_outside_quarantine) {
+									 bool allow_outside_quarantine, std::string_view source_token) {
 	const std::string raw_basename = artifact_path.filename().string();
 
 	if (artifact_path.empty() || has_parent_traversal(artifact_path)) {
@@ -1956,6 +2380,13 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 	auto existing_it = entries_.find(recovery_id);
 	if (existing_it != entries_.end()) {
 		const RecoveryLedgerEntry &existing = existing_it->second;
+		if (!existing.project_identity.empty() &&
+			!artifact.frozen_metadata.project_identity.empty() &&
+			existing.project_identity != artifact.frozen_metadata.project_identity) {
+			return {Status::failure(ErrorCode::InvalidProjectId,
+									"recovery_id collides with a foreign project identity"),
+					existing};
+		}
 		if (existing.state == RecoveryLedgerState::Acknowledged) {
 			::unlink(canonical_path.c_str());
 			(void)sync_directory(canonical_path.parent_path());
@@ -1969,6 +2400,12 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 				existing};
 		}
 		// Existing Discovered or Accepted entry: preserve frozen IDs and session emission flag.
+		bool dirty = false;
+		if (!source_token.empty() && is_safe_source_token(source_token) &&
+			existing_it->second.source_token.empty()) {
+			existing_it->second.source_token = std::string(source_token);
+			dirty = true;
+		}
 		if (!existing.artifact_filename.empty() &&
 			existing.artifact_filename != artifact_filename) {
 			const std::filesystem::path existing_path =
@@ -1980,9 +2417,12 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 											   "duplicate_recovery_id_artifact");
 			} else {
 				existing_it->second.artifact_filename = artifact_filename;
-				existing_it->second.updated_timestamp_seconds = now_epoch_seconds();
-				(void)persist_ledger_locked();
+				dirty = true;
 			}
+		}
+		if (dirty) {
+			existing_it->second.updated_timestamp_seconds = now_epoch_seconds();
+			(void)persist_ledger_locked();
 		}
 		return {Status::success(), existing_it->second};
 	}
@@ -2002,7 +2442,8 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 		}
 	}
 
-	// Freeze event_id and session_id on discovery so retries/relaunches always reuse them.
+	// Freeze event_id on discovery so retries/relaunches always reuse it.
+	// Preserve frozen session_id only when an active tracked session existed; never invent one.
 	std::string frozen_event_id = artifact.frozen_event_id;
 	if (!is_valid_event_id(frozen_event_id)) {
 		auto [id_status, generated_id] = generate_event_id(hooks_.random_fill);
@@ -2012,18 +2453,15 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 		frozen_event_id = std::move(generated_id);
 	}
 
-	std::string frozen_session_id = artifact.frozen_metadata.session_id;
-	if (!is_valid_uuid(frozen_session_id)) {
-		auto [sid_status, generated_sid] = generate_uuid_v4(hooks_.random_fill);
-		if (!sid_status.ok()) {
-			return {sid_status, {}};
-		}
-		frozen_session_id = std::move(generated_sid);
+	std::string frozen_session_id;
+	if (is_valid_uuid(artifact.frozen_metadata.session_id)) {
+		frozen_session_id = artifact.frozen_metadata.session_id;
 	}
 
 	const double now = now_epoch_seconds();
 	RecoveryLedgerEntry entry;
 	entry.recovery_id = recovery_id;
+	entry.project_identity = artifact.frozen_metadata.project_identity;
 	entry.frozen_event_id = std::move(frozen_event_id);
 	entry.frozen_session_id = std::move(frozen_session_id);
 	entry.state = RecoveryLedgerState::Discovered;
@@ -2032,6 +2470,9 @@ RecoveryLedger::discover_path_locked(const std::filesystem::path &artifact_path,
 	entry.discovered_timestamp_seconds = now;
 	entry.updated_timestamp_seconds = now;
 	entry.artifact_filename = canonical_filename;
+	if (is_safe_source_token(source_token)) {
+		entry.source_token = std::string(source_token);
+	}
 
 	entries_.insert_or_assign(entry.recovery_id, entry);
 	prune_terminal_entries_locked();
@@ -2171,7 +2612,7 @@ RecoveryScanResult RecoveryLedger::initialize() {
 }
 
 std::pair<Status, RecoveryLedgerEntry>
-RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact) {
+RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact, std::string_view source_token) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	const Status dir_status = ensure_directories_locked();
 	if (!dir_status.ok()) {
@@ -2183,6 +2624,9 @@ RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact) {
 			return {load_status, {}};
 		}
 		initialized_ = true;
+	}
+	if (!is_safe_source_token(source_token)) {
+		return {Status::failure(ErrorCode::InvalidArgument, "invalid source_token"), {}};
 	}
 
 	CrashArtifactRecord prepared = artifact;
@@ -2199,12 +2643,38 @@ RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact) {
 				{}};
 	}
 
-	// Refuse to overwrite an already-acknowledged recovery_id.
+	// Reconcile against an existing entry before overwriting anything on disk.
 	if (const auto it = entries_.find(prepared.recovery_id); it != entries_.end()) {
+		if (!it->second.project_identity.empty() &&
+			!prepared.frozen_metadata.project_identity.empty() &&
+			it->second.project_identity != prepared.frozen_metadata.project_identity) {
+			return {Status::failure(ErrorCode::InvalidProjectId,
+									"recovery_id belongs to a foreign project"),
+					it->second};
+		}
 		if (it->second.state == RecoveryLedgerState::Acknowledged) {
 			return {Status::failure(ErrorCode::FilteredOut,
 									"recovery_id has already been acknowledged"),
 					it->second};
+		}
+		if (it->second.state == RecoveryLedgerState::Quarantined) {
+			return {
+				Status::failure(ErrorCode::FilteredOut, "recovery_id was previously quarantined"),
+				it->second};
+		}
+		if (!it->second.artifact_filename.empty()) {
+			const std::filesystem::path existing_staged =
+				artifacts_directory() / it->second.artifact_filename;
+			struct stat existing_stat {};
+			if (::lstat(existing_staged.c_str(), &existing_stat) == 0 &&
+				S_ISREG(existing_stat.st_mode)) {
+				if (!source_token.empty() && it->second.source_token.empty()) {
+					it->second.source_token = std::string(source_token);
+					it->second.updated_timestamp_seconds = now_epoch_seconds();
+					(void)persist_ledger_locked();
+				}
+				return {Status::success(), it->second};
+			}
 		}
 	}
 
@@ -2220,7 +2690,7 @@ RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact) {
 		return {write_status, {}};
 	}
 
-	return discover_path_locked(staged_path, true);
+	return discover_path_locked(staged_path, true, source_token);
 }
 
 std::pair<Status, RecoveryLedgerEntry>
@@ -2238,6 +2708,379 @@ RecoveryLedger::discover_artifact_file(const std::filesystem::path &artifact_pat
 		initialized_ = true;
 	}
 	return discover_path_locked(artifact_path, true);
+}
+
+std::pair<Status, CrashArtifactRecord>
+RecoveryLedger::load_and_validate_entry_artifact_locked(RecoveryLedgerEntry &entry) {
+	if (!is_valid_ledger_filename(entry.artifact_filename)) {
+		entry.state = RecoveryLedgerState::Quarantined;
+		entry.quarantine_reason = "invalid_artifact_filename";
+		entry.active_intent.reset();
+		entry.updated_timestamp_seconds = now_epoch_seconds();
+		(void)persist_ledger_locked();
+		return {Status::failure(ErrorCode::PathRejected, "invalid artifact filename"), {}};
+	}
+
+	const std::filesystem::path staged_path = artifacts_directory() / entry.artifact_filename;
+	struct stat raw_stat {};
+	if (::lstat(staged_path.c_str(), &raw_stat) != 0 || S_ISLNK(raw_stat.st_mode) ||
+		!S_ISREG(raw_stat.st_mode)) {
+		if (S_ISLNK(raw_stat.st_mode)) {
+			::unlink(staged_path.c_str());
+			(void)sync_directory(artifacts_directory());
+		}
+		entry.state = RecoveryLedgerState::Quarantined;
+		entry.quarantine_reason = "staged_artifact_unavailable_or_symlink";
+		entry.active_intent.reset();
+		entry.updated_timestamp_seconds = now_epoch_seconds();
+		(void)persist_ledger_locked();
+		return {
+			Status::failure(ErrorCode::PathRejected, "staged crash artifact is missing or unsafe"),
+			{}};
+	}
+
+	std::filesystem::path canonical_path;
+	const Status contain_status =
+		platform::validate_contained_path(staged_path, {artifacts_directory()}, canonical_path);
+	if (!contain_status.ok()) {
+		entry.state = RecoveryLedgerState::Quarantined;
+		entry.quarantine_reason = "staged_artifact_escaped_containment";
+		entry.active_intent.reset();
+		entry.updated_timestamp_seconds = now_epoch_seconds();
+		(void)persist_ledger_locked();
+		return {contain_status, {}};
+	}
+
+	std::vector<uint8_t> raw_bytes;
+	const Status read_status =
+		read_regular_file_bounded(canonical_path, limits_.max_artifact_bytes, raw_bytes);
+	if (!read_status.ok()) {
+		const std::size_t sz =
+			raw_stat.st_size > 0 ? static_cast<std::size_t>(raw_stat.st_size) : 0U;
+		quarantine_regular_file_locked(canonical_path, sz, read_status.message);
+		entry.state = RecoveryLedgerState::Quarantined;
+		entry.quarantine_reason = read_status.message;
+		entry.active_intent.reset();
+		entry.updated_timestamp_seconds = now_epoch_seconds();
+		(void)persist_ledger_locked();
+		return {read_status, {}};
+	}
+
+	auto [decode_status, artifact] = deserialize_crash_artifact(raw_bytes, limits_);
+	if (!decode_status.ok()) {
+		quarantine_regular_file_locked(canonical_path, raw_bytes.size(), decode_status.message);
+		entry.state = RecoveryLedgerState::Quarantined;
+		entry.quarantine_reason = decode_status.message;
+		entry.active_intent.reset();
+		entry.updated_timestamp_seconds = now_epoch_seconds();
+		(void)persist_ledger_locked();
+		return {decode_status, {}};
+	}
+
+	// Verify frozen identities have not drifted or been tampered with on disk.
+	if (!artifact.recovery_id.empty() && artifact.recovery_id != entry.recovery_id) {
+		return {Status::failure(ErrorCode::InvalidArgument,
+								"staged crash artifact recovery_id disagrees with ledger entry"),
+				{}};
+	}
+	if (!artifact.frozen_event_id.empty() && artifact.frozen_event_id != entry.frozen_event_id) {
+		return {Status::failure(ErrorCode::InvalidArgument,
+								"staged crash artifact frozen_event_id disagrees with ledger"),
+				{}};
+	}
+	if (!artifact.frozen_metadata.session_id.empty() &&
+		artifact.frozen_metadata.session_id != entry.frozen_session_id) {
+		return {Status::failure(ErrorCode::InvalidArgument,
+								"staged crash artifact session_id disagrees with ledger"),
+				{}};
+	}
+
+	artifact.recovery_id = entry.recovery_id;
+	artifact.frozen_event_id = entry.frozen_event_id;
+	artifact.frozen_metadata.session_id = entry.frozen_session_id;
+	return {Status::success(), std::move(artifact)};
+}
+
+RecoveryDeliveryPreparation RecoveryLedger::begin_delivery_intent(std::string_view recovery_id,
+																  const ObserveConfig &config) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	RecoveryDeliveryPreparation result;
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		result.status = Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+		return result;
+	}
+
+	RecoveryLedgerEntry &entry = it->second;
+	if (entry.state == RecoveryLedgerState::Acknowledged) {
+		result.status =
+			Status::failure(ErrorCode::FilteredOut, "recovery_id has already been acknowledged");
+		return result;
+	}
+	if (entry.state == RecoveryLedgerState::Quarantined) {
+		result.status = Status::failure(ErrorCode::FilteredOut, "recovery_id is quarantined");
+		return result;
+	}
+
+	const std::string expected_project =
+		compute_project_identity(config.endpoint, config.project_id);
+	if (!entry.project_identity.empty() && !expected_project.empty() &&
+		entry.project_identity != expected_project) {
+		result.status = Status::failure(ErrorCode::InvalidProjectId,
+										"recovery entry belongs to a foreign project");
+		return result;
+	}
+
+	auto [load_status, artifact] = load_and_validate_entry_artifact_locked(entry);
+	if (!load_status.ok()) {
+		result.status = load_status;
+		return result;
+	}
+
+	if (!artifact.frozen_metadata.project_identity.empty() && !expected_project.empty() &&
+		artifact.frozen_metadata.project_identity != expected_project) {
+		result.status = Status::failure(ErrorCode::InvalidProjectId,
+										"staged crash artifact belongs to a foreign project");
+		return result;
+	}
+
+	const bool has_tracked_session = is_valid_uuid(entry.frozen_session_id);
+	const bool include_crashed_session =
+		artifact.fatal && has_tracked_session && !entry.crashed_session_emitted;
+
+	const double now = now_epoch_seconds();
+	RecoveryDeliveryIntent intent;
+	intent.event_id = entry.frozen_event_id;
+	intent.session_id = include_crashed_session ? entry.frozen_session_id : std::string{};
+	intent.includes_crashed_session = include_crashed_session;
+	intent.spool_committed = false;
+	intent.created_timestamp_seconds = now;
+
+	// Persist the uncommitted delivery intent WITHOUT marking crashed_session_emitted = true yet
+	// so process death, queue rejection, or pre-commit spool failure keeps session recovery intact.
+	const RecoveryLedgerEntry previous = entry;
+	entry.active_intent = intent;
+	entry.updated_timestamp_seconds = now;
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		result.status = persist_status;
+		return result;
+	}
+
+	result.status = Status::success();
+	result.intent = std::move(intent);
+	result.batch = build_recovery_batch(artifact, config, include_crashed_session);
+	return result;
+}
+
+Status RecoveryLedger::commit_delivery_intent(std::string_view recovery_id,
+											  std::string_view spool_filename,
+											  bool includes_crashed_session) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!is_valid_ledger_filename(spool_filename)) {
+		return Status::failure(ErrorCode::PathRejected,
+							   "invalid spool filename in delivery intent");
+	}
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		return Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+	}
+	RecoveryLedgerEntry &entry = it->second;
+	if (entry.state == RecoveryLedgerState::Acknowledged) {
+		return Status::failure(ErrorCode::FilteredOut, "recovery_id has already been acknowledged");
+	}
+	if (entry.state == RecoveryLedgerState::Quarantined) {
+		return Status::failure(ErrorCode::FilteredOut, "recovery_id is quarantined");
+	}
+
+	const RecoveryLedgerEntry previous = entry;
+	const double now = now_epoch_seconds();
+	const bool tracked_session = is_valid_uuid(entry.frozen_session_id);
+	const bool effective_session = includes_crashed_session && tracked_session;
+
+	RecoveryDeliveryIntent committed = entry.active_intent.value_or(RecoveryDeliveryIntent{});
+	committed.spool_filename = std::string(spool_filename);
+	committed.event_id = entry.frozen_event_id;
+	committed.session_id = effective_session ? entry.frozen_session_id : std::string{};
+	committed.includes_crashed_session = effective_session;
+	committed.spool_committed = true;
+	if (committed.created_timestamp_seconds <= 0.0) {
+		committed.created_timestamp_seconds = now;
+	}
+
+	entry.state = RecoveryLedgerState::Accepted;
+	entry.attempt_count += 1U;
+	if (effective_session) {
+		entry.crashed_session_emitted = true;
+	}
+	entry.active_intent = std::move(committed);
+	entry.updated_timestamp_seconds = now;
+
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		return persist_status;
+	}
+	return Status::success();
+}
+
+Status RecoveryLedger::reconcile_spooled_intent(std::string_view recovery_id,
+												std::string_view expected_project_identity,
+												std::string_view spool_filename,
+												std::string_view event_id,
+												bool includes_crashed_session) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!is_valid_ledger_filename(spool_filename)) {
+		return Status::failure(ErrorCode::PathRejected, "invalid spool filename");
+	}
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		return Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+	}
+
+	RecoveryLedgerEntry &entry = it->second;
+	if (!entry.project_identity.empty() && !expected_project_identity.empty() &&
+		entry.project_identity != expected_project_identity) {
+		return Status::failure(ErrorCode::InvalidProjectId,
+							   "spooled recovery entry belongs to a foreign project");
+	}
+	if (entry.state == RecoveryLedgerState::Acknowledged) {
+		return Status::failure(ErrorCode::FilteredOut, "recovery_id has already been acknowledged");
+	}
+	if (entry.state == RecoveryLedgerState::Quarantined) {
+		return Status::failure(ErrorCode::FilteredOut, "recovery_id is quarantined");
+	}
+	if (!event_id.empty() && event_id != entry.frozen_event_id) {
+		return Status::failure(ErrorCode::InvalidArgument,
+							   "spooled recovery event_id disagrees with ledger entry");
+	}
+
+	const bool tracked_session = is_valid_uuid(entry.frozen_session_id);
+	const bool effective_session = includes_crashed_session && tracked_session;
+	const bool already_reconciled = entry.state == RecoveryLedgerState::Accepted &&
+									entry.active_intent.has_value() &&
+									entry.active_intent->spool_committed &&
+									entry.active_intent->spool_filename == spool_filename &&
+									(!effective_session || entry.crashed_session_emitted);
+	if (already_reconciled) {
+		return Status::success();
+	}
+
+	const RecoveryLedgerEntry previous = entry;
+	const double now = now_epoch_seconds();
+	RecoveryDeliveryIntent reconciled = entry.active_intent.value_or(RecoveryDeliveryIntent{});
+	reconciled.spool_filename = std::string(spool_filename);
+	reconciled.event_id = entry.frozen_event_id;
+	reconciled.session_id = effective_session ? entry.frozen_session_id : std::string{};
+	reconciled.includes_crashed_session = effective_session;
+	reconciled.spool_committed = true;
+	if (reconciled.created_timestamp_seconds <= 0.0) {
+		reconciled.created_timestamp_seconds = now;
+	}
+
+	entry.state = RecoveryLedgerState::Accepted;
+	if (entry.attempt_count == 0U) {
+		entry.attempt_count = 1U;
+	}
+	if (effective_session) {
+		entry.crashed_session_emitted = true;
+	}
+	entry.active_intent = std::move(reconciled);
+	entry.updated_timestamp_seconds = now;
+
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		return persist_status;
+	}
+	return Status::success();
+}
+
+Status RecoveryLedger::abort_uncommitted_intent(std::string_view recovery_id) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		return Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+	}
+	RecoveryLedgerEntry &entry = it->second;
+	if (!entry.active_intent.has_value() || entry.active_intent->spool_committed) {
+		return Status::success();
+	}
+	const RecoveryLedgerEntry previous = entry;
+	entry.active_intent.reset();
+	entry.updated_timestamp_seconds = now_epoch_seconds();
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		return persist_status;
+	}
+	return Status::success();
+}
+
+Status RecoveryLedger::clear_committed_intent_for_retry(std::string_view recovery_id,
+														std::string_view spool_filename) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		return Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+	}
+	RecoveryLedgerEntry &entry = it->second;
+	if (entry.state == RecoveryLedgerState::Acknowledged ||
+		entry.state == RecoveryLedgerState::Quarantined || !entry.active_intent.has_value()) {
+		return Status::success();
+	}
+	if (!spool_filename.empty() && !entry.active_intent->spool_filename.empty() &&
+		entry.active_intent->spool_filename != spool_filename) {
+		return Status::success();
+	}
+	const RecoveryLedgerEntry previous = entry;
+	entry.active_intent.reset();
+	entry.updated_timestamp_seconds = now_epoch_seconds();
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		return persist_status;
+	}
+	return Status::success();
+}
+
+Status RecoveryLedger::mark_session_transmitted(std::string_view recovery_id,
+												std::string_view expected_project_identity) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		return Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+	}
+	RecoveryLedgerEntry &entry = it->second;
+	if (!entry.project_identity.empty() && !expected_project_identity.empty() &&
+		entry.project_identity != expected_project_identity) {
+		return Status::failure(ErrorCode::InvalidProjectId,
+							   "recovery entry belongs to a foreign project");
+	}
+	if (entry.state == RecoveryLedgerState::Acknowledged ||
+		entry.state == RecoveryLedgerState::Quarantined) {
+		return Status::success();
+	}
+	const bool intent_already_marked =
+		!entry.active_intent.has_value() || entry.active_intent->session_transmitted;
+	if (entry.crashed_session_emitted && intent_already_marked) {
+		return Status::success();
+	}
+
+	const RecoveryLedgerEntry previous = entry;
+	entry.crashed_session_emitted = true;
+	if (entry.active_intent.has_value()) {
+		entry.active_intent->session_transmitted = true;
+	}
+	entry.updated_timestamp_seconds = now_epoch_seconds();
+
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		return persist_status;
+	}
+	return Status::success();
 }
 
 std::pair<Status, TelemetryBatch>
@@ -2258,74 +3101,29 @@ RecoveryLedger::prepare_recovery_batch(std::string_view recovery_id, const Obser
 		return {Status::failure(ErrorCode::FilteredOut, "recovery_id is quarantined"), {}};
 	}
 
-	if (!is_valid_ledger_filename(entry.artifact_filename)) {
-		entry.state = RecoveryLedgerState::Quarantined;
-		entry.quarantine_reason = "invalid_artifact_filename";
-		entry.updated_timestamp_seconds = now_epoch_seconds();
-		(void)persist_ledger_locked();
-		return {Status::failure(ErrorCode::PathRejected, "invalid artifact filename"), {}};
+	const std::string expected_project =
+		compute_project_identity(config.endpoint, config.project_id);
+	if (!entry.project_identity.empty() && !expected_project.empty() &&
+		entry.project_identity != expected_project) {
+		return {Status::failure(ErrorCode::InvalidProjectId,
+								"recovery entry belongs to a foreign project"),
+				{}};
 	}
 
-	const std::filesystem::path staged_path = artifacts_directory() / entry.artifact_filename;
-	struct stat raw_stat {};
-	if (::lstat(staged_path.c_str(), &raw_stat) != 0 || S_ISLNK(raw_stat.st_mode) ||
-		!S_ISREG(raw_stat.st_mode)) {
-		if (S_ISLNK(raw_stat.st_mode)) {
-			::unlink(staged_path.c_str());
-			(void)sync_directory(artifacts_directory());
-		}
-		entry.state = RecoveryLedgerState::Quarantined;
-		entry.quarantine_reason = "staged_artifact_unavailable_or_symlink";
-		entry.updated_timestamp_seconds = now_epoch_seconds();
-		(void)persist_ledger_locked();
-		return {
-			Status::failure(ErrorCode::PathRejected, "staged crash artifact is missing or unsafe"),
-			{}};
+	auto [load_status, artifact] = load_and_validate_entry_artifact_locked(entry);
+	if (!load_status.ok()) {
+		return {load_status, {}};
+	}
+	if (!artifact.frozen_metadata.project_identity.empty() && !expected_project.empty() &&
+		artifact.frozen_metadata.project_identity != expected_project) {
+		return {Status::failure(ErrorCode::InvalidProjectId,
+								"staged crash artifact belongs to a foreign project"),
+				{}};
 	}
 
-	std::filesystem::path canonical_path;
-	const Status contain_status =
-		platform::validate_contained_path(staged_path, {artifacts_directory()}, canonical_path);
-	if (!contain_status.ok()) {
-		entry.state = RecoveryLedgerState::Quarantined;
-		entry.quarantine_reason = "staged_artifact_escaped_containment";
-		entry.updated_timestamp_seconds = now_epoch_seconds();
-		(void)persist_ledger_locked();
-		return {contain_status, {}};
-	}
+	const bool include_crashed_session =
+		artifact.fatal && is_valid_uuid(entry.frozen_session_id) && !entry.crashed_session_emitted;
 
-	std::vector<uint8_t> raw_bytes;
-	const Status read_status =
-		read_regular_file_bounded(canonical_path, limits_.max_artifact_bytes, raw_bytes);
-	if (!read_status.ok()) {
-		const std::size_t sz =
-			raw_stat.st_size > 0 ? static_cast<std::size_t>(raw_stat.st_size) : 0U;
-		quarantine_regular_file_locked(canonical_path, sz, read_status.message);
-		entry.state = RecoveryLedgerState::Quarantined;
-		entry.quarantine_reason = read_status.message;
-		entry.updated_timestamp_seconds = now_epoch_seconds();
-		(void)persist_ledger_locked();
-		return {read_status, {}};
-	}
-
-	auto [decode_status, artifact] = deserialize_crash_artifact(raw_bytes, limits_);
-	if (!decode_status.ok()) {
-		quarantine_regular_file_locked(canonical_path, raw_bytes.size(), decode_status.message);
-		entry.state = RecoveryLedgerState::Quarantined;
-		entry.quarantine_reason = decode_status.message;
-		entry.updated_timestamp_seconds = now_epoch_seconds();
-		(void)persist_ledger_locked();
-		return {decode_status, {}};
-	}
-
-	// Enforce frozen identity metadata recorded at discovery time.
-	artifact.recovery_id = entry.recovery_id;
-	artifact.frozen_event_id = entry.frozen_event_id;
-	artifact.frozen_metadata.session_id = entry.frozen_session_id;
-
-	const bool include_crashed_session = artifact.fatal && !entry.crashed_session_emitted;
-
-	// Atomically persist Accepted state and crashed_session_emitted BEFORE any network attempt.
 	const RecoveryLedgerEntry previous = entry;
 	entry.state = RecoveryLedgerState::Accepted;
 	entry.attempt_count += 1U;
@@ -2344,7 +3142,8 @@ RecoveryLedger::prepare_recovery_batch(std::string_view recovery_id, const Obser
 	return {Status::success(), std::move(batch)};
 }
 
-Status RecoveryLedger::mark_acknowledged(std::string_view recovery_id) {
+Status RecoveryLedger::mark_acknowledged(std::string_view recovery_id,
+										 std::string_view expected_project_identity) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	const auto it = entries_.find(std::string(recovery_id));
 	if (it == entries_.end()) {
@@ -2352,6 +3151,11 @@ Status RecoveryLedger::mark_acknowledged(std::string_view recovery_id) {
 	}
 
 	RecoveryLedgerEntry &entry = it->second;
+	if (!entry.project_identity.empty() && !expected_project_identity.empty() &&
+		entry.project_identity != expected_project_identity) {
+		return Status::failure(ErrorCode::InvalidProjectId,
+							   "recovery entry belongs to a foreign project");
+	}
 	if (entry.state == RecoveryLedgerState::Quarantined) {
 		return Status::failure(ErrorCode::InvalidArgument,
 							   "quarantined recovery entry cannot be acknowledged");
@@ -2362,6 +3166,7 @@ Status RecoveryLedger::mark_acknowledged(std::string_view recovery_id) {
 
 	const RecoveryLedgerEntry previous = entry;
 	entry.state = RecoveryLedgerState::Acknowledged;
+	entry.active_intent.reset();
 	entry.updated_timestamp_seconds = now_epoch_seconds();
 
 	// Persist Acknowledged state BEFORE unlinking the staged file so a crash in between will

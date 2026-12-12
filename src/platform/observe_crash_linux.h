@@ -22,7 +22,7 @@ namespace observe::platform {
 /// Magic header ("OBSC") written at the start of raw Linux crash artifacts.
 inline constexpr uint32_t kLinuxCrashArtifactMagic = 0x4F425343U;
 /// Binary layout version for `LinuxCrashRawArtifact`.
-inline constexpr uint32_t kLinuxCrashArtifactVersion = 1U;
+inline constexpr uint32_t kLinuxCrashArtifactVersion = 2U;
 /// Stage 1 capture: faulting instruction pointer, registers, frozen metadata, and ELF images.
 inline constexpr uint32_t kLinuxCrashStageMinimal = 1U;
 /// Stage 2 capture: Stage 1 evidence plus locally unwound call-stack instruction addresses.
@@ -36,7 +36,7 @@ inline constexpr uint32_t kLinuxCrashFlagUnwoundFramePointer = 1U << 1U;
 /// Maximum number of raw instruction addresses recorded per Linux crash artifact.
 inline constexpr std::size_t kLinuxCrashMaxFrames = 64U;
 /// Maximum number of pre-snapshotted ELF images stored in static BSS and per artifact.
-inline constexpr std::size_t kLinuxCrashMaxImages = 128U;
+inline constexpr std::size_t kLinuxCrashMaxImages = 256U;
 /// Maximum raw ELF GNU build-ID length stored per image entry.
 inline constexpr std::size_t kLinuxCrashMaxBuildIdBytes = 32U;
 /// Maximum NUL-terminated path length stored in fixed-size crash records.
@@ -77,6 +77,7 @@ struct LinuxCrashRegistersRaw {
 struct LinuxCrashFrozenMetadataRaw {
 	char recovery_id[kLinuxCrashMaxIdBytes] = {};
 	char frozen_event_id[kLinuxCrashMaxIdBytes] = {};
+	char project_identity[kLinuxCrashMaxIdBytes] = {};
 	char session_id[kLinuxCrashMaxIdBytes] = {};
 	double session_started_seconds = 0.0;
 	char service[kLinuxCrashMaxMetadataFieldBytes] = {};
@@ -223,12 +224,41 @@ update_linux_crash_frozen_metadata(const core::FrozenSessionMetadata &metadata);
 parse_linux_crash_artifact_bytes(std::span<const uint8_t> raw_bytes,
 								 std::string_view source_filename = {});
 
+/// One parsed Linux crash artifact paired with its source filename in `crash_directory`.
+struct DiscoveredLinuxCrashArtifact {
+	core::CrashArtifactRecord artifact;
+	std::string source_filename;
+};
+
+/// Result of bounded discovery over a Linux crash artifact directory.
+struct LinuxCrashDiscoveryResult {
+	std::vector<DiscoveredLinuxCrashArtifact> artifacts;
+	std::vector<std::string> diagnostics;
+	std::size_t quarantined_count = 0U;
+};
+
 /// Discovers and parses valid `.obsraw` Linux crash artifacts in `crash_directory` in sorted
 /// filename order, ignoring non-regular files, symlinks, oversized files, and corrupt payloads.
 /// Does not delete files so evidence persists across offline relaunches until acknowledged by the
 /// recovery ledger. Thread-safe for read-only scans; portable across all hosts.
 [[nodiscard]] std::vector<core::CrashArtifactRecord>
 discover_and_parse_linux_crash_artifacts(const std::filesystem::path &crash_directory);
+
+/// Bounded discovery scan over `crash_directory` using `lstat`/`O_NOFOLLOW`.
+/// Valid `.obsraw` artifacts are returned without deleting source files. Malformed or oversized
+/// regular `.obsraw` files are moved into `quarantine_directory` (when non-empty) and reported via
+/// bounded `diagnostics`. Non-regular files and symlinks are never followed.
+[[nodiscard]] LinuxCrashDiscoveryResult
+discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_directory,
+									   const std::filesystem::path &quarantine_directory = {},
+									   std::size_t max_files = 64U);
+
+/// Safely removes one acknowledged `.obsraw` source file from `crash_directory`.
+/// Validates filename containment (no path separators or traversal) and ignores missing files
+/// idempotently.
+[[nodiscard]] core::Status
+cleanup_linux_crash_artifact_file(const std::filesystem::path &crash_directory,
+								  std::string_view source_filename) noexcept;
 
 /// Test-only helper that induces a deterministic `SIGSEGV` through a multi-frame non-inlined call
 /// chain for subprocess crash-recovery verification. Excluded from public Godot bindings and docs.
