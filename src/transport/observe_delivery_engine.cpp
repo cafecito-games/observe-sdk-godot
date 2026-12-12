@@ -116,7 +116,7 @@ core::Status DeliveryEngine::start() {
 	}
 
 	attempt_cancel_flag_.store(false, std::memory_order_release);
-	client_report_attempted_on_shutdown_ = false;
+	client_report_coordinator_.reset_for_start();
 	shutdown_policy_.mark_running();
 	worker_thread_ = std::thread(&DeliveryEngine::worker_main, this);
 	lock.unlock();
@@ -433,12 +433,8 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 		const uint64_t waiter_id = flush_tracker_.register_waiter(watermark);
 		const uint64_t recovery_watermark = flush_tracker_.recovered_total_enqueued();
 		flush_requested_watermark_ = std::max(flush_requested_watermark_, watermark);
-		if (stats_.has_pending_discards()) {
-			flush_client_report_requested_ = true;
-			wait_for_client_report = true;
-		} else if (client_report_in_flight_) {
-			wait_for_client_report = true;
-		}
+		wait_for_client_report =
+			client_report_coordinator_.request_flush_wait(stats_.has_pending_discards());
 		worker_cv_.notify_all();
 
 		if (hooks_.on_flush_waiter_registered_hook) {
@@ -454,8 +450,7 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 				return true;
 			}
 			const bool window_done = flush_tracker_.is_waiter_satisfied(waiter_id);
-			const bool report_done = !wait_for_client_report ||
-									 (!flush_client_report_requested_ && !client_report_in_flight_);
+			const bool report_done = !wait_for_client_report || client_report_coordinator_.is_idle();
 			return window_done && report_done;
 		};
 
@@ -518,16 +513,10 @@ AsyncFlushHandle DeliveryEngine::register_async_flush(AsyncFlushCallback callbac
 
 		const uint64_t watermark = last_accepted_seq_;
 		flush_requested_watermark_ = std::max(flush_requested_watermark_, watermark);
-		bool wait_for_client_report = false;
-		if (stats_.has_pending_discards()) {
-			flush_client_report_requested_ = true;
-			wait_for_client_report = true;
-		} else if (client_report_in_flight_) {
-			wait_for_client_report = true;
-		}
+		const bool wait_for_client_report =
+			client_report_coordinator_.request_flush_wait(stats_.has_pending_discards());
 
-		const bool client_report_idle =
-			!flush_client_report_requested_ && !client_report_in_flight_;
+		const bool client_report_idle = client_report_coordinator_.is_idle();
 		handle = flush_tracker_.register_async_waiter(watermark, wait_for_client_report,
 													  client_report_idle, std::move(callback));
 		notify_worker = !handle.completed_immediately;
@@ -553,8 +542,7 @@ bool DeliveryEngine::cancel_async_flush(uint64_t waiter_id) {
 }
 
 std::vector<CompletedAsyncFlush> DeliveryEngine::collect_satisfied_async_flush_waiters_locked() {
-	const bool client_report_idle = !flush_client_report_requested_ && !client_report_in_flight_;
-	return flush_tracker_.collect_satisfied_async_waiters(client_report_idle);
+	return flush_tracker_.collect_satisfied_async_waiters(client_report_coordinator_.is_idle());
 }
 
 std::vector<CompletedAsyncFlush> DeliveryEngine::collect_stopped_async_flush_waiters_locked() {
@@ -580,9 +568,8 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 		}
 		if (entry_decision.action == ShutdownEntryAction::InitiateShutdown) {
 			flush_requested_watermark_ = std::max(flush_requested_watermark_, last_accepted_seq_);
-			if (stats_.has_pending_discards()) {
-				flush_client_report_requested_ = true;
-			}
+			client_report_coordinator_.request_shutdown_report_if_needed(
+				stats_.has_pending_discards());
 			if (entry_decision.cancel_attempts_immediately) {
 				attempt_cancel_flag_.store(true, std::memory_order_release);
 			}
@@ -595,10 +582,12 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 						.in_flight_count = in_flight_record_count_,
 						.recovered_completed = flush_tracker_.recovered_completed(),
 						.recovered_total_enqueued = flush_tracker_.recovered_total_enqueued(),
-						.client_report_in_flight = client_report_in_flight_,
-						.flush_client_report_requested = flush_client_report_requested_,
+						.client_report_in_flight = client_report_coordinator_.in_flight(),
+						.flush_client_report_requested =
+							client_report_coordinator_.flush_requested(),
 						.has_pending_discards = stats_.has_pending_discards(),
-						.client_report_attempted_on_shutdown = client_report_attempted_on_shutdown_,
+						.client_report_attempted_on_shutdown =
+							client_report_coordinator_.attempted_on_shutdown(),
 					};
 				};
 				completion_cv_.wait_until(lock, *entry_decision.drain_deadline, [&]() {
@@ -1132,9 +1121,7 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 				shutdown_policy_.record_shutdown_eviction();
 			}
 		}
-		if (!stats_.has_pending_discards()) {
-			flush_client_report_requested_ = false;
-		}
+		client_report_coordinator_.clear_flush_request_if_empty(stats_.has_pending_discards());
 		completed_async_flushes = collect_satisfied_async_flush_waiters_locked();
 		completion_cv_.notify_all();
 	}
@@ -1162,12 +1149,11 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 	const std::string primary_event_id =
 		built.event_ids.empty() ? built.batch.envelope_event_id : built.event_ids.front();
 
-	std::optional<core::ClientReportRecord> attached_report;
-	if (!effective_persist_only && stats_.has_pending_discards()) {
-		attached_report = stats_.take_client_report(built.batch.sent_at_seconds);
-		if (attached_report.has_value()) {
-			built.batch.client_reports.push_back(*attached_report);
-		}
+	PendingClientReportLease attached_report_lease = ClientReportCoordinator::take_piggyback_report(
+		stats_, built.batch.sent_at_seconds, effective_persist_only);
+	const bool has_attached_report = attached_report_lease.has_report();
+	if (has_attached_report) {
+		built.batch.client_reports.push_back(attached_report_lease.report());
 	}
 
 	wire::EncodeOptions encode_options;
@@ -1178,10 +1164,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 
 	auto [encode_status, encoded] = wire::encode_batch(built.batch, encode_options);
 	if (!encode_status.ok()) {
-		if (attached_report.has_value()) {
-			stats_.restore_discards(*attached_report);
-			attached_report.reset();
-		}
+		attached_report_lease.restore_once();
 		if (encode_status.code == core::ErrorCode::SizeLimitExceeded && record_count > 1U) {
 			auto [first_half, second_half] = split_batch_in_half(std::move(batch_items));
 			process_batch(first_half, effective_persist_only, initiated_during_shutdown, result);
@@ -1278,10 +1261,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 				.message = persist_outcome.status.message,
 			});
 		}
-		if (attached_report.has_value() && !persist_outcome.committed_on_disk) {
-			stats_.restore_discards(*attached_report);
-			attached_report.reset();
-		}
+		ClientReportCoordinator::finalize_after_persist(attached_report_lease,
+														persist_outcome.committed_on_disk);
 		stats_.add_permanent_failures(record_count);
 		const FailureRange failure_range{
 			.min_sequence = built.min_sequence,
@@ -1347,6 +1328,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		return;
 	}
 
+	attached_report_lease.commit();
+
 	if (persist_outcome.evicted_telemetry && belongs_to_shutdown) {
 		std::lock_guard<std::mutex> lock(mutex_);
 		shutdown_policy_.record_shutdown_eviction();
@@ -1375,7 +1358,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 
 	const EnvelopeAttemptResult attempt_result = deliver_encoded_envelope(
 		encoded.bytes, persist_outcome.entry.filename, built.categories, built.event_ids,
-		built.max_sequence, record_count, attached_report.has_value(), false, recovery_id,
+		built.max_sequence, record_count, has_attached_report, false, recovery_id,
 		recovery_includes_session);
 	if (attempt_result.cancelled) {
 		result.cancelled = true;
@@ -1537,34 +1520,25 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 }
 
 void DeliveryEngine::send_standalone_client_report(bool persist_only) {
-	const double now = now_epoch_seconds();
-	const std::optional<core::ClientReportRecord> report = stats_.take_client_report(now);
-	if (!report.has_value()) {
-		return;
-	}
-
-	core::TelemetryBatch batch;
-	batch.sent_at_seconds = now;
-	batch.priority = core::PriorityClass::Standard;
-	batch.client_reports.push_back(*report);
-
 	wire::EncodeOptions encode_options;
 	encode_options.sdk_name = std::string(core::get_sdk_name());
 	encode_options.sdk_version = std::string(core::get_sdk_version());
 	encode_options.max_envelope_bytes = config_.max_envelope_bytes;
 	encode_options.max_attachment_bytes = config_.max_attachment_bytes;
 
-	auto [encode_status, encoded] = wire::encode_batch(batch, encode_options);
-	if (!encode_status.ok()) {
-		stats_.restore_discards(*report);
+	StandaloneReportPreparation prepared = ClientReportCoordinator::prepare_standalone_envelope(
+		stats_, now_epoch_seconds(), encode_options);
+	if (!prepared.has_report) {
+		return;
+	}
+	if (!prepared.encode_status.ok()) {
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Diagnostic,
-			.error_code = encode_status.code,
+			.error_code = prepared.encode_status.code,
 			.http_status_code = 0,
 			.sequence = 0U,
 			.event_ids = {},
-			.message = "standalone client report encoding failed; discards restored: " +
-					   encode_status.message,
+			.message = std::move(prepared.diagnostic_message),
 			.discard_reason = core::DiscardReason::InvalidRecord,
 			.dropped_categories = {},
 			.diagnostic_level = core::SeverityLevel::Warning,
@@ -1574,25 +1548,20 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 	}
 
 	const PersistEnvelopeOutcome persist_outcome =
-		persist_encoded_envelope(core::PriorityClass::Standard, "client_report", encoded.bytes, {},
-								 /*is_client_report=*/true);
+		persist_encoded_envelope(core::PriorityClass::Standard, "client_report",
+								 prepared.encoded_bytes, {}, /*is_client_report=*/true);
 	if (!persist_outcome.status.ok()) {
-		if (!persist_outcome.committed_on_disk) {
-			stats_.restore_discards(*report);
-		}
+		const StandalonePersistFailureDecision failure_decision =
+			ClientReportCoordinator::handle_standalone_persist_failure(
+				prepared.lease, persist_outcome.status, persist_outcome.rejected_due_to_cap,
+				persist_outcome.committed_on_disk);
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Diagnostic,
-			.error_code = persist_outcome.rejected_due_to_cap ? core::ErrorCode::SizeLimitExceeded
-															  : persist_outcome.status.code,
+			.error_code = failure_decision.error_code,
 			.http_status_code = 0,
 			.sequence = 0U,
 			.event_ids = {},
-			.message = persist_outcome.committed_on_disk
-						   ? ("standalone client report spool sync failed after file commit; "
-							  "preserving committed spool file without restoring discards: " +
-							  persist_outcome.status.message)
-						   : ("standalone client report spool persist failed; discards restored: " +
-							  persist_outcome.status.message),
+			.message = failure_decision.diagnostic_message,
 			.discard_reason = core::DiscardReason::InvalidRecord,
 			.dropped_categories = {},
 			.diagnostic_level = core::SeverityLevel::Warning,
@@ -1600,13 +1569,14 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 		});
 		return;
 	}
+	prepared.lease.commit();
 
 	if (persist_only) {
 		return;
 	}
 
-	(void)deliver_encoded_envelope(encoded.bytes, persist_outcome.entry.filename, {}, {}, 0U, 0U,
-								   true, true);
+	(void)deliver_encoded_envelope(prepared.encoded_bytes, persist_outcome.entry.filename, {}, {},
+								   0U, 0U, true, true);
 }
 
 void DeliveryEngine::worker_main() {
@@ -1626,12 +1596,13 @@ void DeliveryEngine::worker_main() {
 			.completed_live_sequence = flush_tracker_.completed_live_sequence(),
 			.flush_requested_watermark = flush_requested_watermark_,
 			.background_flush_requested = background_flush_requested_,
-			.flush_client_report_requested = flush_client_report_requested_,
+			.flush_client_report_requested = client_report_coordinator_.flush_requested(),
 			.has_pending_discards = stats_.has_pending_discards(),
 			.shutting_down = shutdown_policy_.is_shutting_down(),
 			.shutdown_deadline_expired = shutdown_policy_.deadline_expired(),
 			.attempt_cancelled = attempt_cancel_flag_.load(std::memory_order_acquire),
-			.client_report_attempted_on_shutdown = client_report_attempted_on_shutdown_,
+			.client_report_attempted_on_shutdown =
+				client_report_coordinator_.attempted_on_shutdown(),
 		};
 		const ScheduleDecision decision =
 			decide_next_worker_action(scheduler_config, scheduler_input);
@@ -1685,9 +1656,7 @@ void DeliveryEngine::worker_main() {
 			in_flight_record_count_ = in_flight_record_count_ >= remaining_in_flight
 										  ? in_flight_record_count_ - remaining_in_flight
 										  : 0U;
-			if (!stats_.has_pending_discards()) {
-				flush_client_report_requested_ = false;
-			}
+			client_report_coordinator_.clear_flush_request_if_empty(stats_.has_pending_discards());
 			std::vector<CompletedAsyncFlush> completed_async_flushes =
 				collect_satisfied_async_flush_waiters_locked();
 			completion_cv_.notify_all();
@@ -1699,16 +1668,13 @@ void DeliveryEngine::worker_main() {
 			break;
 		}
 		case ScheduleAction::SendStandaloneClientReport: {
-			flush_client_report_requested_ = false;
 			background_flush_requested_ = false;
-			client_report_in_flight_ = true;
-			if (decision.initiated_during_shutdown) {
-				client_report_attempted_on_shutdown_ = true;
-			}
+			client_report_coordinator_.begin_standalone_emission(
+				decision.initiated_during_shutdown);
 			lock.unlock();
 			send_standalone_client_report(decision.persist_only);
 			lock.lock();
-			client_report_in_flight_ = false;
+			client_report_coordinator_.finish_standalone_emission();
 			std::vector<CompletedAsyncFlush> completed_async_flushes =
 				collect_satisfied_async_flush_waiters_locked();
 			completion_cv_.notify_all();
@@ -1720,7 +1686,7 @@ void DeliveryEngine::worker_main() {
 			break;
 		}
 		case ScheduleAction::ExitWorker: {
-			flush_client_report_requested_ = false;
+			client_report_coordinator_.clear_flush_request_on_exit();
 			std::vector<CompletedAsyncFlush> completed_async_flushes =
 				collect_satisfied_async_flush_waiters_locked();
 			completion_cv_.notify_all();

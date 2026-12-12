@@ -3,6 +3,8 @@
 
 #include "transport/observe_delivery_scheduler.h"
 
+#include "transport/observe_client_report_coordinator.h"
+
 namespace observe::transport {
 
 bool can_admit_record(std::size_t pending_count, std::size_t in_flight_count,
@@ -72,14 +74,17 @@ ScheduleDecision decide_next_worker_action(const SchedulerConfig &config,
 	}
 
 	// 3. Emit or persist a standalone client report when requested on flush/background/shutdown.
-	const bool need_normal_report =
-		!cancel_or_expired && input.recovered_count == 0U && input.has_pending_discards &&
-		(input.flush_client_report_requested || input.background_flush_requested ||
-		 (input.shutting_down && !input.client_report_attempted_on_shutdown));
-	const bool need_persist_only_shutdown_report = cancel_or_expired && input.shutting_down &&
-												   input.has_pending_discards &&
-												   !input.client_report_attempted_on_shutdown;
-	if (need_normal_report || need_persist_only_shutdown_report) {
+	const StandaloneReportDecisionInput report_input{
+		.pending_queue_empty = true,
+		.recovered_queue_empty = (input.recovered_count == 0U),
+		.has_pending_discards = input.has_pending_discards,
+		.flush_report_requested = input.flush_client_report_requested,
+		.background_flush_requested = input.background_flush_requested,
+		.shutting_down = input.shutting_down,
+		.cancel_or_deadline_expired = cancel_or_expired,
+		.attempted_on_shutdown = input.client_report_attempted_on_shutdown,
+	};
+	if (ClientReportCoordinator::should_emit_standalone(report_input)) {
 		return ScheduleDecision{
 			.action = ScheduleAction::SendStandaloneClientReport,
 			.batch_reason = BatchDispatchReason::None,
@@ -92,8 +97,9 @@ ScheduleDecision decide_next_worker_action(const SchedulerConfig &config,
 	// 4. Clean exit once shutting down and all pending work is persisted/drained.
 	if (input.shutting_down) {
 		const bool recovery_finished_or_deferred = (input.recovered_count == 0U) || cancel_or_expired;
-		const bool pending_shutdown_report =
-			input.has_pending_discards && !input.client_report_attempted_on_shutdown;
+		const bool pending_shutdown_report = ClientReportCoordinator::has_pending_shutdown_report(
+			/*pending_queue_empty=*/true, input.has_pending_discards,
+			input.client_report_attempted_on_shutdown);
 		if (recovery_finished_or_deferred && !pending_shutdown_report) {
 			return ScheduleDecision{
 				.action = ScheduleAction::ExitWorker,

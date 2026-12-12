@@ -8,6 +8,7 @@
 #include "core/observe_records.h"
 #include "transport/observe_attempt_runner.h"
 #include "transport/observe_batch_builder.h"
+#include "transport/observe_client_report_coordinator.h"
 #include "transport/observe_delivery_scheduler.h"
 #include "transport/observe_flush_tracker.h"
 #include "transport/observe_http.h"
@@ -329,17 +330,15 @@ private:
 	// In-flight work: records popped from `pending_queue_` and owned by `worker_thread_` until
 	// committed/completed via `publish_live_leaf_completion` or returned from `process_batch`.
 	std::size_t in_flight_record_count_ = 0U;
-	bool client_report_in_flight_ = false;
 
-	// Committed/completed work accounting: sequence watermarks, two-axis flush progress, and
-	// registered synchronous/asynchronous flush waiters.
+	// Committed/completed work accounting: sequence watermarks, two-axis flush progress,
+	// client-report coordination state, and registered synchronous/asynchronous flush waiters.
 	FlushTracker flush_tracker_;
+	ClientReportCoordinator client_report_coordinator_;
 	uint64_t last_accepted_seq_ = 0U;
 	uint64_t flush_requested_watermark_ = 0U;
 	uint64_t next_spool_seq_ = 1U;
 	bool background_flush_requested_ = false;
-	bool flush_client_report_requested_ = false;
-	bool client_report_attempted_on_shutdown_ = false;
 
 	// Worker cancellation and single-owner join handle (`shutdown()` owns joining
 	// `worker_thread_`).
