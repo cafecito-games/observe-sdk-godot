@@ -144,6 +144,112 @@ void test_config_defaults() {
 	EXPECT_TRUE(!defaults.android_attach_anr_thread_dump);
 }
 
+template <schema::OptionValueKind Kind, typename FieldT, typename DefaultT>
+bool field_matches_schema_default(const FieldT &field, const DefaultT &schema_default) {
+	if constexpr (Kind == schema::OptionValueKind::StringList) {
+		if (field.size() != schema_default.size()) {
+			return false;
+		}
+		for (std::size_t i = 0; i < field.size(); ++i) {
+			if (field[i] != schema_default[i]) {
+				return false;
+			}
+		}
+		return true;
+	} else {
+		return field == schema_default;
+	}
+}
+
+void test_schema_defaults_and_falsy_precedence() {
+	EXPECT_TRUE(schema::kSharedOptionCount == 62U);
+	EXPECT_TRUE(schema::kProjectSettingCount == 63U);
+	EXPECT_TRUE(schema::kSupportedEnvVarCount == 10U);
+	EXPECT_TRUE(schema::kSettingAutoInit == "observe/config/auto_init");
+	EXPECT_TRUE(schema::kDefaultAutoInit);
+
+	const auto env_vars = supported_environment_variables();
+	EXPECT_TRUE(env_vars.size() == schema::kSupportedEnvVars.size());
+	for (std::size_t i = 0; i < env_vars.size(); ++i) {
+		EXPECT_TRUE(env_vars[i] == schema::kSupportedEnvVars[i]);
+	}
+
+	const ObserveConfig defaults;
+	std::size_t checked_count = 0U;
+#define OBSERVE_CHECK_SCHEMA_DEFAULT(id, config_member, override_member, kind, default_const)      \
+	EXPECT_TRUE(field_matches_schema_default<schema::OptionValueKind::kind>(                       \
+		defaults.config_member, schema::default_const));                                           \
+	++checked_count;
+
+	OBSERVE_FOR_EACH_CONFIG_OPTION(OBSERVE_CHECK_SCHEMA_DEFAULT)
+#undef OBSERVE_CHECK_SCHEMA_DEFAULT
+	EXPECT_TRUE(checked_count == schema::kSharedOptionCount);
+
+	// Explicit false and 0 values must override env > ProjectSettings > defaults.
+	ObserveConfigOverrides project_settings;
+	project_settings.enabled = true;
+	project_settings.debug = true;
+	project_settings.auto_session_tracking = true;
+	project_settings.logger_enabled = true;
+	project_settings.error_sample_rate = 0.75;
+	project_settings.trace_sample_rate = 0.5;
+	project_settings.logger_event_mask = logger_mask::kAllKnown;
+	project_settings.logger_log_mask = logger_mask::kAllKnown;
+	project_settings.logger_breadcrumb_mask = logger_mask::kAllKnown;
+	project_settings.screenshot_level = SeverityLevel::Fatal;
+
+	const EnvironmentMap env_truthy = {
+		{"OBSERVE_ENABLED", "true"},
+		{"OBSERVE_DEBUG", "true"},
+	};
+
+	ObserveConfigOverrides explicit_falsy;
+	explicit_falsy.enabled = false;
+	explicit_falsy.debug = false;
+	explicit_falsy.auto_session_tracking = false;
+	explicit_falsy.logger_enabled = false;
+	explicit_falsy.error_sample_rate = 0.0;
+	explicit_falsy.trace_sample_rate = 0.0;
+	explicit_falsy.logger_event_mask = 0U;
+	explicit_falsy.logger_log_mask = 0U;
+	explicit_falsy.logger_breadcrumb_mask = 0U;
+	explicit_falsy.screenshot_level = SeverityLevel::Trace;
+
+	const ObserveConfig explicit_wins =
+		resolve_config(defaults, project_settings, env_truthy, explicit_falsy);
+	EXPECT_TRUE(!explicit_wins.enabled);
+	EXPECT_TRUE(!explicit_wins.debug);
+	EXPECT_TRUE(!explicit_wins.auto_session_tracking);
+	EXPECT_TRUE(!explicit_wins.logger_enabled);
+	EXPECT_TRUE(explicit_wins.error_sample_rate == 0.0);
+	EXPECT_TRUE(explicit_wins.trace_sample_rate == 0.0);
+	EXPECT_TRUE(explicit_wins.logger_event_mask == 0U);
+	EXPECT_TRUE(explicit_wins.logger_log_mask == 0U);
+	EXPECT_TRUE(explicit_wins.logger_breadcrumb_mask == 0U);
+	EXPECT_TRUE(explicit_wins.screenshot_level == SeverityLevel::Trace);
+
+	// Environment false overrides ProjectSettings true when explicit is unset.
+	const EnvironmentMap env_falsy = {
+		{"OBSERVE_ENABLED", "false"},
+		{"OBSERVE_DEBUG", "0"},
+	};
+	const ObserveConfig env_wins = resolve_config(defaults, project_settings, env_falsy, {});
+	EXPECT_TRUE(!env_wins.enabled);
+	EXPECT_TRUE(!env_wins.debug);
+
+	// ProjectSettings false / 0 overrides non-zero defaults when env & explicit are unset.
+	ObserveConfigOverrides ps_falsy;
+	ps_falsy.enabled = false;
+	ps_falsy.auto_session_tracking = false;
+	ps_falsy.error_sample_rate = 0.0;
+	ps_falsy.logger_event_mask = 0U;
+	const ObserveConfig ps_wins = resolve_config(defaults, ps_falsy, {}, {});
+	EXPECT_TRUE(!ps_wins.enabled);
+	EXPECT_TRUE(!ps_wins.auto_session_tracking);
+	EXPECT_TRUE(ps_wins.error_sample_rate == 0.0);
+	EXPECT_TRUE(ps_wins.logger_event_mask == 0U);
+}
+
 void test_endpoint_validation() {
 	// Valid endpoints
 	EXPECT_TRUE(validate_endpoint("https://observe.example.com").ok());
@@ -762,6 +868,9 @@ void test_validate_contained_path() {
 
 TEST_CASE("ObserveConfig defaults match architecture contract") {
 	test_config_defaults();
+}
+TEST_CASE("Schema defaults parity and explicit false/zero precedence") {
+	test_schema_defaults_and_falsy_precedence();
 }
 TEST_CASE("Endpoint validation rejects malformed and unsafe URLs") {
 	test_endpoint_validation();

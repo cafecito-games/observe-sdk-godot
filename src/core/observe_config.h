@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/observe_config_schema.gen.h"
 #include "core/observe_error.h"
 #include "core/observe_records.h"
 
@@ -28,16 +29,24 @@ inline constexpr uint32_t kMessage = 1U << 7U;
 inline constexpr uint32_t kAllKnown = kError | kWarning | kScript | kShader | kMessage;
 } // namespace logger_mask
 
-inline constexpr std::size_t kDefaultMaxQueueCapacity = 1024U;
-inline constexpr std::size_t kDefaultBatchSize = 100U;
-inline constexpr uint32_t kDefaultFlushIntervalMs = 1000U;
-inline constexpr uint32_t kDefaultAttemptTimeoutMs = 10000U;
-inline constexpr uint32_t kDefaultMaxAttempts = 3U;
-inline constexpr std::size_t kDefaultMaxSpoolBytes = std::size_t{32} * 1024U * 1024U;
-inline constexpr std::size_t kDefaultMaxEnvelopeBytes = std::size_t{20} * 1024U * 1024U;
-inline constexpr std::size_t kDefaultMaxAttachmentBytes = std::size_t{10} * 1024U * 1024U;
-inline constexpr std::size_t kDefaultMaxErrorResponseBytes = std::size_t{64} * 1024U;
-inline constexpr std::size_t kDefaultMaxBreadcrumbs = 100U;
+inline constexpr std::size_t kDefaultMaxQueueCapacity = schema::kDefaultMaxQueueCapacity;
+inline constexpr std::size_t kDefaultBatchSize = schema::kDefaultBatchSize;
+inline constexpr uint32_t kDefaultFlushIntervalMs = schema::kDefaultFlushIntervalMs;
+inline constexpr uint32_t kDefaultAttemptTimeoutMs = schema::kDefaultAttemptTimeoutMs;
+inline constexpr uint32_t kDefaultMaxAttempts = schema::kDefaultMaxAttempts;
+inline constexpr std::size_t kDefaultMaxSpoolBytes = schema::kDefaultMaxSpoolBytes;
+inline constexpr std::size_t kDefaultMaxEnvelopeBytes = schema::kDefaultMaxEnvelopeBytes;
+inline constexpr std::size_t kDefaultMaxAttachmentBytes = schema::kDefaultMaxAttachmentBytes;
+inline constexpr std::size_t kDefaultMaxErrorResponseBytes = schema::kDefaultMaxErrorResponseBytes;
+inline constexpr std::size_t kDefaultMaxBreadcrumbs = schema::kDefaultMaxBreadcrumbs;
+
+static_assert(schema::kDefaultLoggerEventMask ==
+			  (logger_mask::kError | logger_mask::kScript | logger_mask::kShader));
+static_assert(schema::kDefaultLoggerLogMask == logger_mask::kWarning);
+static_assert(schema::kDefaultLoggerBreadcrumbMask ==
+			  (logger_mask::kError | logger_mask::kWarning | logger_mask::kScript |
+			   logger_mask::kShader));
+static_assert(schema::kDefaultScreenshotLevel == SeverityLevel::Fatal);
 
 inline constexpr std::size_t kMaxEndpointLength = 2048U;
 inline constexpr std::size_t kMaxProjectIdLength = 128U;
@@ -47,82 +56,103 @@ inline constexpr std::size_t kMaxCommonFieldLength = 256U;
 inline constexpr double kMinMetricIntervalSeconds = 1.0;
 inline constexpr double kMaxMetricIntervalSeconds = 86400.0;
 
+namespace detail {
+
+[[nodiscard]] inline std::vector<std::string>
+make_default_string_list(std::span<const std::string_view> items) {
+	std::vector<std::string> out;
+	out.reserve(items.size());
+	for (const std::string_view item : items) {
+		out.emplace_back(item);
+	}
+	return out;
+}
+
+} // namespace detail
+
 /// Complete resolved configuration for an Observe SDK runtime instance.
 struct ObserveConfig {
 	// Core identity
-	bool enabled = true;
-	std::string endpoint;
-	std::string project_id;
-	std::string project_key;
-	bool debug = false;
-	bool init_in_editor = false;
-	CommonFields common;
+	bool enabled = schema::kDefaultEnabled;
+	std::string endpoint{schema::kDefaultEndpoint};
+	std::string project_id{schema::kDefaultProjectId};
+	std::string project_key{schema::kDefaultProjectKey};
+	bool debug = schema::kDefaultDebug;
+	bool init_in_editor = schema::kDefaultInitInEditor;
+	CommonFields common{
+		std::string{schema::kDefaultService},	   std::string{schema::kDefaultServerId},
+		std::string{schema::kDefaultEnvironment},  std::string{schema::kDefaultRelease},
+		std::string{schema::kDefaultDistribution},
+	};
 
 	// Limits
-	std::size_t max_queue_capacity = kDefaultMaxQueueCapacity;
-	std::size_t batch_size = kDefaultBatchSize;
-	uint32_t flush_interval_ms = kDefaultFlushIntervalMs;
-	uint32_t attempt_timeout_ms = kDefaultAttemptTimeoutMs;
-	uint32_t max_attempts = kDefaultMaxAttempts;
-	std::size_t max_spool_bytes = kDefaultMaxSpoolBytes;
-	std::size_t max_envelope_bytes = kDefaultMaxEnvelopeBytes;
-	std::size_t max_attachment_bytes = kDefaultMaxAttachmentBytes;
-	std::size_t max_error_response_bytes = kDefaultMaxErrorResponseBytes;
-	std::size_t max_breadcrumbs = kDefaultMaxBreadcrumbs;
-	std::string spool_directory;
+	std::size_t max_queue_capacity = schema::kDefaultMaxQueueCapacity;
+	std::size_t batch_size = schema::kDefaultBatchSize;
+	uint32_t flush_interval_ms = schema::kDefaultFlushIntervalMs;
+	uint32_t attempt_timeout_ms = schema::kDefaultAttemptTimeoutMs;
+	uint32_t max_attempts = schema::kDefaultMaxAttempts;
+	std::size_t max_spool_bytes = schema::kDefaultMaxSpoolBytes;
+	std::size_t max_envelope_bytes = schema::kDefaultMaxEnvelopeBytes;
+	std::size_t max_attachment_bytes = schema::kDefaultMaxAttachmentBytes;
+	std::size_t max_error_response_bytes = schema::kDefaultMaxErrorResponseBytes;
+	std::size_t max_breadcrumbs = schema::kDefaultMaxBreadcrumbs;
+	std::string spool_directory{schema::kDefaultSpoolDirectory};
 
 	// Sampling and tracing
-	double error_sample_rate = 1.0;
-	double trace_sample_rate = 0.0;
-	std::vector<std::string> trace_propagation_targets;
-	bool trace_lifecycle_spans = false;
+	double error_sample_rate = schema::kDefaultErrorSampleRate;
+	double trace_sample_rate = schema::kDefaultTraceSampleRate;
+	std::vector<std::string> trace_propagation_targets =
+		detail::make_default_string_list(schema::kDefaultTracePropagationTargets);
+	bool trace_lifecycle_spans = schema::kDefaultTraceLifecycleSpans;
 
 	// Sessions
-	bool auto_session_tracking = true;
-	uint32_t session_background_timeout_ms = 30000U;
+	bool auto_session_tracking = schema::kDefaultAutoSessionTracking;
+	uint32_t session_background_timeout_ms = schema::kDefaultSessionBackgroundTimeoutMs;
 
 	// Logger integration
-	bool logger_enabled = true;
-	uint32_t logger_event_mask = logger_mask::kError | logger_mask::kScript | logger_mask::kShader;
-	uint32_t logger_log_mask = logger_mask::kWarning;
-	uint32_t logger_breadcrumb_mask =
-		logger_mask::kError | logger_mask::kWarning | logger_mask::kScript | logger_mask::kShader;
-	bool logger_include_source_context = true;
-	bool logger_include_local_variables = false;
-	uint32_t logger_events_per_frame = 5U;
-	uint32_t logger_repeated_error_window_ms = 1000U;
-	uint32_t logger_throttle_events = 20U;
-	uint32_t logger_throttle_window_ms = 10000U;
+	bool logger_enabled = schema::kDefaultLoggerEnabled;
+	uint32_t logger_event_mask = schema::kDefaultLoggerEventMask;
+	uint32_t logger_log_mask = schema::kDefaultLoggerLogMask;
+	uint32_t logger_breadcrumb_mask = schema::kDefaultLoggerBreadcrumbMask;
+	bool logger_include_source_context = schema::kDefaultLoggerIncludeSourceContext;
+	bool logger_include_local_variables = schema::kDefaultLoggerIncludeLocalVariables;
+	uint32_t logger_events_per_frame = schema::kDefaultLoggerEventsPerFrame;
+	uint32_t logger_repeated_error_window_ms = schema::kDefaultLoggerRepeatedErrorWindowMs;
+	uint32_t logger_throttle_events = schema::kDefaultLoggerThrottleEvents;
+	uint32_t logger_throttle_window_ms = schema::kDefaultLoggerThrottleWindowMs;
 
 	// Attachments and privacy
-	bool send_default_pii = false;
-	bool attach_log = true;
-	bool attach_screenshot = false;
-	SeverityLevel screenshot_level = SeverityLevel::Fatal;
-	bool attach_scene_tree = false;
-	uint32_t max_scene_tree_nodes = 2000U;
-	uint32_t max_scene_tree_depth = 64U;
-	std::vector<std::string> allowed_attachment_roots;
+	bool send_default_pii = schema::kDefaultSendDefaultPii;
+	bool attach_log = schema::kDefaultAttachLog;
+	bool attach_screenshot = schema::kDefaultAttachScreenshot;
+	SeverityLevel screenshot_level = schema::kDefaultScreenshotLevel;
+	bool attach_scene_tree = schema::kDefaultAttachSceneTree;
+	uint32_t max_scene_tree_nodes = schema::kDefaultMaxSceneTreeNodes;
+	uint32_t max_scene_tree_depth = schema::kDefaultMaxSceneTreeDepth;
+	std::vector<std::string> allowed_attachment_roots =
+		detail::make_default_string_list(schema::kDefaultAllowedAttachmentRoots);
 
 	// Automatic metrics
-	bool auto_metrics_frame_enabled = false;
-	double auto_metrics_frame_interval_seconds = 1.0;
-	bool auto_metrics_rendering_enabled = false;
-	double auto_metrics_rendering_interval_seconds = 1.0;
-	bool auto_metrics_memory_enabled = false;
-	double auto_metrics_memory_interval_seconds = 60.0;
-	bool auto_metrics_network_enabled = false;
-	double auto_metrics_network_interval_seconds = 10.0;
+	bool auto_metrics_frame_enabled = schema::kDefaultAutoMetricsFrameEnabled;
+	double auto_metrics_frame_interval_seconds = schema::kDefaultAutoMetricsFrameIntervalSeconds;
+	bool auto_metrics_rendering_enabled = schema::kDefaultAutoMetricsRenderingEnabled;
+	double auto_metrics_rendering_interval_seconds =
+		schema::kDefaultAutoMetricsRenderingIntervalSeconds;
+	bool auto_metrics_memory_enabled = schema::kDefaultAutoMetricsMemoryEnabled;
+	double auto_metrics_memory_interval_seconds = schema::kDefaultAutoMetricsMemoryIntervalSeconds;
+	bool auto_metrics_network_enabled = schema::kDefaultAutoMetricsNetworkEnabled;
+	double auto_metrics_network_interval_seconds =
+		schema::kDefaultAutoMetricsNetworkIntervalSeconds;
 
 	// Platform crash, hang, and ANR options
-	bool native_crash_capture_enabled = true;
-	bool crash_capture_in_editor = false;
-	bool apple_app_hang_tracking_enabled = true;
-	uint32_t apple_app_hang_timeout_ms = 5000U;
-	bool apple_metrickit_enabled = false;
-	bool android_anr_detection_enabled = true;
-	uint32_t android_anr_timeout_ms = 5000U;
-	bool android_attach_anr_thread_dump = false;
+	bool native_crash_capture_enabled = schema::kDefaultNativeCrashCaptureEnabled;
+	bool crash_capture_in_editor = schema::kDefaultCrashCaptureInEditor;
+	bool apple_app_hang_tracking_enabled = schema::kDefaultAppleAppHangTrackingEnabled;
+	uint32_t apple_app_hang_timeout_ms = schema::kDefaultAppleAppHangTimeoutMs;
+	bool apple_metrickit_enabled = schema::kDefaultAppleMetrickitEnabled;
+	bool android_anr_detection_enabled = schema::kDefaultAndroidAnrDetectionEnabled;
+	uint32_t android_anr_timeout_ms = schema::kDefaultAndroidAnrTimeoutMs;
+	bool android_attach_anr_thread_dump = schema::kDefaultAndroidAttachAnrThreadDump;
 
 	[[nodiscard]] bool operator==(const ObserveConfig &) const = default;
 };

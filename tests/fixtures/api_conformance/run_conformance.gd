@@ -38,6 +38,7 @@ func _run_all() -> void:
 	_test_value_class_construction()
 	_test_invalid_initialization_fails_closed()
 	await _test_spool_directory_resolution_and_validation()
+	await _test_options_project_settings_parity_and_falsy_precedence()
 	await _test_config_precedence_and_redaction()
 	_test_caller_mutation_isolation()
 	_test_variant_validation_failures()
@@ -165,6 +166,167 @@ func _test_classdb_reflection_and_no_sentry() -> void:
 	_assert_true(ProjectSettings.has_setting("observe/config/endpoint"), "Observe ProjectSetting registered")
 	_assert_eq(ObserveSDK.get_sdk_name(), "observe-godot", "SDK name matches observe-godot")
 	_assert_true(not ObserveSDK.get_sdk_version().is_empty(), "SDK version is non-empty")
+
+
+func _test_options_project_settings_parity_and_falsy_precedence() -> void:
+	var option_to_setting := {
+		"enabled": "observe/config/enabled",
+		"endpoint": "observe/config/endpoint",
+		"project_id": "observe/config/project_id",
+		"project_key": "observe/config/project_key",
+		"debug": "observe/config/debug",
+		"init_in_editor": "observe/config/init_in_editor",
+		"service": "observe/common/service",
+		"server_id": "observe/common/server_id",
+		"environment": "observe/common/environment",
+		"release": "observe/common/release",
+		"distribution": "observe/common/distribution",
+		"max_queue_capacity": "observe/limits/max_queue_capacity",
+		"batch_size": "observe/limits/batch_size",
+		"flush_interval_ms": "observe/limits/flush_interval_ms",
+		"attempt_timeout_ms": "observe/limits/attempt_timeout_ms",
+		"max_attempts": "observe/limits/max_attempts",
+		"max_spool_bytes": "observe/limits/max_spool_bytes",
+		"max_envelope_bytes": "observe/limits/max_envelope_bytes",
+		"max_attachment_bytes": "observe/limits/max_attachment_bytes",
+		"max_error_response_bytes": "observe/limits/max_error_response_bytes",
+		"max_breadcrumbs": "observe/limits/max_breadcrumbs",
+		"spool_directory": "observe/limits/spool_directory",
+		"error_sample_rate": "observe/tracing/error_sample_rate",
+		"trace_sample_rate": "observe/tracing/trace_sample_rate",
+		"trace_propagation_targets": "observe/tracing/trace_propagation_targets",
+		"trace_lifecycle_spans": "observe/tracing/trace_lifecycle_spans",
+		"auto_session_tracking": "observe/sessions/auto_session_tracking",
+		"session_background_timeout_ms": "observe/sessions/session_background_timeout_ms",
+		"logger_enabled": "observe/logger/enabled",
+		"logger_event_mask": "observe/logger/event_mask",
+		"logger_log_mask": "observe/logger/log_mask",
+		"logger_breadcrumb_mask": "observe/logger/breadcrumb_mask",
+		"logger_include_source_context": "observe/logger/include_source_context",
+		"logger_include_local_variables": "observe/logger/include_local_variables",
+		"logger_events_per_frame": "observe/logger/events_per_frame",
+		"logger_repeated_error_window_ms": "observe/logger/repeated_error_window_ms",
+		"logger_throttle_events": "observe/logger/throttle_events",
+		"logger_throttle_window_ms": "observe/logger/throttle_window_ms",
+		"send_default_pii": "observe/privacy/send_default_pii",
+		"attach_log": "observe/attachments/attach_log",
+		"attach_screenshot": "observe/attachments/attach_screenshot",
+		"screenshot_level": "observe/attachments/screenshot_level",
+		"attach_scene_tree": "observe/attachments/attach_scene_tree",
+		"max_scene_tree_nodes": "observe/attachments/max_scene_tree_nodes",
+		"max_scene_tree_depth": "observe/attachments/max_scene_tree_depth",
+		"allowed_attachment_roots": "observe/attachments/allowed_attachment_roots",
+		"auto_metrics_frame_enabled": "observe/metrics/auto_frame_enabled",
+		"auto_metrics_frame_interval_seconds": "observe/metrics/auto_frame_interval_seconds",
+		"auto_metrics_rendering_enabled": "observe/metrics/auto_rendering_enabled",
+		"auto_metrics_rendering_interval_seconds": "observe/metrics/auto_rendering_interval_seconds",
+		"auto_metrics_memory_enabled": "observe/metrics/auto_memory_enabled",
+		"auto_metrics_memory_interval_seconds": "observe/metrics/auto_memory_interval_seconds",
+		"auto_metrics_network_enabled": "observe/metrics/auto_network_enabled",
+		"auto_metrics_network_interval_seconds": "observe/metrics/auto_network_interval_seconds",
+		"native_crash_capture_enabled": "observe/platform/native_crash_capture_enabled",
+		"crash_capture_in_editor": "observe/platform/crash_capture_in_editor",
+		"apple_app_hang_tracking_enabled": "observe/platform/apple_app_hang_tracking_enabled",
+		"apple_app_hang_timeout_ms": "observe/platform/apple_app_hang_timeout_ms",
+		"apple_metrickit_enabled": "observe/platform/apple_metrickit_enabled",
+		"android_anr_detection_enabled": "observe/platform/android_anr_detection_enabled",
+		"android_anr_timeout_ms": "observe/platform/android_anr_timeout_ms",
+		"android_attach_anr_thread_dump": "observe/platform/android_attach_anr_thread_dump",
+	}
+
+	var opt_props := {}
+	for prop in ClassDB.class_get_property_list("ObserveOptions", true):
+		var usage := int(prop["usage"])
+		if (usage & PROPERTY_USAGE_STORAGE) == 0:
+			continue
+		opt_props[str(prop["name"])] = prop
+
+	var ps_props := {}
+	for prop in ProjectSettings.get_property_list():
+		var name := str(prop["name"])
+		if name.begins_with("observe/"):
+			ps_props[name] = prop
+
+	_assert_eq(opt_props.size(), 62, "ObserveOptions exposes exactly 62 shared option properties")
+	_assert_eq(ps_props.size(), 63, "ProjectSettings exposes exactly 63 observe/* settings (62 shared + auto_init)")
+	_assert_true(ps_props.has("observe/config/auto_init"), "Surface exception observe/config/auto_init is registered")
+	_assert_eq(int(ps_props["observe/config/auto_init"]["type"]), TYPE_BOOL, "observe/config/auto_init type is TYPE_BOOL")
+	_assert_eq(ProjectSettings.property_get_revert("observe/config/auto_init"), true, "observe/config/auto_init initial default is true")
+
+	var default_opts := ObserveOptions.new()
+	for opt_name in option_to_setting.keys():
+		var setting_key: String = option_to_setting[opt_name]
+		_assert_true(opt_props.has(opt_name), "ObserveOptions has property " + opt_name)
+		_assert_true(ps_props.has(setting_key), "ProjectSettings has property " + setting_key)
+		if not opt_props.has(opt_name) or not ps_props.has(setting_key):
+			continue
+		var opt_prop: Dictionary = opt_props[opt_name]
+		var ps_prop: Dictionary = ps_props[setting_key]
+		_assert_eq(int(opt_prop["type"]), int(ps_prop["type"]), "Type matches between ObserveOptions.%s and %s" % [opt_name, setting_key])
+		_assert_eq(int(opt_prop["hint"]), PROPERTY_HINT_NONE, "ObserveOptions.%s stays hintless for XML stability" % opt_name)
+		var opt_default: Variant = default_opts.get(opt_name)
+		var ps_initial: Variant = ProjectSettings.property_get_revert(setting_key)
+		_assert_eq(opt_default, ps_initial, "Default matches between ObserveOptions.%s and %s" % [opt_name, setting_key])
+
+	# Spot-check inspector hints on ProjectSettings
+	_assert_eq(int(ps_props["observe/limits/max_queue_capacity"]["hint"]), PROPERTY_HINT_RANGE, "max_queue_capacity uses RANGE hint")
+	_assert_eq(str(ps_props["observe/limits/max_queue_capacity"]["hint_string"]), "1,1048576,1", "max_queue_capacity RANGE hint_string matches schema")
+	_assert_eq(int(ps_props["observe/logger/event_mask"]["hint"]), PROPERTY_HINT_FLAGS, "logger/event_mask uses FLAGS hint")
+	_assert_eq(str(ps_props["observe/logger/event_mask"]["hint_string"]), "Error:1,Warning:2,Script:4,Shader:8,Message:128", "logger/event_mask FLAGS hint_string matches schema")
+	_assert_eq(int(ps_props["observe/attachments/screenshot_level"]["hint"]), PROPERTY_HINT_ENUM, "screenshot_level uses ENUM hint")
+	_assert_eq(str(ps_props["observe/attachments/screenshot_level"]["hint_string"]), "Trace:0,Debug:1,Info:2,Warning:3,Error:4,Fatal:5", "screenshot_level ENUM hint_string matches schema")
+
+	# Explicit false and 0/0.0 precedence over ProjectSettings & defaults
+	var prev_debug: Variant = ProjectSettings.get_setting("observe/config/debug")
+	var prev_auto_session: Variant = ProjectSettings.get_setting("observe/sessions/auto_session_tracking")
+	var prev_error_rate: Variant = ProjectSettings.get_setting("observe/tracing/error_sample_rate")
+	var prev_trace_rate: Variant = ProjectSettings.get_setting("observe/tracing/trace_sample_rate")
+	var prev_event_mask: Variant = ProjectSettings.get_setting("observe/logger/event_mask")
+	var prev_screenshot_level: Variant = ProjectSettings.get_setting("observe/attachments/screenshot_level")
+
+	ProjectSettings.set_setting("observe/config/debug", true)
+	ProjectSettings.set_setting("observe/sessions/auto_session_tracking", true)
+	ProjectSettings.set_setting("observe/tracing/error_sample_rate", 0.75)
+	ProjectSettings.set_setting("observe/tracing/trace_sample_rate", 0.5)
+	ProjectSettings.set_setting("observe/logger/event_mask", 0)
+	ProjectSettings.set_setting("observe/attachments/screenshot_level", 0)
+
+	var ps_zero_opts := ObserveOptions.from_project_settings()
+	_assert_eq(ps_zero_opts.logger_event_mask, 0, "ProjectSettings integer 0 overrides non-zero logger_event_mask default")
+	_assert_eq(ps_zero_opts.screenshot_level, ObserveSDK.LEVEL_TRACE, "ProjectSettings integer 0 overrides non-zero screenshot_level default")
+
+	var falsy_opts := ObserveOptions.new()
+	falsy_opts.debug = false
+	falsy_opts.auto_session_tracking = false
+	falsy_opts.error_sample_rate = 0.0
+	falsy_opts.trace_sample_rate = 0.0
+	falsy_opts.logger_event_mask = 0
+	falsy_opts.screenshot_level = ObserveSDK.LEVEL_TRACE
+	_assert_eq(falsy_opts.logger_event_mask, 0, "ObserveOptions stores explicit integer 0 for logger_event_mask")
+	_assert_eq(falsy_opts.screenshot_level, ObserveSDK.LEVEL_TRACE, "ObserveOptions stores explicit integer 0 for screenshot_level")
+	_assert_eq(ObserveSDK.initialize(falsy_opts), ObserveSDK.ERROR_OK, "Init with explicit false and 0/0.0 succeeds")
+	var falsy_summary := ObserveSDK.get_redacted_config_summary()
+	_assert_true(falsy_summary.contains("debug=false"), "Explicit debug=false overrides ProjectSettings debug=true")
+	_assert_true(falsy_summary.contains("auto_session_tracking=false"), "Explicit auto_session_tracking=false overrides ProjectSettings true")
+	_assert_true(falsy_summary.contains("error_sample_rate=0"), "Explicit error_sample_rate=0.0 overrides ProjectSettings 0.75")
+	_assert_true(falsy_summary.contains("trace_sample_rate=0"), "Explicit trace_sample_rate=0.0 overrides ProjectSettings 0.5")
+	await _await_op(ObserveSDK.shutdown(0))
+
+	# Explicit enabled=false overrides ProjectSettings enabled=true and enters STATE_DISABLED
+	var disabled_opts := ObserveOptions.new()
+	disabled_opts.enabled = false
+	_assert_eq(ObserveSDK.initialize(disabled_opts), ObserveSDK.ERROR_OK, "Init with explicit enabled=false returns OK")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_DISABLED, "Explicit enabled=false enters STATE_DISABLED")
+	_assert_true(not ObserveSDK.is_enabled(), "Explicit enabled=false disables SDK")
+	await _await_op(ObserveSDK.shutdown(0))
+
+	# Restore ProjectSettings values so subsequent tests see clean fixture state
+	ProjectSettings.set_setting("observe/config/debug", prev_debug)
+	ProjectSettings.set_setting("observe/sessions/auto_session_tracking", prev_auto_session)
+	ProjectSettings.set_setting("observe/tracing/error_sample_rate", prev_error_rate)
+	ProjectSettings.set_setting("observe/tracing/trace_sample_rate", prev_trace_rate)
+	ProjectSettings.set_setting("observe/logger/event_mask", prev_event_mask)
+	ProjectSettings.set_setting("observe/attachments/screenshot_level", prev_screenshot_level)
 
 
 func _test_value_class_construction() -> void:

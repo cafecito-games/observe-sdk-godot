@@ -2,9 +2,11 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# Regenerates Godot GDExtension XML documentation into a temporary directory
-# using the pinned Godot editor and verifies there is no drift against
-# addons/observe/doc_classes/. Pass --update to refresh checked-in XML docs.
+# Verifies option schema parity (scripts/sync-options-schema.py), regenerates
+# Godot GDExtension XML documentation into a temporary directory using the
+# pinned Godot editor, and verifies there is no drift against
+# addons/observe/doc_classes/. Pass --update to refresh generated option files
+# and checked-in XML docs.
 
 set -euo pipefail
 
@@ -29,10 +31,10 @@ against a staged copy of addons/observe and compares the generated Observe*.xml
 documentation against addons/observe/doc_classes/.
 
 Options:
-  --update               Update checked-in XML docs in addons/observe/doc_classes/
+  --update               Synchronize option schema artifacts and update checked-in XML docs
   --godot <path>         Path to the Godot editor binary (or set GODOT_BIN)
   --binary <path>        Path to the built Observe GDExtension shared library
-  --allow-missing-godot  Skip cleanly if Godot editor or built binary is absent
+  --allow-missing-godot  Skip Godot doctool check cleanly if Godot editor or binary is absent
 EOF
 }
 
@@ -188,6 +190,12 @@ if [[ ! -f "${GDEXTENSION_FILE}" ]]; then
     exit 1
 fi
 
+if [[ "${UPDATE_MODE}" -eq 1 ]]; then
+    python3 "${SCRIPT_DIR}/sync-options-schema.py" --write
+else
+    python3 "${SCRIPT_DIR}/sync-options-schema.py" --check
+fi
+
 resolved_godot=""
 if ! resolved_godot="$(resolve_godot_bin)"; then
     if [[ "${ALLOW_MISSING_GODOT}" -eq 1 ]]; then
@@ -278,6 +286,7 @@ if [[ "${UPDATE_MODE}" -eq 1 ]]; then
         rm -f "${stale_xml}"
     done < <(find "${DOC_CLASSES_DIR}" -maxdepth 1 -type f -name 'Observe*.xml' -print0)
     cp "${generated_dir}"/Observe*.xml "${DOC_CLASSES_DIR}/"
+    python3 "${SCRIPT_DIR}/sync-options-schema.py" --check
     echo "[ok] updated ${generated_count} Observe XML doc file(s) in addons/observe/doc_classes/"
     exit 0
 fi

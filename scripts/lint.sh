@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MIT
 #
 # Runs repository lint checks: license headers, Sentry boundary enforcement,
-# Python utility tests, ShellCheck on scripts/*.sh, SwiftLint on apple/ when available, and
-# clang-tidy when compile_commands.json and clang-tidy are available.
+# Python utility tests, option schema parity and fixture tests, ShellCheck on
+# scripts/*.sh, SwiftLint on apple/ when available, and clang-tidy when
+# compile_commands.json and clang-tidy are available.
 
 set -euo pipefail
 
@@ -51,6 +52,8 @@ done
 
 "${SCRIPT_DIR}/check-headers.sh"
 "${SCRIPT_DIR}/check-no-sentry.sh"
+python3 "${SCRIPT_DIR}/sync-options-schema.py" --check
+python3 "${SCRIPT_DIR}/test-options-schema.py"
 
 run_shellcheck() {
     if ! command -v shellcheck >/dev/null 2>&1; then
