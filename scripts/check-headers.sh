@@ -17,7 +17,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/check-headers.sh
 
-Scans first-party .h, .hpp, .c, .cpp, .mm, .swift, .java, .gd, and .sh files
+Scans first-party .h, .hpp, .c, .cpp, .mm, .swift, .java, .gd, .py, and .sh files
 and fails if any file is missing the required copyright or SPDX header.
 EOF
 }
@@ -81,6 +81,7 @@ done < <(
             -o -name '*.swift' \
             -o -name '*.java' \
             -o -name '*.gd' \
+            -o -name '*.py' \
             -o -name '*.sh' \
         \) -print0
 )
