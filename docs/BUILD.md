@@ -84,6 +84,8 @@ SCons automatically emits `compile_commands.json` into `build/core-debug/` for `
 Core CI restores a toolchain-, dependency-pin-, and source-specific SCons cache across the debug,
 AddressSanitizer, and ThreadSanitizer builds. SCons revalidates each restored output against its
 complete build signature, and every doctest binary still executes on every run.
+`scripts/dependency_fingerprint.py` fingerprints only the manifest entries consumed by each cache;
+an unrelated tool or platform pin therefore cannot invalidate core compiler outputs.
 
 ## 4. Platform builds
 
@@ -159,6 +161,8 @@ both variants for release qualification and package reproducibility. Linux nativ
 separate content-addressed SCons cache for each variant. Cache keys include the compiler, linker,
 archiver, and SCons fingerprint, dependency pins, variant, and relevant source inputs; SCons
 revalidates every restored output before ELF inspection and downstream runtime checks proceed.
+Each lane's dependency fingerprint contains only its direct build and generated-API inputs, while
+the Observe server and CLI pins are isolated to the black-box integration cache.
 
 CI caches created under a pull-request merge ref are not reusable by `main`. When a pull request
 closes, the trusted base-branch cleanup workflow deletes only caches scoped to that pull request's

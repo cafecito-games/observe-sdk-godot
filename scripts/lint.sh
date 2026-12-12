@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Runs repository lint checks: license headers, Sentry boundary enforcement,
-# ShellCheck on scripts/*.sh, SwiftLint on apple/ when available, and
+# Python utility tests, ShellCheck on scripts/*.sh, SwiftLint on apple/ when available, and
 # clang-tidy when compile_commands.json and clang-tidy are available.
 
 set -euo pipefail
@@ -18,7 +18,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/lint.sh [--skip-clang-tidy] [--compile-commands-dir <dir>]
 
-Runs license header checks, Sentry boundary checks, shellcheck, SwiftLint
+Runs license header checks, Sentry boundary checks, Python utility tests, shellcheck, SwiftLint
 (when installed), and clang-tidy (when compile_commands.json is available).
 EOF
 }
@@ -70,6 +70,11 @@ run_shellcheck() {
 
     shellcheck "${scripts[@]}"
     echo "[ok] shellcheck passed on ${#scripts[@]} script(s)"
+}
+
+run_python_tests() {
+    python3 "${REPO_ROOT}/tests/scripts/test_dependency_fingerprint.py"
+    echo "[ok] Python utility tests passed"
 }
 
 run_swiftlint() {
@@ -189,6 +194,7 @@ for entry in entries:
     echo "[ok] clang-tidy passed on ${#tidy_files[@]} translation unit(s) using ${db_dir#"${REPO_ROOT}/"}"
 }
 
+run_python_tests
 run_shellcheck
 run_swiftlint
 run_clang_tidy
