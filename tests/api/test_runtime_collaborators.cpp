@@ -622,20 +622,20 @@ TEST_CASE("SessionCoordinator enforces start/end ordering, error counts, and inv
 	}
 	(void)coordinator.end_session(true, thread_safe_enqueue);
 	CHECK(!concurrent_records.empty());
-	std::map<std::string, bool> started_seen;
-	std::map<std::string, bool> ended_seen;
+	std::set<std::string> started_ids;
+	std::set<std::string> ended_ids;
 	for (const core::SessionRecord &record : concurrent_records) {
 		if (record.status == core::SessionStatus::Ok) {
-			CHECK_FALSE(started_seen[record.session_id]);
-			CHECK_FALSE(ended_seen[record.session_id]);
-			started_seen[record.session_id] = true;
+			CHECK(started_ids.count(record.session_id) == 0U);
+			CHECK(ended_ids.count(record.session_id) == 0U);
+			started_ids.insert(record.session_id);
 		} else {
-			CHECK(started_seen[record.session_id]);
-			CHECK_FALSE(ended_seen[record.session_id]);
-			ended_seen[record.session_id] = true;
+			CHECK(started_ids.count(record.session_id) == 1U);
+			CHECK(ended_ids.count(record.session_id) == 0U);
+			ended_ids.insert(record.session_id);
 		}
 	}
-	CHECK(started_seen.size() == ended_seen.size());
+	CHECK(started_ids == ended_ids);
 }
 
 TEST_CASE("DeliveryEngineBackendSink standalone lifecycle, stage-1 overflow, and shutdown stats") {
