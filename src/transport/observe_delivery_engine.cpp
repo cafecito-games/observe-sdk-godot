@@ -202,7 +202,8 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 												"delivery engine has not been started"),
 				.sequence = 0U,
 			};
-		} else if (pending_queue_.size() + in_flight_record_count_ >= config_.max_queue_capacity) {
+		} else if (!can_admit_record(pending_queue_.size(), in_flight_record_count_,
+									 config_.max_queue_capacity)) {
 			stats_.add_rejected_queue_full(1U);
 			stats_.record_discard(core::DiscardReason::QueueOverflow, category, 1U);
 			rejected_outcome = DeliveryOutcome{
@@ -226,9 +227,9 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 		} else {
 			const auto now = std::chrono::steady_clock::now();
 			assigned_seq = ++last_accepted_seq_;
-			if (pending_queue_.empty()) {
+			const bool was_pending_empty = pending_queue_.empty();
+			if (was_pending_empty) {
 				oldest_pending_time_ = now;
-				should_notify = true;
 			}
 			pending_queue_.push_back(PendingRecord{
 				.sequence = assigned_seq,
@@ -242,9 +243,8 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 				.includes_crashed_session = false,
 			});
 			stats_.add_accepted(1U);
-			if (pending_queue_.size() >= config_.batch_size) {
-				should_notify = true;
-			}
+			should_notify = should_wake_worker_on_enqueue(was_pending_empty, pending_queue_.size(),
+														  config_.batch_size);
 		}
 	}
 
@@ -303,7 +303,8 @@ EnqueueResult DeliveryEngine::enqueue_recovery_batch(std::string recovery_id,
 												"delivery engine has not been started"),
 				.sequence = 0U,
 			};
-		} else if (pending_queue_.size() + in_flight_record_count_ >= config_.max_queue_capacity) {
+		} else if (!can_admit_record(pending_queue_.size(), in_flight_record_count_,
+									 config_.max_queue_capacity)) {
 			stats_.add_rejected_queue_full(1U);
 			stats_.record_discard(core::DiscardReason::QueueOverflow,
 								  core::TelemetryCategory::Error, 1U);
@@ -1621,10 +1622,34 @@ void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 }
 
 void DeliveryEngine::worker_main() {
+	const SchedulerConfig scheduler_config{
+		.max_queue_capacity = config_.max_queue_capacity,
+		.batch_size = config_.batch_size,
+		.flush_interval_ms = config_.flush_interval_ms,
+	};
+
 	std::unique_lock<std::mutex> lock(mutex_);
 	while (true) {
-		// 1. Drain startup-recovered spool entries in ascending persisted sequence (FIFO) order.
-		if (!recovered_queue_.empty() && !shutdown_deadline_expired_) {
+		const SchedulerInput scheduler_input{
+			.now = std::chrono::steady_clock::now(),
+			.pending_count = pending_queue_.size(),
+			.oldest_pending_time = oldest_pending_time_,
+			.recovered_count = recovered_queue_.size(),
+			.completed_live_sequence = flush_tracker_.completed_live_sequence(),
+			.flush_requested_watermark = flush_requested_watermark_,
+			.background_flush_requested = background_flush_requested_,
+			.flush_client_report_requested = flush_client_report_requested_,
+			.has_pending_discards = stats_.has_pending_discards(),
+			.shutting_down = (state_ == EngineState::ShuttingDown),
+			.shutdown_deadline_expired = shutdown_deadline_expired_,
+			.attempt_cancelled = attempt_cancel_flag_.load(std::memory_order_acquire),
+			.client_report_attempted_on_shutdown = client_report_attempted_on_shutdown_,
+		};
+		const ScheduleDecision decision =
+			decide_next_worker_action(scheduler_config, scheduler_input);
+
+		switch (decision.action) {
+		case ScheduleAction::ProcessRecovered: {
 			RecoveredWorkItem work_item = std::move(recovered_queue_.front());
 			recovered_queue_.pop_front();
 			lock.unlock();
@@ -1646,26 +1671,9 @@ void DeliveryEngine::worker_main() {
 				invoke_async_flush_callbacks(completed_async_flushes);
 				lock.lock();
 			}
-			continue;
+			break;
 		}
-
-		// 2. Determine whether a pending FIFO batch is ready to process.
-		bool dispatch_batch = false;
-		if (!pending_queue_.empty()) {
-			if (pending_queue_.size() >= config_.batch_size ||
-				flush_requested_watermark_ > flush_tracker_.completed_live_sequence() ||
-				background_flush_requested_ || state_ == EngineState::ShuttingDown) {
-				dispatch_batch = true;
-			} else {
-				const auto due_time =
-					oldest_pending_time_ + std::chrono::milliseconds(config_.flush_interval_ms);
-				if (std::chrono::steady_clock::now() >= due_time) {
-					dispatch_batch = true;
-				}
-			}
-		}
-
-		if (dispatch_batch) {
+		case ScheduleAction::DispatchBatch: {
 			std::vector<PendingRecord> batch_items =
 				select_next_batch(pending_queue_, config_.batch_size);
 			const std::size_t dispatched_record_count = batch_items.size();
@@ -1675,12 +1683,11 @@ void DeliveryEngine::worker_main() {
 				background_flush_requested_ = false;
 			}
 			in_flight_record_count_ += dispatched_record_count;
-			const bool persist_only = shutdown_deadline_expired_;
-			const bool initiated_during_shutdown = (state_ == EngineState::ShuttingDown);
 			lock.unlock();
 
 			BatchProcessResult batch_result;
-			process_batch(batch_items, persist_only, initiated_during_shutdown, batch_result);
+			process_batch(batch_items, decision.persist_only, decision.initiated_during_shutdown,
+						  batch_result);
 
 			lock.lock();
 			const std::size_t remaining_in_flight =
@@ -1701,29 +1708,17 @@ void DeliveryEngine::worker_main() {
 				invoke_async_flush_callbacks(completed_async_flushes);
 				lock.lock();
 			}
-			continue;
+			break;
 		}
-
-		// 3. Emit or persist standalone client report when requested on flush/background/shutdown.
-		const bool need_normal_report =
-			!shutdown_deadline_expired_ && pending_queue_.empty() && recovered_queue_.empty() &&
-			stats_.has_pending_discards() &&
-			(flush_client_report_requested_ || background_flush_requested_ ||
-			 (state_ == EngineState::ShuttingDown && !client_report_attempted_on_shutdown_));
-		const bool need_persist_only_shutdown_report =
-			shutdown_deadline_expired_ && state_ == EngineState::ShuttingDown &&
-			pending_queue_.empty() && stats_.has_pending_discards() &&
-			!client_report_attempted_on_shutdown_;
-		if (need_normal_report || need_persist_only_shutdown_report) {
+		case ScheduleAction::SendStandaloneClientReport: {
 			flush_client_report_requested_ = false;
 			background_flush_requested_ = false;
 			client_report_in_flight_ = true;
-			if (state_ == EngineState::ShuttingDown) {
+			if (decision.initiated_during_shutdown) {
 				client_report_attempted_on_shutdown_ = true;
 			}
-			const bool persist_only = shutdown_deadline_expired_;
 			lock.unlock();
-			send_standalone_client_report(persist_only);
+			send_standalone_client_report(decision.persist_only);
 			lock.lock();
 			client_report_in_flight_ = false;
 			std::vector<CompletedAsyncFlush> completed_async_flushes =
@@ -1734,37 +1729,31 @@ void DeliveryEngine::worker_main() {
 				invoke_async_flush_callbacks(completed_async_flushes);
 				lock.lock();
 			}
-			continue;
+			break;
 		}
-
-		// 4. Clean exit once shutting down and all pending work is persisted/drained.
-		if (state_ == EngineState::ShuttingDown) {
-			const bool recovery_finished_or_deferred =
-				recovered_queue_.empty() || shutdown_deadline_expired_;
-			const bool pending_shutdown_report = pending_queue_.empty() &&
-												 stats_.has_pending_discards() &&
-												 !client_report_attempted_on_shutdown_;
-			if (pending_queue_.empty() && recovery_finished_or_deferred &&
-				!pending_shutdown_report) {
-				flush_client_report_requested_ = false;
-				std::vector<CompletedAsyncFlush> completed_async_flushes =
-					collect_satisfied_async_flush_waiters_locked();
-				completion_cv_.notify_all();
-				if (!completed_async_flushes.empty()) {
-					lock.unlock();
-					invoke_async_flush_callbacks(completed_async_flushes);
-				}
-				break;
+		case ScheduleAction::ExitWorker: {
+			flush_client_report_requested_ = false;
+			std::vector<CompletedAsyncFlush> completed_async_flushes =
+				collect_satisfied_async_flush_waiters_locked();
+			completion_cv_.notify_all();
+			if (!completed_async_flushes.empty()) {
+				lock.unlock();
+				invoke_async_flush_callbacks(completed_async_flushes);
 			}
+			return;
 		}
-
-		// 5. Park until new work, flush deadline, background trigger, or shutdown.
-		if (!pending_queue_.empty()) {
-			const auto due_time =
-				oldest_pending_time_ + std::chrono::milliseconds(config_.flush_interval_ms);
-			worker_cv_.wait_until(lock, due_time);
-		} else {
+		case ScheduleAction::ParkUntil: {
+			if (decision.wait_deadline.has_value()) {
+				worker_cv_.wait_until(lock, *decision.wait_deadline);
+			} else {
+				worker_cv_.wait(lock);
+			}
+			break;
+		}
+		case ScheduleAction::ParkIndefinitely: {
 			worker_cv_.wait(lock);
+			break;
+		}
 		}
 	}
 }

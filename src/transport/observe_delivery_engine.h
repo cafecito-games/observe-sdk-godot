@@ -8,6 +8,7 @@
 #include "core/observe_records.h"
 #include "transport/observe_attempt_runner.h"
 #include "transport/observe_batch_builder.h"
+#include "transport/observe_delivery_scheduler.h"
 #include "transport/observe_flush_tracker.h"
 #include "transport/observe_http.h"
 #include "transport/observe_retry.h"
