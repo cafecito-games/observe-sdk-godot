@@ -48,12 +48,14 @@ enum class RecoveryDeliveryEventKind : int32_t {
 	Spooled = 1,
 	Acknowledged = 2,
 	Failed = 3,
+	SessionTransmitted = 4,
 };
 
 enum class RecoveryLifecycleDecision : int32_t {
 	Continue = 0,
 	DropAlreadyAcknowledged = 1,
 	DeferPreserveSpool = 2,
+	ProceedStripSession = 3,
 };
 
 struct RecoveryDeliveryEvent {

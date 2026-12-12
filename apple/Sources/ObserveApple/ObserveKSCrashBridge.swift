@@ -132,7 +132,8 @@ public final class ObserveKSCrashBridge: Sendable {
             activeMonitorMask: 0
         )
         var configuration: ObserveKSCrashConfiguration?
-        var backendInstalled = false
+        var backendConfiguration: ObserveKSCrashConfiguration?
+        var backendMonitorMask: UInt = 0
     }
 
     private let lockedState = OSAllocatedUnfairLock(initialState: State())
@@ -258,9 +259,21 @@ public final class ObserveKSCrashBridge: Sendable {
             isDebuggerAttached: isDebuggerAttached
         )
 
-        let alreadyInstalled = lockedState.withLock { $0.backendInstalled }
+        let existingBackend = lockedState.withLock { state in
+            (state.backendConfiguration, state.backendMonitorMask)
+        }
         let crash = KSCrash.shared
-        if !alreadyInstalled {
+        if let activeBackend = existingBackend.0 {
+            let compatible = activeBackend.installPath == configuration.installPath
+                && existingBackend.1 == ksConfig.monitors.rawValue
+                && activeBackend.metricKitPluginEnabled == configuration.metricKitPluginEnabled
+                && activeBackend.maxReportCount == configuration.maxReportCount
+            guard compatible else {
+                throw ObserveKSCrashBridgeError.installationFailed(
+                    "KSCrash 2.6.1 cannot change installPath or monitors after initial install"
+                )
+            }
+        } else {
             do {
                 try crash.install(with: ksConfig)
             } catch {
@@ -282,7 +295,10 @@ public final class ObserveKSCrashBridge: Sendable {
         lockedState.withLock { state in
             state.installState = newState
             state.configuration = configuration
-            state.backendInstalled = true
+            if state.backendConfiguration == nil {
+                state.backendConfiguration = configuration
+                state.backendMonitorMask = ksConfig.monitors.rawValue
+            }
         }
 
         return newState

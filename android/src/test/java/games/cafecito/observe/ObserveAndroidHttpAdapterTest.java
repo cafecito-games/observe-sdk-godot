@@ -275,6 +275,7 @@ public final class ObserveAndroidHttpAdapterTest {
 
         assertEquals(0, response.statusCode());
         assertTrue(response.timedOut());
+        assertTrue(response.requestTransmitted());
         assertFalse(response.cancelled());
     }
 

@@ -1888,7 +1888,9 @@ core::Status SpoolStore::replace_envelope_bytes(const std::string &filename,
 		return core::Status::failure(core::ErrorCode::Unavailable, "spool entry not found");
 	}
 	const std::filesystem::path target = config_.directory / filename;
-	const core::Status write_status = platform::atomic_write_file(target, new_bytes);
+	const core::Status write_status = config_.atomic_write_override
+										  ? config_.atomic_write_override(target, new_bytes)
+										  : platform::atomic_write_file(target, new_bytes);
 	if (!write_status.ok()) {
 		return write_status;
 	}

@@ -52,8 +52,9 @@ class ScriptedHttpAdapter final : public HttpTransportAdapter {
 public:
 	std::mutex mutex;
 	std::vector<RecordedHttpRequest> requests;
-	std::atomic<int> mode{
-		200}; // 200 = ok, 0 = offline (untransmitted), -1 = lost ack (transmitted)
+	std::atomic<int> mode{200}; // 200 = ok, 429 = rate-limited, 0 = offline, -1 = lost ack
+	std::vector<int> scripted_modes;
+	size_t scripted_cursor = 0U;
 
 	[[nodiscard]] HttpResponse send(const HttpRequest &request,
 									const std::atomic<bool> &cancel_flag) override {
@@ -62,6 +63,7 @@ public:
 			resp.cancelled = true;
 			return resp;
 		}
+		int current_mode = mode.load(std::memory_order_acquire);
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			requests.push_back(RecordedHttpRequest{
@@ -69,12 +71,18 @@ public:
 				.body_text = std::string(reinterpret_cast<const char *>(request.body.data()),
 										 request.body.size()),
 			});
+			if (scripted_cursor < scripted_modes.size()) {
+				current_mode = scripted_modes[scripted_cursor++];
+			}
 		}
-		const int current_mode = mode.load(std::memory_order_acquire);
 		HttpResponse resp{};
 		if (current_mode == 200) {
 			resp.status_code = 200;
 			resp.request_transmitted = true;
+		} else if (current_mode == 429) {
+			resp.status_code = 429;
+			resp.request_transmitted = true;
+			resp.diagnostic = "rate limited";
 		} else if (current_mode == -1) {
 			resp.network_error = true;
 			resp.request_transmitted = true;
@@ -346,7 +354,7 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 	const std::string project_id_hash = compute_project_identity(cfg.endpoint, cfg.project_id);
 	const std::string tracked_session_id = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb";
 
-	bool raw_artifact_present = true;
+	std::atomic<bool> raw_artifact_present{true};
 	std::atomic<int> cleanup_calls{0};
 
 	auto make_hooks = [&]() {
@@ -358,7 +366,7 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 		hooks.discover_artifacts = [&](const std::filesystem::path &,
 									   const std::filesystem::path &) {
 			PlatformArtifactDiscoveryResult res{};
-			if (raw_artifact_present) {
+			if (raw_artifact_present.load(std::memory_order_acquire)) {
 				res.artifacts.push_back(DiscoveredPlatformArtifact{
 					.artifact =
 						make_crash_artifact("rec-e2e-1", project_id_hash, tracked_session_id),
@@ -371,7 +379,7 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 											std::string_view token) -> Status {
 			if (token == "crash-e2e-1.obsraw") {
 				cleanup_calls.fetch_add(1, std::memory_order_relaxed);
-				raw_artifact_present = false;
+				raw_artifact_present.store(false, std::memory_order_release);
 			}
 			return Status::success();
 		};
@@ -390,7 +398,7 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 		(void)hub.flush(400U);
 		REQUIRE(hub.shutdown(2000U).ok());
 
-		CHECK(raw_artifact_present);
+		CHECK(raw_artifact_present.load(std::memory_order_acquire));
 		CHECK(cleanup_calls.load() == 0);
 		CHECK(count_env_files(spool_dir) == 1U);
 
@@ -440,7 +448,7 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 			}
 		}
 		CHECK(recovery_post_count == 1);
-		CHECK_FALSE(raw_artifact_present);
+		CHECK_FALSE(raw_artifact_present.load(std::memory_order_acquire));
 		CHECK(cleanup_calls.load() == 1);
 		CHECK(count_env_files(spool_dir) == 0U);
 
@@ -474,7 +482,7 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 	ObserveConfig cfg_b = make_config(spool_dir, "proj_beta");
 	const std::string id_a = compute_project_identity(cfg_a.endpoint, cfg_a.project_id);
 
-	bool raw_present = true;
+	std::atomic<bool> raw_present{true};
 	std::atomic<bool> fail_ledger_ack_write{false};
 
 	auto make_hooks = [&]() {
@@ -486,7 +494,7 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 		hooks.discover_artifacts = [&](const std::filesystem::path &,
 									   const std::filesystem::path &) {
 			PlatformArtifactDiscoveryResult res{};
-			if (raw_present) {
+			if (raw_present.load(std::memory_order_acquire)) {
 				res.artifacts.push_back(DiscoveredPlatformArtifact{
 					.artifact = make_crash_artifact("rec-proj-a", id_a,
 													"cccccccc-1111-4222-8333-dddddddddddd"),
@@ -497,7 +505,7 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 		};
 		hooks.cleanup_source_artifact = [&](const std::filesystem::path &,
 											std::string_view) -> Status {
-			raw_present = false;
+			raw_present.store(false, std::memory_order_release);
 			return Status::success();
 		};
 		hooks.ledger_hooks.atomic_write_override = [&](const std::filesystem::path &path,
@@ -514,7 +522,8 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 	};
 
 	// Launch 1 (Project A): HTTP 200 arrives, but persisting acknowledgement to ledger.json fails!
-	// Both spool file and raw artifact MUST remain preserved on disk.
+	// Both spool file and raw artifact MUST remain preserved on disk, AND the preserved spool file
+	// MUST have its already-accepted crashed session stripped so Launch 3 cannot emit a duplicate.
 	{
 		fail_ledger_ack_write.store(true, std::memory_order_release);
 		auto http = std::make_shared<ScriptedHttpAdapter>();
@@ -525,7 +534,10 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 		REQUIRE(hub.flush(5000U).ok());
 		REQUIRE(hub.shutdown(2000U).ok());
 
-		CHECK(raw_present);
+		const auto reqs = http->snapshot_requests();
+		REQUIRE(reqs.size() == 1U);
+		CHECK(reqs[0].body_text.find("\"type\":\"session\"") != std::string::npos);
+		CHECK(raw_present.load(std::memory_order_acquire));
 		CHECK(count_env_files(spool_dir) == 1U);
 	}
 
@@ -542,11 +554,12 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 		REQUIRE(hub.shutdown(2000U).ok());
 
 		CHECK(http->snapshot_requests().empty());
-		CHECK(raw_present);
+		CHECK(raw_present.load(std::memory_order_acquire));
 		CHECK(count_env_files(spool_dir) == 1U);
 	}
 
-	// Launch 3 (Project A recovers cleanly once ack write succeeds).
+	// Launch 3 (Project A recovers cleanly once ack write succeeds, WITHOUT a second crashed
+	// session item).
 	{
 		auto http = std::make_shared<ScriptedHttpAdapter>();
 		ObserveRuntimeHub hub;
@@ -556,8 +569,11 @@ TEST_CASE("CrashRecoveryCoordinator preserves spool and source when ack persiste
 		REQUIRE(hub.flush(5000U).ok());
 		REQUIRE(hub.shutdown(2000U).ok());
 
-		CHECK(http->snapshot_requests().size() == 1U);
-		CHECK_FALSE(raw_present);
+		const auto reqs = http->snapshot_requests();
+		REQUIRE(reqs.size() == 1U);
+		CHECK(reqs[0].body_text.find("\"type\":\"event\"") != std::string::npos);
+		CHECK(reqs[0].body_text.find("\"type\":\"session\"") == std::string::npos);
+		CHECK_FALSE(raw_present.load(std::memory_order_acquire));
 		CHECK(count_env_files(spool_dir) == 0U);
 	}
 }
@@ -591,7 +607,7 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 	const ObserveConfig cfg = make_config(spool_dir, "proj_lost_ack");
 	const std::string project_identity = compute_project_identity(cfg.endpoint, cfg.project_id);
 
-	bool raw_present = true;
+	std::atomic<bool> raw_present{true};
 	auto make_hooks = [&]() {
 		CrashPlatformHooks hooks{};
 		hooks.install_handler = [](const CrashPlatformInstallRequest &) {
@@ -601,7 +617,7 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		hooks.discover_artifacts = [&](const std::filesystem::path &,
 									   const std::filesystem::path &) {
 			PlatformArtifactDiscoveryResult res{};
-			if (raw_present) {
+			if (raw_present.load(std::memory_order_acquire)) {
 				res.artifacts.push_back(DiscoveredPlatformArtifact{
 					.artifact = make_crash_artifact("rec-lost-ack-1", project_identity,
 													"eeeeeeee-1111-4222-8333-ffffffffffff"),
@@ -612,7 +628,7 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		};
 		hooks.cleanup_source_artifact = [&](const std::filesystem::path &,
 											std::string_view) -> Status {
-			raw_present = false;
+			raw_present.store(false, std::memory_order_release);
 			return Status::success();
 		};
 		return hooks;
@@ -641,7 +657,7 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		REQUIRE(hub.shutdown(2000U).ok());
 
 		CHECK(count_env_files(spool_dir) == 1U);
-		CHECK(raw_present);
+		CHECK(raw_present.load(std::memory_order_acquire));
 	}
 
 	// Launch 2: lost acknowledgement (request_transmitted == true).
@@ -660,7 +676,7 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		REQUIRE(reqs.size() >= 1U);
 		CHECK(count_session_items(reqs) == 1U);
 		CHECK(count_env_files(spool_dir) == 1U);
-		CHECK(raw_present);
+		CHECK(raw_present.load(std::memory_order_acquire));
 	}
 
 	// Launch 3: online (HTTP 200). Replayed spool file MUST contain the crash event but NO second
@@ -679,7 +695,175 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		REQUIRE(reqs.size() == 1U);
 		CHECK(reqs[0].body_text.find("\"type\":\"event\"") != std::string::npos);
 		CHECK(reqs[0].body_text.find("\"type\":\"session\"") == std::string::npos);
-		CHECK_FALSE(raw_present);
+		CHECK_FALSE(raw_present.load(std::memory_order_acquire));
 		CHECK(count_env_files(spool_dir) == 0U);
+	}
+}
+
+TEST_CASE("HTTP 429 retains crashed session across retry while failed spool strip falls back "
+		  "without duplicating crashed sessions") {
+	// 1. Explicit HTTP 429 followed by HTTP 200 MUST retain the crashed session on retry.
+	{
+		TempDirGuard temp("rate-limit-429-session");
+		const auto spool_dir = temp.path / "spool";
+		ObserveConfig cfg = make_config(spool_dir, "proj_429");
+		cfg.max_attempts = 3U;
+		const std::string project_identity = compute_project_identity(cfg.endpoint, cfg.project_id);
+
+		std::atomic<bool> raw_present{true};
+		CrashPlatformHooks hooks{};
+		hooks.install_handler = [](const CrashPlatformInstallRequest &) {
+			return Status::success();
+		};
+		hooks.uninstall_handler = []() { return Status::success(); };
+		hooks.discover_artifacts = [&](const std::filesystem::path &,
+									   const std::filesystem::path &) {
+			PlatformArtifactDiscoveryResult res{};
+			if (raw_present.load(std::memory_order_acquire)) {
+				res.artifacts.push_back(DiscoveredPlatformArtifact{
+					.artifact = make_crash_artifact("rec-429-1", project_identity,
+													"12345678-1111-4222-8333-999999999999"),
+					.source_token = "crash-429.obsraw",
+				});
+			}
+			return res;
+		};
+		hooks.cleanup_source_artifact = [&](const std::filesystem::path &,
+											std::string_view) -> Status {
+			raw_present.store(false, std::memory_order_release);
+			return Status::success();
+		};
+
+		auto http = std::make_shared<ScriptedHttpAdapter>();
+		http->scripted_modes = {429, 200};
+		DeliveryEngineHooks engine_hooks{};
+		engine_hooks.base_backoff_ms = 1.0;
+		engine_hooks.max_backoff_ms = 5.0;
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http, &engine_hooks));
+		hub.set_crash_platform_hooks(hooks);
+		REQUIRE(hub.initialize(cfg).ok());
+		REQUIRE(hub.flush(5000U).ok());
+		REQUIRE(hub.shutdown(2000U).ok());
+
+		const auto reqs = http->snapshot_requests();
+		REQUIRE(reqs.size() == 2U);
+		CHECK(reqs[0].body_text.find("\"type\":\"session\"") != std::string::npos);
+		CHECK(reqs[1].body_text.find("\"type\":\"session\"") != std::string::npos);
+		CHECK_FALSE(raw_present.load(std::memory_order_acquire));
+		CHECK(count_env_files(spool_dir) == 0U);
+	}
+
+	// 2. Lost ack when durable spool replacement fails (e.g., disk full):
+	//    2a. Ledger writable -> records session_transmitted -> next launch strips via
+	//        ProceedStripSession (strictly 1 crashed session).
+	//    2b. Both spool replacement AND ledger write fail -> removes session-bearing spool ->
+	//        next launch rebuilds event-only from staged artifact (strictly 1 crashed session).
+	for (const bool fail_ledger_too : {false, true}) {
+		TempDirGuard temp(fail_ledger_too ? "disk-full-both" : "disk-full-spool-only");
+		const auto spool_dir = temp.path / "spool";
+		ObserveConfig cfg = make_config(spool_dir, "proj_disk_full");
+		cfg.max_attempts = 1U;
+		const std::string project_identity = compute_project_identity(cfg.endpoint, cfg.project_id);
+
+		std::atomic<bool> raw_present{true};
+		std::atomic<bool> fail_spool_replace{false};
+		std::atomic<bool> fail_ledger_session_tx{false};
+
+		auto make_hooks = [&]() {
+			CrashPlatformHooks hooks{};
+			hooks.install_handler = [](const CrashPlatformInstallRequest &) {
+				return Status::success();
+			};
+			hooks.uninstall_handler = []() { return Status::success(); };
+			hooks.discover_artifacts = [&](const std::filesystem::path &,
+										   const std::filesystem::path &) {
+				PlatformArtifactDiscoveryResult res{};
+				if (raw_present.load(std::memory_order_acquire)) {
+					res.artifacts.push_back(DiscoveredPlatformArtifact{
+						.artifact = make_crash_artifact("rec-disk-full", project_identity,
+														"abcdef01-1111-4222-8333-fedcba987654"),
+						.source_token = "crash-disk-full.obsraw",
+					});
+				}
+				return res;
+			};
+			hooks.cleanup_source_artifact = [&](const std::filesystem::path &,
+												std::string_view) -> Status {
+				raw_present.store(false, std::memory_order_release);
+				return Status::success();
+			};
+			hooks.ledger_hooks.atomic_write_override =
+				[&](const std::filesystem::path &path, std::span<const uint8_t> bytes) -> Status {
+				const std::string_view text(reinterpret_cast<const char *>(bytes.data()),
+											bytes.size());
+				if (fail_ledger_session_tx.load(std::memory_order_acquire) &&
+					path.filename() == "ledger.json" &&
+					text.find("\"session_transmitted\":true") != std::string_view::npos) {
+					return Status::failure(ErrorCode::IoError, "injected full disk on ledger");
+				}
+				return observe::platform::atomic_write_file(path, bytes);
+			};
+			return hooks;
+		};
+
+		// Launch 1: lost ack after body transmitted; spool replacement fails with IoError.
+		{
+			fail_spool_replace.store(true, std::memory_order_release);
+			fail_ledger_session_tx.store(fail_ledger_too, std::memory_order_release);
+
+			auto http = std::make_shared<ScriptedHttpAdapter>();
+			http->mode.store(-1, std::memory_order_release);
+			DeliveryEngineHooks engine_hooks{};
+			engine_hooks.spool_write_override = [&](const std::filesystem::path &path,
+													std::span<const uint8_t> bytes) -> Status {
+				if (fail_spool_replace.load(std::memory_order_acquire) &&
+					std::filesystem::exists(path)) {
+					return Status::failure(ErrorCode::IoError, "injected ENOSPC on spool replace");
+				}
+				return observe::platform::atomic_write_file(path, bytes);
+			};
+
+			ObserveRuntimeHub hub;
+			hub.set_backend_sink(create_delivery_engine_backend_sink(http, &engine_hooks));
+			hub.set_crash_platform_hooks(make_hooks());
+			REQUIRE(hub.initialize(cfg).ok());
+			(void)hub.flush(5000U);
+			REQUIRE(hub.shutdown(2000U).ok());
+
+			const auto reqs = http->snapshot_requests();
+			REQUIRE(reqs.size() == 1U);
+			CHECK(reqs[0].body_text.find("\"type\":\"session\"") != std::string::npos);
+			CHECK(raw_present.load(std::memory_order_acquire));
+			if (fail_ledger_too) {
+				CHECK(count_env_files(spool_dir) == 0U);
+			} else {
+				CHECK(count_env_files(spool_dir) == 1U);
+			}
+		}
+
+		// Launch 2: disk healthy & online (HTTP 200). Must deliver crash event WITHOUT a second
+		// crashed session item and cleanly acknowledge + delete source.
+		{
+			fail_spool_replace.store(false, std::memory_order_release);
+			fail_ledger_session_tx.store(false, std::memory_order_release);
+
+			auto http = std::make_shared<ScriptedHttpAdapter>();
+			http->mode.store(200, std::memory_order_release);
+			ObserveRuntimeHub hub;
+			hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+			hub.set_crash_platform_hooks(make_hooks());
+			REQUIRE(hub.initialize(cfg).ok());
+			REQUIRE(hub.flush(5000U).ok());
+			REQUIRE(hub.shutdown(2000U).ok());
+
+			const auto reqs = http->snapshot_requests();
+			REQUIRE(reqs.size() == 1U);
+			CHECK(reqs[0].body_text.find("\"type\":\"event\"") != std::string::npos);
+			CHECK(reqs[0].body_text.find("\"type\":\"session\"") == std::string::npos);
+			CHECK_FALSE(raw_present.load(std::memory_order_acquire));
+			CHECK(count_env_files(spool_dir) == 0U);
+		}
 	}
 }

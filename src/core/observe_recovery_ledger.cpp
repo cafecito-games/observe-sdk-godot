@@ -916,6 +916,8 @@ serialize_ledger_json(const std::map<std::string, RecoveryLedgerEntry> &entries)
 			out.append(intent.includes_crashed_session ? "true" : "false");
 			out.append(",\"spool_committed\":");
 			out.append(intent.spool_committed ? "true" : "false");
+			out.append(",\"session_transmitted\":");
+			out.append(intent.session_transmitted ? "true" : "false");
 			out.append(",\"created_timestamp_seconds\":");
 			out.append(format_double_json(intent.created_timestamp_seconds));
 			out.push_back('}');
@@ -1228,6 +1230,10 @@ private:
 				}
 			} else if (key == "spool_committed") {
 				if (!parse_bool(intent.spool_committed)) {
+					return false;
+				}
+			} else if (key == "session_transmitted") {
+				if (!parse_bool(intent.session_transmitted)) {
 					return false;
 				}
 			} else if (key == "created_timestamp_seconds") {
@@ -3031,6 +3037,44 @@ Status RecoveryLedger::clear_committed_intent_for_retry(std::string_view recover
 	const RecoveryLedgerEntry previous = entry;
 	entry.active_intent.reset();
 	entry.updated_timestamp_seconds = now_epoch_seconds();
+	const Status persist_status = persist_ledger_locked();
+	if (!persist_status.ok()) {
+		entry = previous;
+		return persist_status;
+	}
+	return Status::success();
+}
+
+Status RecoveryLedger::mark_session_transmitted(std::string_view recovery_id,
+												std::string_view expected_project_identity) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	const auto it = entries_.find(std::string(recovery_id));
+	if (it == entries_.end()) {
+		return Status::failure(ErrorCode::InvalidArgument, "unknown recovery_id");
+	}
+	RecoveryLedgerEntry &entry = it->second;
+	if (!entry.project_identity.empty() && !expected_project_identity.empty() &&
+		entry.project_identity != expected_project_identity) {
+		return Status::failure(ErrorCode::InvalidProjectId,
+							   "recovery entry belongs to a foreign project");
+	}
+	if (entry.state == RecoveryLedgerState::Acknowledged ||
+		entry.state == RecoveryLedgerState::Quarantined) {
+		return Status::success();
+	}
+	const bool intent_already_marked =
+		!entry.active_intent.has_value() || entry.active_intent->session_transmitted;
+	if (entry.crashed_session_emitted && intent_already_marked) {
+		return Status::success();
+	}
+
+	const RecoveryLedgerEntry previous = entry;
+	entry.crashed_session_emitted = true;
+	if (entry.active_intent.has_value()) {
+		entry.active_intent->session_transmitted = true;
+	}
+	entry.updated_timestamp_seconds = now_epoch_seconds();
+
 	const Status persist_status = persist_ledger_locked();
 	if (!persist_status.ok()) {
 		entry = previous;

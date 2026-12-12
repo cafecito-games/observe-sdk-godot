@@ -47,6 +47,8 @@ struct AndroidNativeHttpResult {
 	bool cancelled = false;
 	/// True when the response body exceeded the configured capture limit and was truncated.
 	bool response_truncated = false;
+	/// True when request bytes were transmitted over the wire (even if no response was received).
+	bool request_transmitted = false;
 	/// Human-readable error diagnostic (redacted before propagation).
 	std::string diagnostic;
 };

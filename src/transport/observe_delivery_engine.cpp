@@ -842,19 +842,68 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 		};
 	}
 
+	const std::string primary_event_id = event_ids.empty() ? std::string{} : event_ids.front();
+	bool spool_session_stripped = false;
+	bool spool_removed_for_session_safety = false;
+
+	auto ensure_spooled_session_stripped = [&](const std::vector<uint8_t> &stripped_bytes) {
+		if (spool_ == nullptr || spool_filename.empty() || recovery_id.empty()) {
+			return;
+		}
+		const core::Status replace_status =
+			spool_->replace_envelope_bytes(spool_filename, stripped_bytes, /*has_session=*/false);
+		if (replace_status.ok()) {
+			spool_session_stripped = true;
+			return;
+		}
+		push_outcome(DeliveryOutcome{
+			.kind = DeliveryOutcome::Kind::Diagnostic,
+			.error_code = replace_status.code,
+			.http_status_code = 0,
+			.sequence = batch_max_seq,
+			.event_ids = event_ids,
+			.message =
+				"failed to strip transmitted crashed session from spool file; recording ledger "
+				"guard: " +
+				replace_status.message,
+			.discard_reason = core::DiscardReason::NetworkError,
+			.dropped_categories = {},
+			.diagnostic_level = core::SeverityLevel::Warning,
+			.synchronous_rejection = false,
+		});
+		const RecoveryLifecycleDecision ledger_decision =
+			notify_recovery_lifecycle(RecoveryDeliveryEvent{
+				.kind = RecoveryDeliveryEventKind::SessionTransmitted,
+				.recovery_id = std::string(recovery_id),
+				.event_id = primary_event_id,
+				.spool_filename = spool_filename,
+				.includes_crashed_session = false,
+				.committed_on_disk = true,
+				.spool_preserved = true,
+				.error_code = replace_status.code,
+				.message = replace_status.message,
+			});
+		if (ledger_decision == RecoveryLifecycleDecision::Continue) {
+			spool_session_stripped = true;
+			return;
+		}
+		// Neither the spool replacement nor the ledger update could be persisted durably (e.g.,
+		// full filesystem). Remove the session-bearing spool file so a restart cannot replay the
+		// already-transmitted crashed session; ledger.json (crashed_session_emitted=true) and the
+		// staged crash artifact remain on disk for event-only recovery on the next launch.
+		(void)spool_->remove(spool_filename);
+		spool_removed_for_session_safety = true;
+		spool_session_stripped = true;
+	};
+
 	if (spool_ != nullptr && !spool_filename.empty() && !recovery_id.empty() &&
 		includes_crashed_session) {
-		attempt_hooks.on_envelope_bytes_updated =
-			[this, &spool_filename](const std::vector<uint8_t> &updated_bytes) {
-				(void)spool_->replace_envelope_bytes(spool_filename, updated_bytes,
-													 /*has_session=*/false);
-			};
+		attempt_hooks.on_envelope_bytes_updated = ensure_spooled_session_stripped;
 	}
 
 	const EnvelopeAttemptResult result = run_envelope_attempts(
 		attempt_config, attempt_request, *http_adapter_, attempt_cancel_flag_, attempt_hooks);
 
-	const std::string primary_event_id = event_ids.empty() ? std::string{} : event_ids.front();
 	bool preserve_spool = false;
 	if (result.acknowledged && !recovery_id.empty()) {
 		const RecoveryLifecycleDecision ack_decision =
@@ -863,7 +912,7 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 				.recovery_id = std::string(recovery_id),
 				.event_id = primary_event_id,
 				.spool_filename = spool_filename,
-				.includes_crashed_session = includes_crashed_session,
+				.includes_crashed_session = includes_crashed_session && !spool_session_stripped,
 				.committed_on_disk = true,
 				.spool_preserved = false,
 				.error_code = core::ErrorCode::Ok,
@@ -871,16 +920,26 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 			});
 		if (ack_decision == RecoveryLifecycleDecision::DeferPreserveSpool) {
 			preserve_spool = true;
+			if (includes_crashed_session && !spool_session_stripped) {
+				if (std::optional<std::vector<uint8_t>> stripped =
+						strip_session_items_from_envelope(bytes);
+					stripped.has_value()) {
+					ensure_spooled_session_stripped(*stripped);
+				}
+			}
+			if (spool_removed_for_session_safety) {
+				preserve_spool = false;
+			}
 		}
 	} else if (result.permanent_failure && !recovery_id.empty() &&
 			   result.error_code != core::ErrorCode::PermanentFailure) {
 		// Transient/offline retry exhaustion on a crash recovery envelope: preserve the durable
 		// spool file across offline relaunches rather than dropping unacknowledged crash evidence.
-		preserve_spool = true;
+		preserve_spool = !spool_removed_for_session_safety;
 	}
 
-	if (result.should_remove_spool && !preserve_spool && spool_ != nullptr &&
-		!spool_filename.empty()) {
+	if (result.should_remove_spool && !preserve_spool && !spool_removed_for_session_safety &&
+		spool_ != nullptr && !spool_filename.empty()) {
 		(void)spool_->remove(spool_filename);
 	}
 
@@ -922,14 +981,15 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 				.message = result.diagnostic_message,
 			});
 		}
-		if (!is_client_report_only && !preserve_spool) {
+		const bool recovery_deferred = preserve_spool || spool_removed_for_session_safety;
+		if (!is_client_report_only && !recovery_deferred) {
 			stats_.add_permanent_failures(result.failed_records);
 			for (const CategoryCount &cat : result.dropped_categories) {
 				stats_.record_discard(result.discard_reason, cat.category, cat.quantity);
 			}
 		}
 		push_outcome(DeliveryOutcome{
-			.kind = (is_client_report_only || preserve_spool)
+			.kind = (is_client_report_only || recovery_deferred)
 						? DeliveryOutcome::Kind::Diagnostic
 						: DeliveryOutcome::Kind::PermanentFailure,
 			.error_code = result.error_code,
@@ -939,7 +999,7 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 			.message = result.diagnostic_message,
 			.discard_reason = result.discard_reason,
 			.dropped_categories =
-				preserve_spool ? std::vector<CategoryCount>{} : result.dropped_categories,
+				recovery_deferred ? std::vector<CategoryCount>{} : result.dropped_categories,
 			.diagnostic_level = core::SeverityLevel::Warning,
 			.synchronous_rejection = false,
 		});
@@ -1329,6 +1389,7 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		event_ids.push_back(entry.event_id);
 	}
 
+	bool strip_session_before_send = false;
 	if (!entry.recovery_id.empty()) {
 		const RecoveryLifecycleDecision pre_decision =
 			notify_recovery_lifecycle(RecoveryDeliveryEvent{
@@ -1348,6 +1409,9 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		}
 		if (pre_decision == RecoveryLifecycleDecision::DeferPreserveSpool) {
 			return result;
+		}
+		if (pre_decision == RecoveryLifecycleDecision::ProceedStripSession) {
+			strip_session_before_send = true;
 		}
 	}
 
@@ -1417,9 +1481,20 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 		return result;
 	}
 
-	const EnvelopeAttemptResult attempt_result = deliver_encoded_envelope(
-		bytes, entry.filename, entry.categories, event_ids, 0U, record_count,
-		entry.has_client_report, entry.is_client_report_only, entry.recovery_id, entry.has_session);
+	bool effective_has_session = entry.has_session;
+	if (strip_session_before_send && effective_has_session) {
+		if (std::optional<std::vector<uint8_t>> stripped = strip_session_items_from_envelope(bytes);
+			stripped.has_value()) {
+			bytes = std::move(*stripped);
+			effective_has_session = false;
+			(void)spool_->replace_envelope_bytes(entry.filename, bytes, /*has_session=*/false);
+		}
+	}
+
+	const EnvelopeAttemptResult attempt_result =
+		deliver_encoded_envelope(bytes, entry.filename, entry.categories, event_ids, 0U,
+								 record_count, entry.has_client_report, entry.is_client_report_only,
+								 entry.recovery_id, effective_has_session);
 	result.acknowledged = attempt_result.acknowledged;
 	result.permanent_failure = attempt_result.permanent_failure;
 	result.cancelled = attempt_result.cancelled;

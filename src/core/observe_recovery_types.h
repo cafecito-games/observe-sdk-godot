@@ -76,6 +76,7 @@ struct RecoveryDeliveryIntent {
 	std::string session_id;
 	bool includes_crashed_session = false;
 	bool spool_committed = false;
+	bool session_transmitted = false;
 	double created_timestamp_seconds = 0.0;
 
 	[[nodiscard]] bool operator==(const RecoveryDeliveryIntent &) const = default;

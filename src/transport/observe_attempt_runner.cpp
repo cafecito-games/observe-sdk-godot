@@ -163,11 +163,15 @@ EnvelopeAttemptResult run_envelope_attempts(const EnvelopeAttemptConfig &config,
 		}
 
 		// Retryable failure (network ambiguity, timeout, 408, 425, 429, 5xx).
-		// For crash recovery envelopes carrying a crashed session, if request bytes were already
-		// transmitted over the network (ambiguous/lost acknowledgement), strip the session item
-		// before any retry or preserved-spool relaunch so crashed sessions are never
-		// double-counted.
-		if (attempt_request.strip_session_on_ambiguous_retry && response.request_transmitted) {
+		// For crash recovery envelopes carrying a crashed session, strip the session item ONLY on
+		// ambiguous post-transmission failures (request bytes were sent on the wire, then the
+		// connection failed or timed out without receiving an HTTP status). Explicit HTTP
+		// rejections such as 429 or 503 mean the server did not ingest the envelope, so the
+		// crashed session must be retained.
+		const bool ambiguous_post_transmission = (response.status_code == 0) &&
+												 (response.network_error || response.timed_out) &&
+												 response.request_transmitted;
+		if (attempt_request.strip_session_on_ambiguous_retry && ambiguous_post_transmission) {
 			if (std::optional<std::vector<uint8_t>> stripped =
 					strip_session_items_from_envelope(request.body);
 				stripped.has_value()) {

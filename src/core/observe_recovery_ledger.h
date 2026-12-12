@@ -174,6 +174,11 @@ public:
 	[[nodiscard]] Status clear_committed_intent_for_retry(std::string_view recovery_id,
 														  std::string_view spool_filename = {});
 
+	/// Records durably that the crashed session for `recovery_id` was already transmitted on the
+	/// wire so future spool replays strip any remaining session item before sending.
+	[[nodiscard]] Status mark_session_transmitted(std::string_view recovery_id,
+												  std::string_view expected_project_identity = {});
+
 	/// Legacy single-step preparation helper retained for standalone fixtures: re-validates the
 	/// staged artifact, enforces project identity, never invents an absent session, and transitions
 	/// the entry to `Accepted`. Production runtime code uses `begin_delivery_intent` +

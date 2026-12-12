@@ -176,6 +176,33 @@ func kscrashLiveInstallUnwindAndTranslation() throws {
 
     let latest = try #require(pending.last)
     verifyLiveEvidence(latest.evidence, expectedMetadata: frozen)
+
+    bridge.detach()
+    #expect(!bridge.installState.isInstalled)
+
+    let incompatibleConfig = ObserveKSCrashConfiguration(
+        installPath: tempDir.path,
+        nativeCrashCaptureEnabled: true,
+        appHangTrackingEnabled: false,
+        appHangTimeoutMilliseconds: 4_000,
+        suppressUnderDebugger: false
+    )
+    #expect(throws: ObserveKSCrashBridgeError.self) {
+        _ = try bridge.install(
+            configuration: incompatibleConfig,
+            frozenMetadata: frozen,
+            isDebuggerAttached: false
+        )
+    }
+    #expect(!bridge.installState.isInstalled)
+
+    let reattachedState = try bridge.install(
+        configuration: config,
+        frozenMetadata: frozen,
+        isDebuggerAttached: false
+    )
+    #expect(reattachedState.isInstalled)
+    #expect(reattachedState.watchdogEnabled)
 }
 
 private let sampleMachCrashTemplate = """

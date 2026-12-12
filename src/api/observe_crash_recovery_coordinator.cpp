@@ -247,6 +247,7 @@ void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig
 		}
 		startup_recovery_active_ = false;
 		startup_recovery_done_ = true;
+		cleaned_source_tokens_.clear();
 	}
 	if (stale_worker.joinable()) {
 		stale_worker.join();
@@ -269,6 +270,7 @@ void CrashRecoveryCoordinator::clear_runtime_context() {
 		quarantine_directory_.clear();
 		startup_recovery_active_ = false;
 		startup_recovery_done_ = true;
+		cleaned_source_tokens_.clear();
 	}
 	startup_recovery_cv_.notify_all();
 }
@@ -494,7 +496,8 @@ transport::RecoveryLifecycleDecision CrashRecoveryCoordinator::handle_recovery_l
 		std::lock_guard<std::mutex> ledger_lock(ledger_mutex_);
 		if (!ensure_ledger_initialized_locked(recovery_root, hooks_copy.ledger_hooks)) {
 			if (event.kind == transport::RecoveryDeliveryEventKind::BeforeSendRecovered ||
-				event.kind == transport::RecoveryDeliveryEventKind::Acknowledged) {
+				event.kind == transport::RecoveryDeliveryEventKind::Acknowledged ||
+				event.kind == transport::RecoveryDeliveryEventKind::SessionTransmitted) {
 				diagnostic_to_emit = {
 					core::SeverityLevel::Error,
 					"Recovery ledger unavailable; preserving spooled crash recovery envelope '" +
@@ -508,7 +511,14 @@ transport::RecoveryLifecycleDecision CrashRecoveryCoordinator::handle_recovery_l
 					event.recovery_id, project_identity, event.spool_filename, event.event_id,
 					event.includes_crashed_session);
 				if (reconcile_status.ok()) {
-					decision = transport::RecoveryLifecycleDecision::Continue;
+					const auto entry = ledger_->find_entry(event.recovery_id);
+					if (event.includes_crashed_session && entry.has_value() &&
+						entry->active_intent.has_value() &&
+						entry->active_intent->session_transmitted) {
+						decision = transport::RecoveryLifecycleDecision::ProceedStripSession;
+					} else {
+						decision = transport::RecoveryLifecycleDecision::Continue;
+					}
 				} else if (reconcile_status.code == core::ErrorCode::FilteredOut) {
 					if (const auto entry = ledger_->find_entry(event.recovery_id);
 						entry.has_value() &&
@@ -555,6 +565,20 @@ transport::RecoveryLifecycleDecision CrashRecoveryCoordinator::handle_recovery_l
 				}
 				break;
 			}
+			case transport::RecoveryDeliveryEventKind::SessionTransmitted: {
+				const core::Status tx_status =
+					ledger_->mark_session_transmitted(event.recovery_id, project_identity);
+				if (!tx_status.ok()) {
+					diagnostic_to_emit.emplace(
+						core::SeverityLevel::Error,
+						"Failed to record transmitted crashed session state for '" +
+							event.recovery_id + "': " + tx_status.message);
+					decision = transport::RecoveryLifecycleDecision::DeferPreserveSpool;
+				} else {
+					decision = transport::RecoveryLifecycleDecision::Continue;
+				}
+				break;
+			}
 			case transport::RecoveryDeliveryEventKind::Failed: {
 				if (!event.committed_on_disk) {
 					(void)ledger_->abort_uncommitted_intent(event.recovery_id);
@@ -575,20 +599,8 @@ transport::RecoveryLifecycleDecision CrashRecoveryCoordinator::handle_recovery_l
 	}
 
 	if (!cleanup_source_token.empty() && hooks_copy.cleanup_source_artifact) {
-		try {
-			const core::Status cleanup_status =
-				hooks_copy.cleanup_source_artifact(raw_crash_directory, cleanup_source_token);
-			if (!cleanup_status.ok()) {
-				emit_diagnostic(core::SeverityLevel::Warning,
-								"Acknowledged crash recovery '" + event.recovery_id +
-									"' persisted, but source artifact cleanup failed: " +
-									cleanup_status.message);
-			}
-		} catch (...) {
-			emit_diagnostic(core::SeverityLevel::Warning,
-							"Acknowledged crash recovery '" + event.recovery_id +
-								"' persisted, but source artifact cleanup threw an exception");
-		}
+		cleanup_source_token_once(raw_crash_directory, hooks_copy.cleanup_source_artifact,
+								  cleanup_source_token, event.recovery_id);
 	}
 
 	if (diagnostic_to_emit.has_value()) {
@@ -684,6 +696,7 @@ void CrashRecoveryCoordinator::finalize_shutdown() {
 		context_active_ = false;
 		active_generation_ = 0U;
 		active_sink_.reset();
+		cleaned_source_tokens_.clear();
 	}
 	{
 		std::lock_guard<std::mutex> ledger_lock(ledger_mutex_);
@@ -732,6 +745,45 @@ bool CrashRecoveryCoordinator::ensure_ledger_initialized_locked(
 	ledger_ = std::move(candidate);
 	ledger_root_ = recovery_root;
 	return true;
+}
+
+void CrashRecoveryCoordinator::cleanup_source_token_once(
+	const std::filesystem::path &raw_crash_directory,
+	const std::function<core::Status(const std::filesystem::path &, std::string_view)> &cleanup_fn,
+	const std::string &token, std::string_view recovery_id) {
+	if (token.empty() || !cleanup_fn) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(state_mutex_);
+		if (!cleaned_source_tokens_.insert(token).second) {
+			return;
+		}
+	}
+
+	bool succeeded = false;
+	try {
+		const core::Status cleanup_status = cleanup_fn(raw_crash_directory, token);
+		if (cleanup_status.ok()) {
+			succeeded = true;
+		} else if (!recovery_id.empty()) {
+			emit_diagnostic(
+				core::SeverityLevel::Warning,
+				"Acknowledged crash recovery '" + std::string(recovery_id) +
+					"' persisted, but source artifact cleanup failed: " + cleanup_status.message);
+		}
+	} catch (...) {
+		if (!recovery_id.empty()) {
+			emit_diagnostic(core::SeverityLevel::Warning,
+							"Acknowledged crash recovery '" + std::string(recovery_id) +
+								"' persisted, but source artifact cleanup threw an exception");
+		}
+	}
+
+	if (!succeeded) {
+		std::lock_guard<std::mutex> lock(state_mutex_);
+		cleaned_source_tokens_.erase(token);
+	}
 }
 
 void CrashRecoveryCoordinator::finish_startup_recovery(uint64_t generation) {
@@ -921,15 +973,9 @@ void CrashRecoveryCoordinator::run_startup_recovery_worker(RuntimeSnapshot snaps
 
 	// Retry idempotent source cleanup for already-acknowledged artifacts outside ledger_mutex_.
 	if (snapshot.hooks.cleanup_source_artifact) {
-		std::unordered_set<std::string> deduplicated_tokens;
 		for (const std::string &token : cleanup_tokens) {
-			if (!token.empty() && deduplicated_tokens.insert(token).second) {
-				try {
-					(void)snapshot.hooks.cleanup_source_artifact(snapshot.raw_crash_directory,
-																 token);
-				} catch (...) {
-				}
-			}
+			cleanup_source_token_once(snapshot.raw_crash_directory,
+									  snapshot.hooks.cleanup_source_artifact, token, {});
 		}
 	}
 

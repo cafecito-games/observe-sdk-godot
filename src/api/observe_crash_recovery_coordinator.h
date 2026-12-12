@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace observe::api {
@@ -167,6 +168,10 @@ private:
 											const std::string &artifact_path);
 	void emit_diagnostic(core::SeverityLevel level, std::string message) const;
 	void finish_startup_recovery(uint64_t generation);
+	void cleanup_source_token_once(const std::filesystem::path &raw_crash_directory,
+								   const std::function<core::Status(const std::filesystem::path &,
+																	std::string_view)> &cleanup_fn,
+								   const std::string &token, std::string_view recovery_id);
 
 	DiagnosticCallback diagnostic_callback_;
 
@@ -191,6 +196,7 @@ private:
 	bool startup_recovery_active_ = false;
 	bool startup_recovery_done_ = true;
 	std::vector<std::function<void()>> startup_recovery_waiters_;
+	std::unordered_set<std::string> cleaned_source_tokens_;
 	std::thread recovery_worker_;
 
 	mutable std::mutex ledger_mutex_;
