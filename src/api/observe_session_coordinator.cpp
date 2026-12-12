@@ -75,27 +75,23 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 	}
 
 	// If a same-thread reentrant callback inside end_session() started another session,
-	// end it cleanly before installing the new active session (bounded to avoid infinite
-	// recursion).
+	// end it cleanly before installing the new active session; fail closed if the reentrancy
+	// bound is exceeded rather than overwriting an active session without a terminal record.
+	bool installed = false;
 	for (std::size_t attempt = 0U; attempt < 8U; ++attempt) {
-		bool has_active = false;
 		{
 			std::lock_guard<std::mutex> lock(session_mutex_);
 			if (!active_session_.has_value()) {
 				active_session_ = session;
+				installed = true;
 				break;
 			}
-			has_active = true;
 		}
-		if (has_active) {
-			(void)end_session(true, enqueue_session);
-		}
+		(void)end_session(true, enqueue_session);
 	}
-	{
-		std::lock_guard<std::mutex> lock(session_mutex_);
-		if (!active_session_.has_value() || active_session_->session_id != session.session_id) {
-			active_session_ = session;
-		}
+	if (!installed) {
+		return core::Status::failure(core::ErrorCode::InternalError,
+									 "Session start reentrancy limit exceeded.");
 	}
 
 	if (!enqueue_session) {
