@@ -433,6 +433,9 @@ while (
 ):
     time.sleep(0.1)
     stats = fetch_json("/v1/stats")
+assert stats.get("ingest_queued_bytes", 0) == 0 and stats.get("ingest_inflight_bytes", 0) == 0, (
+    f"observe-server ingest queue did not drain before timeout: {stats}"
+)
 assert stats["envelopes_rejected"] == 0, stats
 assert stats["unknown_items"] == 0, stats
 assert stats["events_ingested"] >= 1, stats
