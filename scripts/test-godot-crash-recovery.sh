@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Production-path GDExtension native crash capture and acknowledged next-launch
-# recovery conformance test against a live pinned Observe v0.13.0 server.
+# recovery conformance test against a live pinned Observe server.
 #
 # Uses a test-only native GDExtension fixture (never part of addons/observe or
 # ObserveSDK) with split debug symbols extracted and uploaded to Observe, then
@@ -28,7 +28,7 @@ usage() {
 Usage: scripts/test-godot-crash-recovery.sh [--godot <path>] [--binary <path>]
 
 Runs the production-path Godot GDExtension crash capture and next-launch
-recovery test against a live pinned Observe v0.13.0 server.
+recovery test against a live pinned Observe server.
 
 Options:
   --godot <path>   Path to the Godot editor binary (or set GODOT_BIN)
@@ -493,7 +493,7 @@ PY
 )"
 echo "[symbols] test-only fixture debug_id=${FIXTURE_DEBUG_ID}"
 
-# 2. Start live pinned Observe v0.13.0 server + controllable HTTP proxy.
+# 2. Start live pinned Observe server + controllable HTTP proxy.
 INGEST_PORT="$(pick_free_port)"
 QUERY_PORT="$(pick_free_port)"
 PROXY_PORT="$(pick_free_port)"
@@ -526,7 +526,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting Observe v0.13.0 on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
+echo "[server] starting pinned Observe server on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
 OBSERVE_GODOT_CRASH_QUERY_TOKEN="${QUERY_TOKEN}" \
 OBSERVE_GODOT_CRASH_PROJECT_KEY="${PROJECT_KEY}" \
     "${OBSERVE_SERVER}" serve --config "${CONFIG_FILE}" >"${SERVER_LOG}" 2>&1 &
@@ -954,9 +954,9 @@ PY
 )"
 
 # ==============================================================================
-# Live Observe v0.13.0 Query API Verification
+# Live Observe Query API Verification
 # ==============================================================================
-echo "[verify] querying live Observe v0.13.0 Query API for symbolication, DIFs, attachments, and sessions"
+echo "[verify] querying live Observe Query API for symbolication, DIFs, attachments, and sessions"
 python3 - \
     "${QUERY_PORT}" \
     "${QUERY_TOKEN}" \
@@ -1100,7 +1100,7 @@ assert len(nosession_sessions) == 0, (
 )
 
 print(
-    "[ok] Production-path GDExtension crash recovery verified against live Observe v0.13.0: "
+    "[ok] Production-path GDExtension crash recovery verified against live Observe: "
     f"tracked_event={tracked_event_id} (crashed_sessions=1), "
     f"nosession_event={nosession_event_id} (sessions=0), "
     f"debug_id={fixture_debug_id}"

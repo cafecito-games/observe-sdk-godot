@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# Runs a live Observe v0.13.0 + headless Godot attachments and feedback UI
+# Runs a live Observe + headless Godot attachments and feedback UI
 # conformance test:
 #   - arbitrary binary bytes and contained disk file attachments (exact SHA-256)
 #   - automatic view-hierarchy.json scene-tree snapshot and scrubbed godot.log
@@ -27,7 +27,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-godot-attachments.sh [--godot <path>] [--binary <path>]
 
-Starts a live pinned Observe v0.13.0 server on ephemeral loopback ports, runs
+Starts a live pinned Observe server on ephemeral loopback ports, runs
 the headless Godot attachments and feedback UI conformance fixture, and verifies
 all stored attachments and feedback via the public Observe Query API.
 
@@ -313,7 +313,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting live Observe v0.13.0 on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
+echo "[server] starting live pinned Observe server on ingest=127.0.0.1:${ingest_port} query=127.0.0.1:${query_port}"
 OBSERVE_ATTACHMENTS_QUERY_TOKEN="${query_token}" \
 OBSERVE_ATTACHMENTS_PROJECT_KEY="${project_key}" \
 "${observe_server}" serve --config "${config_file}" >"${server_log}" 2>&1 &
@@ -527,5 +527,5 @@ assert stats["events_ingested"] >= 1, stats
 assert stats["attachments_stored"] >= 4, stats
 assert stats["feedback_ingested"] >= 1, stats
 
-print("[ok] Live Observe v0.13.0 verified exact attachments (SHA-256, headers, view-hierarchy, scrubbed log) and feedback association.")
+print("[ok] Live Observe verified exact attachments (SHA-256, headers, view-hierarchy, scrubbed log) and feedback association.")
 PY

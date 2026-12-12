@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# Runs a live Observe v0.13.0 black-box verification of the Godot Logger
+# Runs a live Observe black-box verification of the Godot Logger
 # integration: starts observe-server on ephemeral loopback ports, runs headless
 # Godot triggering push_warning, push_error, a GDScript runtime error,
 # reentrancy/SDK-tag probes, and an error storm, then verifies every stored
@@ -25,7 +25,7 @@ usage() {
     cat <<'EOF'
 Usage: scripts/test-godot-logger.sh [--godot <path>] [--binary <path>]
 
-Starts a pinned Observe v0.13.0 server on ephemeral loopback ports, runs the
+Starts a pinned Observe server on ephemeral loopback ports, runs the
 headless Godot logger conformance fixture against it, and verifies stored
 events, frames, source context, logs, sessions, and throttle counts through
 the public Observe Query API.
@@ -289,7 +289,7 @@ projects:
     strip_ip: true
 EOF
 
-echo "[server] starting Observe v0.13.0 on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
+echo "[server] starting pinned Observe server on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
 OBSERVE_LOGGER_QUERY_TOKEN="${QUERY_TOKEN}" \
 OBSERVE_LOGGER_PROJECT_KEY="${PROJECT_KEY}" \
 "${OBSERVE_SERVER}" serve --config "${CONFIG_FILE}" >"${SERVER_LOG}" 2>&1 &
@@ -373,7 +373,7 @@ if [[ ! -s "${RESULTS_FILE}" ]]; then
     exit 1
 fi
 
-echo "[verify] querying live Observe v0.13.0 Query API"
+echo "[verify] querying live Observe Query API"
 python3 - "${QUERY_PORT}" "${QUERY_TOKEN}" "${PROJECT_SLUG}" "${RESULTS_FILE}" <<'PY'
 import json
 import sys
@@ -512,7 +512,7 @@ sess = matching_sessions[0]
 assert sess["errored"] >= 1, sess
 
 print(
-    "[ok] Live Observe v0.13.0 logger conformance passed: "
+    "[ok] Live Observe logger conformance passed: "
     f"events={stats['events_ingested']}, logs={stats['logs_ingested']}, "
     f"throttled_drops={results['throttled_drop_count']}, "
     f"sessions_errored={sess['errored']}"
