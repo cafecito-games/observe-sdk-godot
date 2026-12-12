@@ -107,6 +107,9 @@ struct DeliveryEngineHooks {
 	std::function<void(const SpoolEntry &entry)> after_spool_persist_hook;
 	// Invoked right after HTTP acknowledgement and before atomic spool removal.
 	std::function<void(const SpoolEntry &entry)> before_spool_remove_hook;
+	// Optional synchronization hook invoked right after a live leaf completion is published
+	// outside engine locks and before process_batch() returns to worker_main().
+	std::function<void()> after_live_leaf_publish_hook;
 	// Base and maximum exponential backoff delays in milliseconds when no header delay applies.
 	double base_backoff_ms = 500.0;
 	double max_backoff_ms = 60000.0;
@@ -243,9 +246,7 @@ private:
 		uint64_t completed_max_sequence = 0U;
 		std::size_t released_in_flight_count = 0U;
 		bool cancelled = false;
-		bool evicted_telemetry = false;
 		std::vector<FailureRange> failed_ranges;
-		core::Status persistence_failure_status;
 	};
 
 	struct PersistEnvelopeOutcome {
@@ -331,7 +332,8 @@ private:
 	void publish_live_leaf_completion(std::size_t leaf_record_count,
 									  uint64_t completed_max_sequence,
 									  const std::optional<FailureRange> &failure_range,
-									  BatchProcessResult &result);
+									  const core::Status &persistence_failure_status,
+									  bool evicted_telemetry, BatchProcessResult &result);
 	void process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
 					   BatchProcessResult &result);
 	[[nodiscard]] PersistEnvelopeOutcome

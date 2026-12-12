@@ -1354,6 +1354,8 @@ DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
 void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 												  uint64_t completed_max_sequence,
 												  const std::optional<FailureRange> &failure_range,
+												  const core::Status &persistence_failure_status,
+												  bool evicted_telemetry,
 												  BatchProcessResult &result) {
 	std::vector<CompletedAsyncFlush> completed_async_flushes;
 	{
@@ -1372,16 +1374,14 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 			flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
 		}
 		if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
-			if (!result.persistence_failure_status.ok()) {
-				shutdown_status_ = result.persistence_failure_status;
-			} else if (result.evicted_telemetry) {
+			if (!persistence_failure_status.ok()) {
+				shutdown_status_ = persistence_failure_status;
+			} else if (evicted_telemetry) {
 				shutdown_status_ = core::Status::failure(
 					core::ErrorCode::SizeLimitExceeded,
 					"Spool capacity exceeded during shutdown; older telemetry evicted");
 			}
 		}
-		result.persistence_failure_status = core::Status::success();
-		result.evicted_telemetry = false;
 		if (!stats_.has_pending_discards()) {
 			flush_client_report_requested_ = false;
 		}
@@ -1389,6 +1389,9 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 		completion_cv_.notify_all();
 	}
 	invoke_async_flush_callbacks(completed_async_flushes);
+	if (hooks_.after_live_leaf_publish_hook) {
+		hooks_.after_live_leaf_publish_hook();
+	}
 }
 
 void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
@@ -1496,9 +1499,6 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.count = record_count,
 		};
 		result.failed_ranges.push_back(failure_range);
-		if (result.persistence_failure_status.ok()) {
-			result.persistence_failure_status = encode_status;
-		}
 		const core::DiscardReason reason = encode_status.code == core::ErrorCode::SizeLimitExceeded
 											   ? core::DiscardReason::SizeLimit
 											   : core::DiscardReason::InvalidRecord;
@@ -1537,7 +1537,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		if (completed_seq > 0U) {
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
-		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range, result);
+		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range,
+									 encode_status, /*evicted_telemetry=*/false, result);
 		return;
 	}
 
@@ -1550,9 +1551,6 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 	const PersistEnvelopeOutcome persist_outcome =
 		persist_encoded_envelope(encoded.priority, encoded.envelope_event_id, encoded.bytes,
 								 categories, /*is_client_report=*/false);
-	if (persist_outcome.evicted_telemetry) {
-		result.evicted_telemetry = true;
-	}
 	if (!persist_outcome.status.ok()) {
 		if (attached_report.has_value() && !persist_outcome.committed_on_disk) {
 			stats_.restore_discards(*attached_report);
@@ -1587,9 +1585,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 					   ? "spool sync failed after file commit; preserving committed spool file: " +
 							 persist_outcome.status.message
 					   : "spool persist failed: " + persist_outcome.status.message);
-		if (result.persistence_failure_status.ok()) {
-			result.persistence_failure_status = core::Status::failure(failure_code, detail);
-		}
+		const core::Status failure_status = core::Status::failure(failure_code, detail);
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::PermanentFailure,
 			.error_code = failure_code,
@@ -1620,8 +1616,18 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		if (completed_seq > 0U) {
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
-		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range, result);
+		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range,
+									 failure_status, persist_outcome.evicted_telemetry, result);
 		return;
+	}
+
+	if (persist_outcome.evicted_telemetry) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
+			shutdown_status_ = core::Status::failure(
+				core::ErrorCode::SizeLimitExceeded,
+				"Spool capacity exceeded during shutdown; older telemetry evicted");
+		}
 	}
 
 	if (hooks_.after_spool_persist_hook) {
@@ -1649,7 +1655,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		result.failed_ranges.push_back(*failure_range);
 	}
 	result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
-	publish_live_leaf_completion(batch_items.size(), batch_max_seq, failure_range, result);
+	publish_live_leaf_completion(batch_items.size(), batch_max_seq, failure_range,
+								 core::Status::success(), /*evicted_telemetry=*/false, result);
 }
 
 DeliveryEngine::RecoveredProcessResult
@@ -1905,15 +1912,6 @@ void DeliveryEngine::worker_main() {
 			in_flight_record_count_ = in_flight_record_count_ >= remaining_in_flight
 										  ? in_flight_record_count_ - remaining_in_flight
 										  : 0U;
-			if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
-				if (!batch_result.persistence_failure_status.ok()) {
-					shutdown_status_ = batch_result.persistence_failure_status;
-				} else if (batch_result.evicted_telemetry) {
-					shutdown_status_ = core::Status::failure(
-						core::ErrorCode::SizeLimitExceeded,
-						"Spool capacity exceeded during shutdown; older telemetry evicted");
-				}
-			}
 			if (!stats_.has_pending_discards()) {
 				flush_client_report_requested_ = false;
 			}
