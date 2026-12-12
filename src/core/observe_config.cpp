@@ -15,12 +15,6 @@ namespace observe::core {
 
 namespace {
 
-constexpr std::array<std::string_view, 10> kSupportedEnvVars = {
-	"OBSERVE_ENDPOINT",	 "OBSERVE_PROJECT_ID",	"OBSERVE_PROJECT_KEY", "OBSERVE_SERVICE",
-	"OBSERVE_SERVER_ID", "OBSERVE_ENVIRONMENT", "OBSERVE_RELEASE",	   "OBSERVE_DISTRIBUTION",
-	"OBSERVE_ENABLED",	 "OBSERVE_DEBUG",
-};
-
 constexpr std::size_t kMaxQueueCapacityLimit = std::size_t{1024} * 1024U;
 constexpr uint32_t kMaxFlushIntervalMs = 3600000U;
 constexpr uint32_t kMaxAttemptTimeoutMs = 3600000U;
@@ -223,15 +217,35 @@ void apply_if_present(T &destination, const std::optional<T> &override_value) {
 	}
 }
 
+std::optional<std::string> find_non_empty_env(const EnvironmentMap &env_map, const char *key) {
+	const auto it = env_map.find(key);
+	if (it == env_map.end() || it->second.empty()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
+template <schema::OptionValueKind Kind>
+auto parse_env_override_value(const EnvironmentMap &env_map, const char *key) {
+	if constexpr (Kind == schema::OptionValueKind::String) {
+		return find_non_empty_env(env_map, key);
+	} else if constexpr (Kind == schema::OptionValueKind::Bool) {
+		if (const auto raw = find_non_empty_env(env_map, key); raw.has_value()) {
+			return parse_env_bool(*raw);
+		}
+		return std::optional<bool>{};
+	}
+}
+
 } // namespace
 
 std::span<const std::string_view> supported_environment_variables() noexcept {
-	return kSupportedEnvVars;
+	return schema::kSupportedEnvVars;
 }
 
 EnvironmentMap read_process_environment() {
 	EnvironmentMap result;
-	for (const std::string_view key : kSupportedEnvVars) {
+	for (const std::string_view key : schema::kSupportedEnvVars) {
 		const std::string key_string(key);
 		if (const char *raw_value = std::getenv(key_string.c_str()); raw_value != nullptr) {
 			result.emplace(key_string, std::string(raw_value));
@@ -243,112 +257,24 @@ EnvironmentMap read_process_environment() {
 ObserveConfigOverrides parse_environment_overrides(const EnvironmentMap &env_map) {
 	ObserveConfigOverrides overrides;
 
-	const auto find_non_empty = [&env_map](const char *key) -> std::optional<std::string> {
-		const auto it = env_map.find(key);
-		if (it == env_map.end() || it->second.empty()) {
-			return std::nullopt;
-		}
-		return it->second;
-	};
+#define OBSERVE_PARSE_ENV_OPTION(env_var, id, config_member, override_member, kind)                \
+	overrides.override_member =                                                                    \
+		parse_env_override_value<schema::OptionValueKind::kind>(env_map, env_var);
 
-	overrides.endpoint = find_non_empty("OBSERVE_ENDPOINT");
-	overrides.project_id = find_non_empty("OBSERVE_PROJECT_ID");
-	overrides.project_key = find_non_empty("OBSERVE_PROJECT_KEY");
-	overrides.service = find_non_empty("OBSERVE_SERVICE");
-	overrides.server_id = find_non_empty("OBSERVE_SERVER_ID");
-	overrides.environment = find_non_empty("OBSERVE_ENVIRONMENT");
-	overrides.release = find_non_empty("OBSERVE_RELEASE");
-	overrides.distribution = find_non_empty("OBSERVE_DISTRIBUTION");
+	OBSERVE_FOR_EACH_ENV_OPTION(OBSERVE_PARSE_ENV_OPTION)
 
-	if (const auto enabled_raw = find_non_empty("OBSERVE_ENABLED"); enabled_raw.has_value()) {
-		overrides.enabled = parse_env_bool(*enabled_raw);
-	}
-	if (const auto debug_raw = find_non_empty("OBSERVE_DEBUG"); debug_raw.has_value()) {
-		overrides.debug = parse_env_bool(*debug_raw);
-	}
+#undef OBSERVE_PARSE_ENV_OPTION
 
 	return overrides;
 }
 
 void apply_config_overrides(ObserveConfig &target, const ObserveConfigOverrides &overrides) {
-	apply_if_present(target.enabled, overrides.enabled);
-	apply_if_present(target.endpoint, overrides.endpoint);
-	apply_if_present(target.project_id, overrides.project_id);
-	apply_if_present(target.project_key, overrides.project_key);
-	apply_if_present(target.debug, overrides.debug);
-	apply_if_present(target.init_in_editor, overrides.init_in_editor);
-	apply_if_present(target.common.service, overrides.service);
-	apply_if_present(target.common.server_id, overrides.server_id);
-	apply_if_present(target.common.environment, overrides.environment);
-	apply_if_present(target.common.release, overrides.release);
-	apply_if_present(target.common.distribution, overrides.distribution);
+#define OBSERVE_APPLY_CONFIG_OPTION(id, config_member, override_member, kind, default_const)       \
+	apply_if_present(target.config_member, overrides.override_member);
 
-	apply_if_present(target.max_queue_capacity, overrides.max_queue_capacity);
-	apply_if_present(target.batch_size, overrides.batch_size);
-	apply_if_present(target.flush_interval_ms, overrides.flush_interval_ms);
-	apply_if_present(target.attempt_timeout_ms, overrides.attempt_timeout_ms);
-	apply_if_present(target.max_attempts, overrides.max_attempts);
-	apply_if_present(target.max_spool_bytes, overrides.max_spool_bytes);
-	apply_if_present(target.max_envelope_bytes, overrides.max_envelope_bytes);
-	apply_if_present(target.max_attachment_bytes, overrides.max_attachment_bytes);
-	apply_if_present(target.max_error_response_bytes, overrides.max_error_response_bytes);
-	apply_if_present(target.max_breadcrumbs, overrides.max_breadcrumbs);
-	apply_if_present(target.spool_directory, overrides.spool_directory);
+	OBSERVE_FOR_EACH_CONFIG_OPTION(OBSERVE_APPLY_CONFIG_OPTION)
 
-	apply_if_present(target.error_sample_rate, overrides.error_sample_rate);
-	apply_if_present(target.trace_sample_rate, overrides.trace_sample_rate);
-	apply_if_present(target.trace_propagation_targets, overrides.trace_propagation_targets);
-	apply_if_present(target.trace_lifecycle_spans, overrides.trace_lifecycle_spans);
-
-	apply_if_present(target.auto_session_tracking, overrides.auto_session_tracking);
-	apply_if_present(target.session_background_timeout_ms, overrides.session_background_timeout_ms);
-
-	apply_if_present(target.logger_enabled, overrides.logger_enabled);
-	apply_if_present(target.logger_event_mask, overrides.logger_event_mask);
-	apply_if_present(target.logger_log_mask, overrides.logger_log_mask);
-	apply_if_present(target.logger_breadcrumb_mask, overrides.logger_breadcrumb_mask);
-	apply_if_present(target.logger_include_source_context, overrides.logger_include_source_context);
-	apply_if_present(target.logger_include_local_variables,
-					 overrides.logger_include_local_variables);
-	apply_if_present(target.logger_events_per_frame, overrides.logger_events_per_frame);
-	apply_if_present(target.logger_repeated_error_window_ms,
-					 overrides.logger_repeated_error_window_ms);
-	apply_if_present(target.logger_throttle_events, overrides.logger_throttle_events);
-	apply_if_present(target.logger_throttle_window_ms, overrides.logger_throttle_window_ms);
-
-	apply_if_present(target.send_default_pii, overrides.send_default_pii);
-	apply_if_present(target.attach_log, overrides.attach_log);
-	apply_if_present(target.attach_screenshot, overrides.attach_screenshot);
-	apply_if_present(target.screenshot_level, overrides.screenshot_level);
-	apply_if_present(target.attach_scene_tree, overrides.attach_scene_tree);
-	apply_if_present(target.max_scene_tree_nodes, overrides.max_scene_tree_nodes);
-	apply_if_present(target.max_scene_tree_depth, overrides.max_scene_tree_depth);
-	apply_if_present(target.allowed_attachment_roots, overrides.allowed_attachment_roots);
-
-	apply_if_present(target.auto_metrics_frame_enabled, overrides.auto_metrics_frame_enabled);
-	apply_if_present(target.auto_metrics_frame_interval_seconds,
-					 overrides.auto_metrics_frame_interval_seconds);
-	apply_if_present(target.auto_metrics_rendering_enabled,
-					 overrides.auto_metrics_rendering_enabled);
-	apply_if_present(target.auto_metrics_rendering_interval_seconds,
-					 overrides.auto_metrics_rendering_interval_seconds);
-	apply_if_present(target.auto_metrics_memory_enabled, overrides.auto_metrics_memory_enabled);
-	apply_if_present(target.auto_metrics_memory_interval_seconds,
-					 overrides.auto_metrics_memory_interval_seconds);
-	apply_if_present(target.auto_metrics_network_enabled, overrides.auto_metrics_network_enabled);
-	apply_if_present(target.auto_metrics_network_interval_seconds,
-					 overrides.auto_metrics_network_interval_seconds);
-
-	apply_if_present(target.native_crash_capture_enabled, overrides.native_crash_capture_enabled);
-	apply_if_present(target.crash_capture_in_editor, overrides.crash_capture_in_editor);
-	apply_if_present(target.apple_app_hang_tracking_enabled,
-					 overrides.apple_app_hang_tracking_enabled);
-	apply_if_present(target.apple_app_hang_timeout_ms, overrides.apple_app_hang_timeout_ms);
-	apply_if_present(target.apple_metrickit_enabled, overrides.apple_metrickit_enabled);
-	apply_if_present(target.android_anr_detection_enabled, overrides.android_anr_detection_enabled);
-	apply_if_present(target.android_anr_timeout_ms, overrides.android_anr_timeout_ms);
-	apply_if_present(target.android_attach_anr_thread_dump,
-					 overrides.android_attach_anr_thread_dump);
+#undef OBSERVE_APPLY_CONFIG_OPTION
 }
 
 ObserveConfig resolve_config(const ObserveConfig &defaults,

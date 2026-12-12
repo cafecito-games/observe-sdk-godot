@@ -19,8 +19,9 @@ void register_observe_project_settings();
 /// Returns true if `observe/config/auto_init` is enabled in Project Settings (defaults to true).
 [[nodiscard]] bool is_auto_init_enabled();
 
-/// Returns true if `observe/config/endpoint`, `observe/config/project_id`, or `OBSERVE_ENDPOINT`
-/// indicates an auto-init configuration is present.
+/// Returns true if `observe/config/auto_init` is enabled and resolving Project Settings with
+/// allowlisted environment variables yields `enabled == true` with non-empty `endpoint`,
+/// `project_id`, and `project_key`.
 [[nodiscard]] bool should_attempt_auto_init();
 
 } // namespace observe::api

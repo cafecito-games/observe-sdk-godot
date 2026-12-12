@@ -49,6 +49,7 @@ PUBLIC_DIRS=(
 
 MANIFEST_FILES=(
     "scripts/deps-manifest.json"
+    "scripts/options-schema.json"
     "apple/Package.swift"
     "apple/Package.resolved"
     "android/build.gradle"

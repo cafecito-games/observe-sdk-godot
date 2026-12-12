@@ -10,9 +10,6 @@ extends EditorPlugin
 ## Inspector property hints when the plugin enters the editor scene tree,
 ## preserving any values already configured by the project.
 
-const _LOGGER_MASK_HINT := "Error:1,Warning:2,Script:4,Shader:8,Message:128"
-const _LEVEL_HINT := "Trace:0,Debug:1,Info:2,Warning:3,Error:4,Fatal:5"
-
 var _registered_keys: PackedStringArray = PackedStringArray()
 
 
@@ -46,6 +43,7 @@ func _define_setting(
 func _register_project_settings() -> void:
 	_registered_keys.clear()
 
+	# BEGIN GENERATED: options-schema
 	# Core identity and lifecycle
 	_define_setting("observe/config/enabled", true, TYPE_BOOL)
 	_define_setting("observe/config/auto_init", true, TYPE_BOOL)
@@ -87,9 +85,9 @@ func _register_project_settings() -> void:
 
 	# Logger integration
 	_define_setting("observe/logger/enabled", true, TYPE_BOOL)
-	_define_setting("observe/logger/event_mask", 1 | 4 | 8, TYPE_INT, PROPERTY_HINT_FLAGS, _LOGGER_MASK_HINT)
-	_define_setting("observe/logger/log_mask", 2, TYPE_INT, PROPERTY_HINT_FLAGS, _LOGGER_MASK_HINT)
-	_define_setting("observe/logger/breadcrumb_mask", 1 | 2 | 4 | 8, TYPE_INT, PROPERTY_HINT_FLAGS, _LOGGER_MASK_HINT)
+	_define_setting("observe/logger/event_mask", 13, TYPE_INT, PROPERTY_HINT_FLAGS, "Error:1,Warning:2,Script:4,Shader:8,Message:128")
+	_define_setting("observe/logger/log_mask", 2, TYPE_INT, PROPERTY_HINT_FLAGS, "Error:1,Warning:2,Script:4,Shader:8,Message:128")
+	_define_setting("observe/logger/breadcrumb_mask", 15, TYPE_INT, PROPERTY_HINT_FLAGS, "Error:1,Warning:2,Script:4,Shader:8,Message:128")
 	_define_setting("observe/logger/include_source_context", true, TYPE_BOOL)
 	_define_setting("observe/logger/include_local_variables", false, TYPE_BOOL)
 	_define_setting("observe/logger/events_per_frame", 5, TYPE_INT, PROPERTY_HINT_RANGE, "1,10000,1")
@@ -101,7 +99,7 @@ func _register_project_settings() -> void:
 	_define_setting("observe/privacy/send_default_pii", false, TYPE_BOOL)
 	_define_setting("observe/attachments/attach_log", true, TYPE_BOOL)
 	_define_setting("observe/attachments/attach_screenshot", false, TYPE_BOOL)
-	_define_setting("observe/attachments/screenshot_level", 5, TYPE_INT, PROPERTY_HINT_ENUM, _LEVEL_HINT)
+	_define_setting("observe/attachments/screenshot_level", 5, TYPE_INT, PROPERTY_HINT_ENUM, "Trace:0,Debug:1,Info:2,Warning:3,Error:4,Fatal:5")
 	_define_setting("observe/attachments/attach_scene_tree", false, TYPE_BOOL)
 	_define_setting("observe/attachments/max_scene_tree_nodes", 2000, TYPE_INT, PROPERTY_HINT_RANGE, "1,100000,1")
 	_define_setting("observe/attachments/max_scene_tree_depth", 64, TYPE_INT, PROPERTY_HINT_RANGE, "1,512,1")
@@ -126,3 +124,4 @@ func _register_project_settings() -> void:
 	_define_setting("observe/platform/android_anr_detection_enabled", true, TYPE_BOOL)
 	_define_setting("observe/platform/android_anr_timeout_ms", 5000, TYPE_INT, PROPERTY_HINT_RANGE, "100,300000,100")
 	_define_setting("observe/platform/android_attach_anr_thread_dump", false, TYPE_BOOL)
+	# END GENERATED: options-schema

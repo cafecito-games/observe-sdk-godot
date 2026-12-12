@@ -190,14 +190,23 @@ ABIs and publish the full Android payload for package reproducibility. Native co
 isolated by pinned NDK fingerprint, ABI, variant, dependency pins, and relevant source inputs;
 restored SCons outputs are revalidated before the build and ELF inspection complete.
 
-## 5. Generated Godot XML documentation
+## 5. Option schema and generated Godot XML documentation
+
+Option metadata (defaults, `ObserveOptions` properties, `observe/*` Project Settings, inspector
+hints, and allowlisted `OBSERVE_*` environment variables) is authored once in
+`scripts/options-schema.json`. `scripts/sync-options-schema.py` validates the schema fail-closed,
+regenerates `src/core/observe_config_schema.gen.h` and the generated settings block in
+`addons/observe/scripts/observe_editor_plugin.gd`, and verifies `addons/observe/doc_classes/ObserveOptions.xml`
+without modifying handwritten XML prose.
 
 Godot class documentation lives under `addons/observe/doc_classes/Observe*.xml` and is verified
 against regenerated `--doctool` output from the compiled GDExtension:
 
 ```bash
-task docs:check   # Fail if checked-in XML docs drift from registered C++ API
-task docs:update  # Regenerate addons/observe/doc_classes/Observe*.xml
+python3 scripts/sync-options-schema.py --write  # Regenerate option schema header and editor plugin
+python3 scripts/sync-options-schema.py --check  # Fail if schema, generated code, or ObserveOptions.xml drift
+task docs:check   # Verify option schema parity and checked-in Godot XML docs
+task docs:update  # Synchronize option schema artifacts and regenerate addons/observe/doc_classes/Observe*.xml
 ```
 
 ## 6. Debug symbol extraction and Observe DIF upload

@@ -38,11 +38,13 @@ func _run_all() -> void:
 	_test_value_class_construction()
 	_test_invalid_initialization_fails_closed()
 	await _test_spool_directory_resolution_and_validation()
+	await _test_options_project_settings_parity_and_falsy_precedence()
 	await _test_config_precedence_and_redaction()
 	_test_caller_mutation_isolation()
 	_test_variant_validation_failures()
 	await _test_hooks_and_sampling()
 	await _test_scopes_spans_feedback_sessions_and_queue()
+	await _test_default_argument_calls()
 	await _test_async_operations_non_blocking()
 	await _test_automatic_background_signal_wakeup()
 	await _test_repeatable_shutdown()
@@ -79,69 +81,15 @@ func _test_classdb_reflection_and_no_sentry() -> void:
 
 	_assert_true(Engine.has_singleton("ObserveSDK"), "Engine singleton ObserveSDK registered")
 
-	var enums := ClassDB.class_get_enum_list("ObserveSDK", true)
-	for enum_name in ["ErrorCode", "SeverityLevel", "MetricKind", "SpanStatus", "SessionStatus", "LoggerMask", "LifecycleState"]:
-		_assert_true(enums.has(enum_name), "ObserveSDK exposes enum " + enum_name)
-
-	var signals := ClassDB.class_get_signal_list("ObserveSDK", true)
-	var signal_names: Array[String] = []
-	for sig in signals:
-		signal_names.append(str(sig["name"]))
-	for expected_sig in ["delivery_succeeded", "delivery_failed", "telemetry_dropped", "sdk_diagnostic"]:
-		_assert_true(signal_names.has(expected_sig), "ObserveSDK exposes signal " + expected_sig)
+	_verify_observe_sdk_enum_inventory()
+	_verify_observe_sdk_signal_inventory()
+	_verify_observe_sdk_method_inventory()
 
 	var op_signals := ClassDB.class_get_signal_list("ObserveOperation", true)
 	var op_signal_names: Array[String] = []
 	for sig in op_signals:
 		op_signal_names.append(str(sig["name"]))
 	_assert_true(op_signal_names.has("completed"), "ObserveOperation exposes completed signal")
-
-	for method_name in [
-		"initialize",
-		"initialize_with_callable",
-		"initialize_from_project_settings",
-		"shutdown",
-		"flush",
-		"is_initialized",
-		"is_enabled",
-		"get_lifecycle_state",
-		"get_sdk_name",
-		"get_sdk_version",
-		"get_version_info",
-		"get_delivery_stats",
-		"get_platform_capabilities",
-		"get_redacted_config_summary",
-		"capture_message",
-		"capture_event",
-		"capture_feedback",
-		"get_logger",
-		"get_metrics",
-		"log_trace",
-		"log_debug",
-		"log_info",
-		"log_warn",
-		"log_error",
-		"log_fatal",
-		"count",
-		"gauge",
-		"distribution",
-		"start_span",
-		"with_scope",
-		"with_span",
-		"get_global_scope",
-		"get_current_scope",
-		"add_breadcrumb",
-		"start_session",
-		"end_session",
-		"poll_main_thread",
-		"set_before_send_event",
-		"set_before_send_log",
-		"set_before_send_metric",
-		"set_before_send_transaction",
-		"set_before_send_feedback",
-		"set_before_breadcrumb",
-	]:
-		_assert_true(ClassDB.class_has_method("ObserveSDK", method_name), "ObserveSDK has method " + method_name)
 
 	_assert_true(
 		ClassDB.class_has_method("ObserveDeliveryStats", "get_dropped_delivery_outcomes"),
@@ -165,6 +113,934 @@ func _test_classdb_reflection_and_no_sentry() -> void:
 	_assert_true(ProjectSettings.has_setting("observe/config/endpoint"), "Observe ProjectSetting registered")
 	_assert_eq(ObserveSDK.get_sdk_name(), "observe-godot", "SDK name matches observe-godot")
 	_assert_true(not ObserveSDK.get_sdk_version().is_empty(), "SDK version is non-empty")
+
+
+func _verify_observe_sdk_enum_inventory() -> void:
+	var expected_enums: Dictionary = {
+		"ErrorCode": {
+			"bitfield": false,
+			"constants": {
+				"ERROR_OK": 0,
+				"ERROR_INVALID_ARGUMENT": 1,
+				"ERROR_INVALID_CONFIGURATION": 2,
+				"ERROR_INVALID_ENDPOINT": 3,
+				"ERROR_INVALID_PROJECT_ID": 4,
+				"ERROR_INVALID_PROJECT_KEY": 5,
+				"ERROR_INVALID_VALUE_TYPE": 6,
+				"ERROR_NON_FINITE_NUMBER": 7,
+				"ERROR_CYCLE_DETECTED": 8,
+				"ERROR_SIZE_LIMIT_EXCEEDED": 9,
+				"ERROR_DEPTH_LIMIT_EXCEEDED": 10,
+				"ERROR_DISABLED": 11,
+				"ERROR_NOT_INITIALIZED": 12,
+				"ERROR_ALREADY_INITIALIZED": 13,
+				"ERROR_SHUTTING_DOWN": 14,
+				"ERROR_QUEUE_FULL": 15,
+				"ERROR_SAMPLED_OUT": 16,
+				"ERROR_FILTERED_OUT": 17,
+				"ERROR_HOOK_ERROR": 18,
+				"ERROR_UNAVAILABLE": 19,
+				"ERROR_PATH_REJECTED": 20,
+				"ERROR_IO_ERROR": 21,
+				"ERROR_ENCODING_ERROR": 22,
+				"ERROR_TRANSPORT_ERROR": 23,
+				"ERROR_RATE_LIMITED": 24,
+				"ERROR_TIMED_OUT": 25,
+				"ERROR_CANCELLED": 26,
+				"ERROR_PERMANENT_FAILURE": 27,
+				"ERROR_INTERNAL_ERROR": 28,
+			},
+		},
+		"SeverityLevel": {
+			"bitfield": false,
+			"constants": {
+				"LEVEL_TRACE": 0,
+				"LEVEL_DEBUG": 1,
+				"LEVEL_INFO": 2,
+				"LEVEL_WARNING": 3,
+				"LEVEL_ERROR": 4,
+				"LEVEL_FATAL": 5,
+			},
+		},
+		"MetricKind": {
+			"bitfield": false,
+			"constants": {
+				"METRIC_COUNTER": 0,
+				"METRIC_GAUGE": 1,
+				"METRIC_DISTRIBUTION": 2,
+			},
+		},
+		"SpanStatus": {
+			"bitfield": false,
+			"constants": {
+				"SPAN_STATUS_UNSET": 0,
+				"SPAN_STATUS_OK": 1,
+				"SPAN_STATUS_ERROR": 2,
+				"SPAN_STATUS_CANCELLED": 3,
+				"SPAN_STATUS_DEADLINE_EXCEEDED": 4,
+				"SPAN_STATUS_INVALID_ARGUMENT": 5,
+				"SPAN_STATUS_NOT_FOUND": 6,
+				"SPAN_STATUS_PERMISSION_DENIED": 7,
+				"SPAN_STATUS_RESOURCE_EXHAUSTED": 8,
+				"SPAN_STATUS_UNAUTHENTICATED": 9,
+				"SPAN_STATUS_UNAVAILABLE": 10,
+				"SPAN_STATUS_INTERNAL_ERROR": 11,
+			},
+		},
+		"SessionStatus": {
+			"bitfield": false,
+			"constants": {
+				"SESSION_OK": 0,
+				"SESSION_EXITED": 1,
+				"SESSION_ERRORED": 2,
+				"SESSION_CRASHED": 3,
+				"SESSION_ABNORMAL": 4,
+			},
+		},
+		"LoggerMask": {
+			"bitfield": true,
+			"constants": {
+				"LOGGER_MASK_NONE": 0,
+				"LOGGER_MASK_ERROR": 1,
+				"LOGGER_MASK_WARNING": 2,
+				"LOGGER_MASK_SCRIPT": 4,
+				"LOGGER_MASK_SHADER": 8,
+				"LOGGER_MASK_MESSAGE": 128,
+			},
+		},
+		"LifecycleState": {
+			"bitfield": false,
+			"constants": {
+				"STATE_UNINITIALIZED": 0,
+				"STATE_DISABLED": 1,
+				"STATE_INITIALIZING": 2,
+				"STATE_RUNNING": 3,
+				"STATE_SHUTTING_DOWN": 4,
+				"STATE_STOPPED": 5,
+			},
+		},
+		"DiscardReason": {
+			"bitfield": false,
+			"constants": {
+				"DISCARD_QUEUE_OVERFLOW": 0,
+				"DISCARD_SPOOL_OVERFLOW": 1,
+				"DISCARD_RATE_LIMIT_BACKOFF": 2,
+				"DISCARD_SAMPLE_RATE": 3,
+				"DISCARD_BEFORE_SEND": 4,
+				"DISCARD_NETWORK_ERROR": 5,
+				"DISCARD_PERMANENT_HTTP_ERROR": 6,
+				"DISCARD_SIZE_LIMIT": 7,
+				"DISCARD_THROTTLED": 8,
+				"DISCARD_INVALID_RECORD": 9,
+			},
+		},
+		"TelemetryCategory": {
+			"bitfield": false,
+			"constants": {
+				"CATEGORY_ERROR": 0,
+				"CATEGORY_LOG_ITEM": 1,
+				"CATEGORY_METRIC_BUCKET": 2,
+				"CATEGORY_TRANSACTION": 3,
+				"CATEGORY_ATTACHMENT": 4,
+				"CATEGORY_FEEDBACK": 5,
+				"CATEGORY_SESSION": 6,
+			},
+		},
+	}
+
+	var actual_enum_list := ClassDB.class_get_enum_list("ObserveSDK", true)
+	var seen_enums := {}
+	for raw_enum_name in actual_enum_list:
+		var enum_name := str(raw_enum_name)
+		_assert_true(not seen_enums.has(enum_name), "ObserveSDK has no duplicate enum: " + enum_name)
+		seen_enums[enum_name] = true
+		_assert_true(expected_enums.has(enum_name), "ObserveSDK has no unexpected enum: " + enum_name)
+	_assert_eq(seen_enums.size(), expected_enums.size(), "ObserveSDK enum count matches exact inventory")
+
+	var expected_all_constants := {}
+	for enum_name in expected_enums.keys():
+		_assert_true(seen_enums.has(enum_name), "ObserveSDK exposes enum " + enum_name)
+		if not seen_enums.has(enum_name):
+			continue
+		var enum_spec: Dictionary = expected_enums[enum_name]
+		_assert_eq(
+			ClassDB.is_class_enum_bitfield("ObserveSDK", enum_name, true),
+			bool(enum_spec["bitfield"]),
+			"ObserveSDK enum %s bitfield flag matches" % enum_name
+		)
+		var expected_constants: Dictionary = enum_spec["constants"]
+		var actual_constants := ClassDB.class_get_enum_constants("ObserveSDK", enum_name, true)
+		var seen_constants := {}
+		for raw_const_name in actual_constants:
+			var const_name := str(raw_const_name)
+			_assert_true(
+				not seen_constants.has(const_name),
+				"ObserveSDK enum %s has no duplicate constant: %s" % [enum_name, const_name]
+			)
+			seen_constants[const_name] = true
+			_assert_true(
+				expected_constants.has(const_name),
+				"ObserveSDK enum %s has no unexpected constant: %s" % [enum_name, const_name]
+			)
+		_assert_eq(
+			seen_constants.size(),
+			expected_constants.size(),
+			"ObserveSDK enum %s constant count matches exact inventory" % enum_name
+		)
+		for const_name in expected_constants.keys():
+			expected_all_constants[const_name] = int(expected_constants[const_name])
+			_assert_true(
+				seen_constants.has(const_name),
+				"ObserveSDK enum %s exposes constant %s" % [enum_name, const_name]
+			)
+			_assert_eq(
+				ClassDB.class_get_integer_constant("ObserveSDK", const_name),
+				int(expected_constants[const_name]),
+				"ObserveSDK constant %s value matches" % const_name
+			)
+			_assert_eq(
+				str(ClassDB.class_get_integer_constant_enum("ObserveSDK", const_name, true)),
+				enum_name,
+				"ObserveSDK constant %s belongs to enum %s" % [const_name, enum_name]
+			)
+
+	var all_constants_list := ClassDB.class_get_integer_constant_list("ObserveSDK", true)
+	var seen_all_constants := {}
+	for raw_const_name in all_constants_list:
+		var const_name := str(raw_const_name)
+		_assert_true(
+			not seen_all_constants.has(const_name),
+			"ObserveSDK integer constant list has no duplicate: " + const_name
+		)
+		seen_all_constants[const_name] = true
+		_assert_true(
+			expected_all_constants.has(const_name),
+			"ObserveSDK integer constant list has no unexpected constant: " + const_name
+		)
+	_assert_eq(
+		seen_all_constants.size(),
+		expected_all_constants.size(),
+		"ObserveSDK total integer constant count matches exact inventory"
+	)
+
+
+func _verify_observe_sdk_signal_inventory() -> void:
+	var expected_signals: Dictionary = {
+		"delivery_succeeded": [
+			{"name": "event_id", "type": TYPE_STRING},
+		],
+		"delivery_failed": [
+			{"name": "event_id", "type": TYPE_STRING},
+			{"name": "error_code", "type": TYPE_INT},
+			{"name": "message", "type": TYPE_STRING},
+		],
+		"telemetry_dropped": [
+			{"name": "reason", "type": TYPE_INT},
+			{"name": "category", "type": TYPE_INT},
+			{"name": "count", "type": TYPE_INT},
+		],
+		"sdk_diagnostic": [
+			{"name": "level", "type": TYPE_INT},
+			{"name": "message", "type": TYPE_STRING},
+		],
+	}
+
+	var actual_signals := ClassDB.class_get_signal_list("ObserveSDK", true)
+	var signals_by_name := {}
+	for sig in actual_signals:
+		var sig_name := str(sig["name"])
+		_assert_true(not signals_by_name.has(sig_name), "ObserveSDK has no duplicate signal: " + sig_name)
+		signals_by_name[sig_name] = sig
+		_assert_true(expected_signals.has(sig_name), "ObserveSDK has no unexpected signal: " + sig_name)
+	_assert_eq(signals_by_name.size(), expected_signals.size(), "ObserveSDK signal count matches exact inventory")
+
+	for sig_name in expected_signals.keys():
+		_assert_true(signals_by_name.has(sig_name), "ObserveSDK exposes signal " + sig_name)
+		if not signals_by_name.has(sig_name):
+			continue
+		var expected_args: Array = expected_signals[sig_name]
+		var actual_args: Array = signals_by_name[sig_name]["args"]
+		_assert_eq(actual_args.size(), expected_args.size(), "ObserveSDK signal %s arity matches" % sig_name)
+		var count := mini(actual_args.size(), expected_args.size())
+		for i in range(count):
+			var actual_arg: Dictionary = actual_args[i]
+			var expected_arg: Dictionary = expected_args[i]
+			_assert_eq(
+				str(actual_arg["name"]),
+				str(expected_arg["name"]),
+				"ObserveSDK signal %s arg[%d] name matches" % [sig_name, i]
+			)
+			_assert_eq(
+				int(actual_arg["type"]),
+				int(expected_arg["type"]),
+				"ObserveSDK signal %s arg[%d] type matches" % [sig_name, i]
+			)
+
+
+func _make_prop_spec(prop_type: int, cls_name: String = "", is_variant: bool = false) -> Dictionary:
+	return {
+		"type": prop_type,
+		"class_name": cls_name,
+		"is_variant": is_variant,
+	}
+
+
+func _make_arg_spec(arg_name: String, arg_type: int, cls_name: String = "", is_variant: bool = false) -> Dictionary:
+	return {
+		"name": arg_name,
+		"type": arg_type,
+		"class_name": cls_name,
+		"is_variant": is_variant,
+	}
+
+
+func _verify_observe_sdk_method_inventory() -> void:
+	var ret_void := _make_prop_spec(TYPE_NIL, "", false)
+	var ret_variant := _make_prop_spec(TYPE_NIL, "", true)
+	var ret_bool := _make_prop_spec(TYPE_BOOL)
+	var ret_string := _make_prop_spec(TYPE_STRING)
+	var ret_dict := _make_prop_spec(TYPE_DICTIONARY)
+	var ret_err := _make_prop_spec(TYPE_INT, "ObserveSDK.ErrorCode")
+	var ret_lifecycle := _make_prop_spec(TYPE_INT, "ObserveSDK.LifecycleState")
+	var ret_op := _make_prop_spec(TYPE_OBJECT, "ObserveOperation")
+	var ret_capture := _make_prop_spec(TYPE_OBJECT, "ObserveCaptureResult")
+	var ret_version := _make_prop_spec(TYPE_OBJECT, "ObserveVersionInfo")
+	var ret_stats := _make_prop_spec(TYPE_OBJECT, "ObserveDeliveryStats")
+	var ret_logger := _make_prop_spec(TYPE_OBJECT, "ObserveLogger")
+	var ret_metrics := _make_prop_spec(TYPE_OBJECT, "ObserveMetrics")
+	var ret_span := _make_prop_spec(TYPE_OBJECT, "ObserveSpan")
+	var ret_scope := _make_prop_spec(TYPE_OBJECT, "ObserveScope")
+
+	var expected_methods: Dictionary = {
+		# Lifecycle and inspection
+		"initialize": {
+			"args": [_make_arg_spec("options", TYPE_OBJECT, "ObserveOptions")],
+			"defaults": [null],
+			"return": ret_err,
+			"const": false,
+		},
+		"initialize_with_callable": {
+			"args": [_make_arg_spec("configure_callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_err,
+			"const": false,
+		},
+		"initialize_from_project_settings": {
+			"args": [],
+			"defaults": [],
+			"return": ret_err,
+			"const": false,
+		},
+		"shutdown": {
+			"args": [_make_arg_spec("timeout_ms", TYPE_INT)],
+			"defaults": [2000],
+			"return": ret_op,
+			"const": false,
+		},
+		"flush": {
+			"args": [_make_arg_spec("timeout_ms", TYPE_INT)],
+			"defaults": [2000],
+			"return": ret_op,
+			"const": false,
+		},
+		"is_initialized": {
+			"args": [],
+			"defaults": [],
+			"return": ret_bool,
+			"const": true,
+		},
+		"is_enabled": {
+			"args": [],
+			"defaults": [],
+			"return": ret_bool,
+			"const": true,
+		},
+		"get_lifecycle_state": {
+			"args": [],
+			"defaults": [],
+			"return": ret_lifecycle,
+			"const": true,
+		},
+		"get_sdk_name": {
+			"args": [],
+			"defaults": [],
+			"return": ret_string,
+			"const": true,
+		},
+		"get_sdk_version": {
+			"args": [],
+			"defaults": [],
+			"return": ret_string,
+			"const": true,
+		},
+		"get_version_info": {
+			"args": [],
+			"defaults": [],
+			"return": ret_version,
+			"const": true,
+		},
+		"get_delivery_stats": {
+			"args": [],
+			"defaults": [],
+			"return": ret_stats,
+			"const": true,
+		},
+		"get_platform_capabilities": {
+			"args": [],
+			"defaults": [],
+			"return": ret_dict,
+			"const": true,
+		},
+		"get_redacted_config_summary": {
+			"args": [],
+			"defaults": [],
+			"return": ret_string,
+			"const": true,
+		},
+		# Capture, logging, and metrics
+		"capture_message": {
+			"args": [
+				_make_arg_spec("message", TYPE_STRING),
+				_make_arg_spec("level", TYPE_INT, "ObserveSDK.SeverityLevel"),
+			],
+			"defaults": [ObserveSDK.LEVEL_ERROR],
+			"return": ret_capture,
+			"const": false,
+		},
+		"capture_event": {
+			"args": [_make_arg_spec("event", TYPE_OBJECT, "ObserveEvent")],
+			"defaults": [],
+			"return": ret_capture,
+			"const": false,
+		},
+		"capture_feedback": {
+			"args": [_make_arg_spec("feedback", TYPE_OBJECT, "ObserveFeedback")],
+			"defaults": [],
+			"return": ret_capture,
+			"const": false,
+		},
+		"get_logger": {
+			"args": [],
+			"defaults": [],
+			"return": ret_logger,
+			"const": true,
+		},
+		"get_metrics": {
+			"args": [],
+			"defaults": [],
+			"return": ret_metrics,
+			"const": true,
+		},
+		"log_trace": {
+			"args": [_make_arg_spec("body", TYPE_STRING), _make_arg_spec("attributes", TYPE_DICTIONARY)],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		"log_debug": {
+			"args": [_make_arg_spec("body", TYPE_STRING), _make_arg_spec("attributes", TYPE_DICTIONARY)],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		"log_info": {
+			"args": [_make_arg_spec("body", TYPE_STRING), _make_arg_spec("attributes", TYPE_DICTIONARY)],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		"log_warn": {
+			"args": [_make_arg_spec("body", TYPE_STRING), _make_arg_spec("attributes", TYPE_DICTIONARY)],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		"log_error": {
+			"args": [_make_arg_spec("body", TYPE_STRING), _make_arg_spec("attributes", TYPE_DICTIONARY)],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		"log_fatal": {
+			"args": [_make_arg_spec("body", TYPE_STRING), _make_arg_spec("attributes", TYPE_DICTIONARY)],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		"increment": {
+			"args": [
+				_make_arg_spec("name", TYPE_STRING),
+				_make_arg_spec("attributes", TYPE_DICTIONARY),
+				_make_arg_spec("unit", TYPE_STRING),
+			],
+			"defaults": [{}, ""],
+			"return": ret_capture,
+			"const": false,
+		},
+		"count": {
+			"args": [
+				_make_arg_spec("name", TYPE_STRING),
+				_make_arg_spec("value", TYPE_INT),
+				_make_arg_spec("attributes", TYPE_DICTIONARY),
+				_make_arg_spec("unit", TYPE_STRING),
+			],
+			"defaults": [{}, ""],
+			"return": ret_capture,
+			"const": false,
+		},
+		"gauge": {
+			"args": [
+				_make_arg_spec("name", TYPE_STRING),
+				_make_arg_spec("value", TYPE_FLOAT),
+				_make_arg_spec("attributes", TYPE_DICTIONARY),
+				_make_arg_spec("unit", TYPE_STRING),
+			],
+			"defaults": [{}, ""],
+			"return": ret_capture,
+			"const": false,
+		},
+		"distribution": {
+			"args": [
+				_make_arg_spec("name", TYPE_STRING),
+				_make_arg_spec("value", TYPE_FLOAT),
+				_make_arg_spec("attributes", TYPE_DICTIONARY),
+				_make_arg_spec("unit", TYPE_STRING),
+			],
+			"defaults": [{}, ""],
+			"return": ret_capture,
+			"const": false,
+		},
+		"duration": {
+			"args": [
+				_make_arg_spec("name", TYPE_STRING),
+				_make_arg_spec("milliseconds", TYPE_FLOAT),
+				_make_arg_spec("attributes", TYPE_DICTIONARY),
+			],
+			"defaults": [{}],
+			"return": ret_capture,
+			"const": false,
+		},
+		# Tracing, scopes, and sessions
+		"start_span": {
+			"args": [_make_arg_spec("name", TYPE_STRING), _make_arg_spec("operation", TYPE_STRING)],
+			"defaults": ["default"],
+			"return": ret_span,
+			"const": false,
+		},
+		"with_scope": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_variant,
+			"const": false,
+		},
+		"with_span": {
+			"args": [
+				_make_arg_spec("span", TYPE_OBJECT, "ObserveSpan"),
+				_make_arg_spec("callable", TYPE_CALLABLE),
+			],
+			"defaults": [],
+			"return": ret_variant,
+			"const": false,
+		},
+		"get_global_scope": {
+			"args": [],
+			"defaults": [],
+			"return": ret_scope,
+			"const": true,
+		},
+		"get_current_scope": {
+			"args": [],
+			"defaults": [],
+			"return": ret_scope,
+			"const": true,
+		},
+		"add_breadcrumb": {
+			"args": [_make_arg_spec("breadcrumb", TYPE_OBJECT, "ObserveBreadcrumb")],
+			"defaults": [],
+			"return": ret_capture,
+			"const": false,
+		},
+		"set_user": {
+			"args": [_make_arg_spec("user", TYPE_DICTIONARY)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"clear_user": {
+			"args": [],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_tag": {
+			"args": [_make_arg_spec("key", TYPE_STRING), _make_arg_spec("value", TYPE_STRING)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"remove_tag": {
+			"args": [_make_arg_spec("key", TYPE_STRING)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_context": {
+			"args": [_make_arg_spec("key", TYPE_STRING), _make_arg_spec("value", TYPE_DICTIONARY)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"remove_context": {
+			"args": [_make_arg_spec("key", TYPE_STRING)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_attribute": {
+			"args": [_make_arg_spec("key", TYPE_STRING), _make_arg_spec("value", TYPE_NIL, "", true)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"remove_attribute": {
+			"args": [_make_arg_spec("key", TYPE_STRING)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"start_session": {
+			"args": [],
+			"defaults": [],
+			"return": ret_err,
+			"const": false,
+		},
+		"end_session": {
+			"args": [],
+			"defaults": [],
+			"return": ret_err,
+			"const": false,
+		},
+		"poll_main_thread": {
+			"args": [],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		# Processing hooks
+		"set_before_send_event": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_before_send_log": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_before_send_metric": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_before_send_transaction": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_before_send_feedback": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+		"set_before_breadcrumb": {
+			"args": [_make_arg_spec("callable", TYPE_CALLABLE)],
+			"defaults": [],
+			"return": ret_void,
+			"const": false,
+		},
+	}
+
+	var actual_methods := ClassDB.class_get_method_list("ObserveSDK", true)
+	var methods_by_name := {}
+	for method in actual_methods:
+		var method_name := str(method["name"])
+		_assert_true(
+			not methods_by_name.has(method_name),
+			"ObserveSDK has no duplicate method: " + method_name
+		)
+		methods_by_name[method_name] = method
+		_assert_true(
+			expected_methods.has(method_name),
+			"ObserveSDK has no unexpected method: " + method_name
+		)
+	_assert_eq(
+		methods_by_name.size(),
+		expected_methods.size(),
+		"ObserveSDK method count matches exact inventory"
+	)
+
+	for method_name in expected_methods.keys():
+		_assert_true(methods_by_name.has(method_name), "ObserveSDK exposes method " + method_name)
+		if not methods_by_name.has(method_name):
+			continue
+		var actual_method: Dictionary = methods_by_name[method_name]
+		var spec: Dictionary = expected_methods[method_name]
+
+		var expected_args: Array = spec["args"]
+		var actual_args: Array = actual_method["args"]
+		_assert_eq(
+			actual_args.size(),
+			expected_args.size(),
+			"ObserveSDK.%s argument count matches" % method_name
+		)
+		var arg_count := mini(actual_args.size(), expected_args.size())
+		for i in range(arg_count):
+			var actual_arg: Dictionary = actual_args[i]
+			var expected_arg: Dictionary = expected_args[i]
+			_assert_eq(
+				str(actual_arg["name"]),
+				str(expected_arg["name"]),
+				"ObserveSDK.%s arg[%d] name matches" % [method_name, i]
+			)
+			_assert_eq(
+				int(actual_arg["type"]),
+				int(expected_arg["type"]),
+				"ObserveSDK.%s arg[%d] type matches" % [method_name, i]
+			)
+			_assert_eq(
+				str(actual_arg["class_name"]),
+				str(expected_arg["class_name"]),
+				"ObserveSDK.%s arg[%d] class_name matches" % [method_name, i]
+			)
+			if bool(expected_arg["is_variant"]):
+				_assert_true(
+					(int(actual_arg["usage"]) & PROPERTY_USAGE_NIL_IS_VARIANT) != 0,
+					"ObserveSDK.%s arg[%d] has PROPERTY_USAGE_NIL_IS_VARIANT" % [method_name, i]
+				)
+
+		var expected_defaults: Array = spec["defaults"]
+		var actual_defaults: Array = actual_method["default_args"]
+		_assert_eq(
+			actual_defaults.size(),
+			expected_defaults.size(),
+			"ObserveSDK.%s default_args count matches" % method_name
+		)
+		var default_count := mini(actual_defaults.size(), expected_defaults.size())
+		var default_arg_offset := expected_args.size() - expected_defaults.size()
+		for i in range(default_count):
+			var expected_default: Variant = expected_defaults[i]
+			var expected_default_type := typeof(expected_default)
+			if (
+				expected_default == null
+				and default_arg_offset + i >= 0
+				and default_arg_offset + i < expected_args.size()
+				and int(expected_args[default_arg_offset + i]["type"]) == TYPE_OBJECT
+			):
+				# godot-cpp DEFVAL(Ref<T>()) encodes an empty object reference as TYPE_OBJECT null.
+				expected_default_type = TYPE_OBJECT
+			_assert_eq(
+				typeof(actual_defaults[i]),
+				expected_default_type,
+				"ObserveSDK.%s default_args[%d] Variant type matches" % [method_name, i]
+			)
+			_assert_eq(
+				actual_defaults[i],
+				expected_default,
+				"ObserveSDK.%s default_args[%d] value matches" % [method_name, i]
+			)
+
+		var expected_ret: Dictionary = spec["return"]
+		var actual_ret: Dictionary = actual_method["return"]
+		_assert_eq(
+			int(actual_ret["type"]),
+			int(expected_ret["type"]),
+			"ObserveSDK.%s return type matches" % method_name
+		)
+		_assert_eq(
+			str(actual_ret["class_name"]),
+			str(expected_ret["class_name"]),
+			"ObserveSDK.%s return class_name matches" % method_name
+		)
+		if int(expected_ret["type"]) == TYPE_NIL:
+			var is_nil_variant := (int(actual_ret["usage"]) & PROPERTY_USAGE_NIL_IS_VARIANT) != 0
+			_assert_eq(
+				is_nil_variant,
+				bool(expected_ret["is_variant"]),
+				"ObserveSDK.%s return Variant vs void matches" % method_name
+			)
+
+		var actual_const := (int(actual_method["flags"]) & METHOD_FLAG_CONST) != 0
+		_assert_eq(
+			actual_const,
+			bool(spec["const"]),
+			"ObserveSDK.%s const qualifier matches" % method_name
+		)
+
+
+func _test_options_project_settings_parity_and_falsy_precedence() -> void:
+	var option_to_setting := {
+		"enabled": "observe/config/enabled",
+		"endpoint": "observe/config/endpoint",
+		"project_id": "observe/config/project_id",
+		"project_key": "observe/config/project_key",
+		"debug": "observe/config/debug",
+		"init_in_editor": "observe/config/init_in_editor",
+		"service": "observe/common/service",
+		"server_id": "observe/common/server_id",
+		"environment": "observe/common/environment",
+		"release": "observe/common/release",
+		"distribution": "observe/common/distribution",
+		"max_queue_capacity": "observe/limits/max_queue_capacity",
+		"batch_size": "observe/limits/batch_size",
+		"flush_interval_ms": "observe/limits/flush_interval_ms",
+		"attempt_timeout_ms": "observe/limits/attempt_timeout_ms",
+		"max_attempts": "observe/limits/max_attempts",
+		"max_spool_bytes": "observe/limits/max_spool_bytes",
+		"max_envelope_bytes": "observe/limits/max_envelope_bytes",
+		"max_attachment_bytes": "observe/limits/max_attachment_bytes",
+		"max_error_response_bytes": "observe/limits/max_error_response_bytes",
+		"max_breadcrumbs": "observe/limits/max_breadcrumbs",
+		"spool_directory": "observe/limits/spool_directory",
+		"error_sample_rate": "observe/tracing/error_sample_rate",
+		"trace_sample_rate": "observe/tracing/trace_sample_rate",
+		"trace_propagation_targets": "observe/tracing/trace_propagation_targets",
+		"trace_lifecycle_spans": "observe/tracing/trace_lifecycle_spans",
+		"auto_session_tracking": "observe/sessions/auto_session_tracking",
+		"session_background_timeout_ms": "observe/sessions/session_background_timeout_ms",
+		"logger_enabled": "observe/logger/enabled",
+		"logger_event_mask": "observe/logger/event_mask",
+		"logger_log_mask": "observe/logger/log_mask",
+		"logger_breadcrumb_mask": "observe/logger/breadcrumb_mask",
+		"logger_include_source_context": "observe/logger/include_source_context",
+		"logger_include_local_variables": "observe/logger/include_local_variables",
+		"logger_events_per_frame": "observe/logger/events_per_frame",
+		"logger_repeated_error_window_ms": "observe/logger/repeated_error_window_ms",
+		"logger_throttle_events": "observe/logger/throttle_events",
+		"logger_throttle_window_ms": "observe/logger/throttle_window_ms",
+		"send_default_pii": "observe/privacy/send_default_pii",
+		"attach_log": "observe/attachments/attach_log",
+		"attach_screenshot": "observe/attachments/attach_screenshot",
+		"screenshot_level": "observe/attachments/screenshot_level",
+		"attach_scene_tree": "observe/attachments/attach_scene_tree",
+		"max_scene_tree_nodes": "observe/attachments/max_scene_tree_nodes",
+		"max_scene_tree_depth": "observe/attachments/max_scene_tree_depth",
+		"allowed_attachment_roots": "observe/attachments/allowed_attachment_roots",
+		"auto_metrics_frame_enabled": "observe/metrics/auto_frame_enabled",
+		"auto_metrics_frame_interval_seconds": "observe/metrics/auto_frame_interval_seconds",
+		"auto_metrics_rendering_enabled": "observe/metrics/auto_rendering_enabled",
+		"auto_metrics_rendering_interval_seconds": "observe/metrics/auto_rendering_interval_seconds",
+		"auto_metrics_memory_enabled": "observe/metrics/auto_memory_enabled",
+		"auto_metrics_memory_interval_seconds": "observe/metrics/auto_memory_interval_seconds",
+		"auto_metrics_network_enabled": "observe/metrics/auto_network_enabled",
+		"auto_metrics_network_interval_seconds": "observe/metrics/auto_network_interval_seconds",
+		"native_crash_capture_enabled": "observe/platform/native_crash_capture_enabled",
+		"crash_capture_in_editor": "observe/platform/crash_capture_in_editor",
+		"apple_app_hang_tracking_enabled": "observe/platform/apple_app_hang_tracking_enabled",
+		"apple_app_hang_timeout_ms": "observe/platform/apple_app_hang_timeout_ms",
+		"apple_metrickit_enabled": "observe/platform/apple_metrickit_enabled",
+		"android_anr_detection_enabled": "observe/platform/android_anr_detection_enabled",
+		"android_anr_timeout_ms": "observe/platform/android_anr_timeout_ms",
+		"android_attach_anr_thread_dump": "observe/platform/android_attach_anr_thread_dump",
+	}
+
+	var opt_props := {}
+	for prop in ClassDB.class_get_property_list("ObserveOptions", true):
+		var usage := int(prop["usage"])
+		if (usage & PROPERTY_USAGE_STORAGE) == 0:
+			continue
+		opt_props[str(prop["name"])] = prop
+
+	var ps_props := {}
+	for prop in ProjectSettings.get_property_list():
+		var name := str(prop["name"])
+		if name.begins_with("observe/"):
+			ps_props[name] = prop
+
+	_assert_eq(opt_props.size(), 62, "ObserveOptions exposes exactly 62 shared option properties")
+	_assert_eq(ps_props.size(), 63, "ProjectSettings exposes exactly 63 observe/* settings (62 shared + auto_init)")
+	_assert_true(ps_props.has("observe/config/auto_init"), "Surface exception observe/config/auto_init is registered")
+	_assert_eq(int(ps_props["observe/config/auto_init"]["type"]), TYPE_BOOL, "observe/config/auto_init type is TYPE_BOOL")
+	_assert_eq(ProjectSettings.property_get_revert("observe/config/auto_init"), true, "observe/config/auto_init initial default is true")
+
+	var default_opts := ObserveOptions.new()
+	for opt_name in option_to_setting.keys():
+		var setting_key: String = option_to_setting[opt_name]
+		_assert_true(opt_props.has(opt_name), "ObserveOptions has property " + opt_name)
+		_assert_true(ps_props.has(setting_key), "ProjectSettings has property " + setting_key)
+		if not opt_props.has(opt_name) or not ps_props.has(setting_key):
+			continue
+		var opt_prop: Dictionary = opt_props[opt_name]
+		var ps_prop: Dictionary = ps_props[setting_key]
+		_assert_eq(int(opt_prop["type"]), int(ps_prop["type"]), "Type matches between ObserveOptions.%s and %s" % [opt_name, setting_key])
+		_assert_eq(int(opt_prop["hint"]), PROPERTY_HINT_NONE, "ObserveOptions.%s stays hintless for XML stability" % opt_name)
+		var opt_default: Variant = default_opts.get(opt_name)
+		var ps_initial: Variant = ProjectSettings.property_get_revert(setting_key)
+		_assert_eq(opt_default, ps_initial, "Default matches between ObserveOptions.%s and %s" % [opt_name, setting_key])
+
+	# Spot-check inspector hints on ProjectSettings
+	_assert_eq(int(ps_props["observe/limits/max_queue_capacity"]["hint"]), PROPERTY_HINT_RANGE, "max_queue_capacity uses RANGE hint")
+	_assert_eq(str(ps_props["observe/limits/max_queue_capacity"]["hint_string"]), "1,1048576,1", "max_queue_capacity RANGE hint_string matches schema")
+	_assert_eq(int(ps_props["observe/logger/event_mask"]["hint"]), PROPERTY_HINT_FLAGS, "logger/event_mask uses FLAGS hint")
+	_assert_eq(str(ps_props["observe/logger/event_mask"]["hint_string"]), "Error:1,Warning:2,Script:4,Shader:8,Message:128", "logger/event_mask FLAGS hint_string matches schema")
+	_assert_eq(int(ps_props["observe/attachments/screenshot_level"]["hint"]), PROPERTY_HINT_ENUM, "screenshot_level uses ENUM hint")
+	_assert_eq(str(ps_props["observe/attachments/screenshot_level"]["hint_string"]), "Trace:0,Debug:1,Info:2,Warning:3,Error:4,Fatal:5", "screenshot_level ENUM hint_string matches schema")
+
+	# Explicit false and 0/0.0 precedence over ProjectSettings & defaults
+	var prev_debug: Variant = ProjectSettings.get_setting("observe/config/debug")
+	var prev_auto_session: Variant = ProjectSettings.get_setting("observe/sessions/auto_session_tracking")
+	var prev_error_rate: Variant = ProjectSettings.get_setting("observe/tracing/error_sample_rate")
+	var prev_trace_rate: Variant = ProjectSettings.get_setting("observe/tracing/trace_sample_rate")
+	var prev_event_mask: Variant = ProjectSettings.get_setting("observe/logger/event_mask")
+	var prev_screenshot_level: Variant = ProjectSettings.get_setting("observe/attachments/screenshot_level")
+
+	ProjectSettings.set_setting("observe/config/debug", true)
+	ProjectSettings.set_setting("observe/sessions/auto_session_tracking", true)
+	ProjectSettings.set_setting("observe/tracing/error_sample_rate", 0.75)
+	ProjectSettings.set_setting("observe/tracing/trace_sample_rate", 0.5)
+	ProjectSettings.set_setting("observe/logger/event_mask", 0)
+	ProjectSettings.set_setting("observe/attachments/screenshot_level", 0)
+
+	var ps_zero_opts := ObserveOptions.from_project_settings()
+	_assert_eq(ps_zero_opts.logger_event_mask, 0, "ProjectSettings integer 0 overrides non-zero logger_event_mask default")
+	_assert_eq(ps_zero_opts.screenshot_level, ObserveSDK.LEVEL_TRACE, "ProjectSettings integer 0 overrides non-zero screenshot_level default")
+
+	var falsy_opts := ObserveOptions.new()
+	falsy_opts.debug = false
+	falsy_opts.auto_session_tracking = false
+	falsy_opts.error_sample_rate = 0.0
+	falsy_opts.trace_sample_rate = 0.0
+	falsy_opts.logger_event_mask = 0
+	falsy_opts.screenshot_level = ObserveSDK.LEVEL_TRACE
+	_assert_eq(falsy_opts.logger_event_mask, 0, "ObserveOptions stores explicit integer 0 for logger_event_mask")
+	_assert_eq(falsy_opts.screenshot_level, ObserveSDK.LEVEL_TRACE, "ObserveOptions stores explicit integer 0 for screenshot_level")
+	_assert_eq(ObserveSDK.initialize(falsy_opts), ObserveSDK.ERROR_OK, "Init with explicit false and 0/0.0 succeeds")
+	var falsy_summary := ObserveSDK.get_redacted_config_summary()
+	_assert_true(falsy_summary.contains("debug=false"), "Explicit debug=false overrides ProjectSettings debug=true")
+	_assert_true(falsy_summary.contains("auto_session_tracking=false"), "Explicit auto_session_tracking=false overrides ProjectSettings true")
+	_assert_true(falsy_summary.contains("error_sample_rate=0"), "Explicit error_sample_rate=0.0 overrides ProjectSettings 0.75")
+	_assert_true(falsy_summary.contains("trace_sample_rate=0"), "Explicit trace_sample_rate=0.0 overrides ProjectSettings 0.5")
+	await _await_op(ObserveSDK.shutdown(0))
+
+	# Explicit enabled=false overrides ProjectSettings enabled=true and enters STATE_DISABLED
+	var disabled_opts := ObserveOptions.new()
+	disabled_opts.enabled = false
+	_assert_eq(ObserveSDK.initialize(disabled_opts), ObserveSDK.ERROR_OK, "Init with explicit enabled=false returns OK")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_DISABLED, "Explicit enabled=false enters STATE_DISABLED")
+	_assert_true(not ObserveSDK.is_enabled(), "Explicit enabled=false disables SDK")
+	await _await_op(ObserveSDK.shutdown(0))
+
+	# Restore ProjectSettings values so subsequent tests see clean fixture state
+	ProjectSettings.set_setting("observe/config/debug", prev_debug)
+	ProjectSettings.set_setting("observe/sessions/auto_session_tracking", prev_auto_session)
+	ProjectSettings.set_setting("observe/tracing/error_sample_rate", prev_error_rate)
+	ProjectSettings.set_setting("observe/tracing/trace_sample_rate", prev_trace_rate)
+	ProjectSettings.set_setting("observe/logger/event_mask", prev_event_mask)
+	ProjectSettings.set_setting("observe/attachments/screenshot_level", prev_screenshot_level)
 
 
 func _test_value_class_construction() -> void:
@@ -801,6 +1677,84 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 		and stats_dict.has("dropped_main_thread_events"),
 		"DeliveryStats.to_dictionary exposes notification overflow counters"
 	)
+
+
+func _test_default_argument_calls() -> void:
+	await _await_op(ObserveSDK.shutdown(500))
+	var test_endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
+	var prev_endpoint: Variant = ProjectSettings.get_setting("observe/config/endpoint")
+	var prev_auto_session: Variant = ProjectSettings.get_setting("observe/sessions/auto_session_tracking")
+	var prev_flush_interval: Variant = ProjectSettings.get_setting("observe/limits/flush_interval_ms")
+	if not test_endpoint.is_empty():
+		ProjectSettings.set_setting("observe/config/endpoint", test_endpoint)
+	ProjectSettings.set_setting("observe/sessions/auto_session_tracking", false)
+	ProjectSettings.set_setting("observe/limits/flush_interval_ms", 100)
+
+	# initialize() with omitted options default (null)
+	_assert_eq(ObserveSDK.initialize(), ObserveSDK.ERROR_OK, "initialize() with default options succeeds")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_RUNNING, "initialize() enters STATE_RUNNING")
+
+	# capture_message() with omitted level default (LEVEL_ERROR)
+	var captured_level := {"level": -1}
+	ObserveSDK.set_before_send_event(func(ev: ObserveEvent) -> ObserveEvent:
+		captured_level["level"] = ev.level
+		return ev
+	)
+	var msg_res := ObserveSDK.capture_message("default-arg message")
+	ObserveSDK.set_before_send_event(Callable())
+	_assert_true(msg_res.is_accepted(), "capture_message() with default level accepted")
+	_assert_eq(
+		int(captured_level["level"]),
+		ObserveSDK.LEVEL_ERROR,
+		"capture_message() defaults level to LEVEL_ERROR"
+	)
+
+	# log_*() with omitted attributes default ({})
+	_assert_true(ObserveSDK.log_trace("default trace").is_accepted(), "log_trace() with default attributes accepted")
+	_assert_true(ObserveSDK.log_debug("default debug").is_accepted(), "log_debug() with default attributes accepted")
+	_assert_true(ObserveSDK.log_info("default info").is_accepted(), "log_info() with default attributes accepted")
+	_assert_true(ObserveSDK.log_warn("default warn").is_accepted(), "log_warn() with default attributes accepted")
+	_assert_true(ObserveSDK.log_error("default error").is_accepted(), "log_error() with default attributes accepted")
+	_assert_true(ObserveSDK.log_fatal("default fatal").is_accepted(), "log_fatal() with default attributes accepted")
+
+	# metric methods with omitted optional attributes / unit defaults
+	_assert_true(ObserveSDK.increment("default.inc").is_accepted(), "increment() with default args accepted")
+	_assert_true(ObserveSDK.count("default.cnt", 2).is_accepted(), "count() with default args accepted")
+	_assert_true(ObserveSDK.gauge("default.gauge", 1.5).is_accepted(), "gauge() with default args accepted")
+	_assert_true(ObserveSDK.distribution("default.dist", 3.5).is_accepted(), "distribution() with default args accepted")
+	_assert_true(ObserveSDK.duration("default.dur", 12.0).is_accepted(), "duration() with default args accepted")
+
+	# start_span() with omitted operation default ("default")
+	var default_span := ObserveSDK.start_span("default_op_span")
+	_assert_true(default_span != null, "start_span() with default operation returns ObserveSpan")
+	_assert_eq(default_span.get_operation(), "default", "start_span() defaults operation to 'default'")
+	default_span.finish()
+
+	# flush() with omitted timeout_ms default (2000) and signal emission
+	var delivered_ids: Array[String] = []
+	var delivered_cb := func(ev_id: String) -> void:
+		delivered_ids.append(ev_id)
+	ObserveSDK.delivery_succeeded.connect(delivered_cb)
+	var flush_op: ObserveOperation = await _await_op(ObserveSDK.flush())
+	ObserveSDK.poll_main_thread()
+	ObserveSDK.delivery_succeeded.disconnect(delivered_cb)
+	_assert_true(flush_op.is_done(), "flush() with default timeout completes")
+	_assert_eq(flush_op.get_error_code(), ObserveSDK.ERROR_OK, "flush() with default timeout returns ERROR_OK")
+	if not test_endpoint.is_empty():
+		_assert_true(
+			delivered_ids.has(msg_res.get_event_id()),
+			"delivery_succeeded fires for default-arg capture_message after default-arg flush()"
+		)
+
+	# shutdown() with omitted timeout_ms default (2000)
+	var shut_op: ObserveOperation = await _await_op(ObserveSDK.shutdown())
+	_assert_true(shut_op.is_done(), "shutdown() with default timeout completes")
+	_assert_eq(shut_op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown() with default timeout returns ERROR_OK")
+	_assert_eq(ObserveSDK.get_lifecycle_state(), ObserveSDK.STATE_STOPPED, "shutdown() transitions to STATE_STOPPED")
+
+	ProjectSettings.set_setting("observe/config/endpoint", prev_endpoint)
+	ProjectSettings.set_setting("observe/sessions/auto_session_tracking", prev_auto_session)
+	ProjectSettings.set_setting("observe/limits/flush_interval_ms", prev_flush_interval)
 
 
 func _test_async_operations_non_blocking() -> void:

@@ -83,6 +83,7 @@ done < <(
             -o -name '*.gd' \
             -o -name '*.py' \
             -o -name '*.sh' \
+            -o -name '*.py' \
         \) -print0
 )
 
