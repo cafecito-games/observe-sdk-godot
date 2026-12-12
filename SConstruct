@@ -497,9 +497,20 @@ else:
             + collect_sources("src/core"),
             obj_root,
         )
+        # StaticLibrary does not link LIBS. Include the pinned godot-cpp objects
+        # directly so a consumer only needs the selected XCFramework slice.
+        godot_cpp_objects = [
+            obj
+            for lib in env.get("LIBS", [])
+            if isinstance(lib, SCons.Node.Node) and lib.name.startswith("libgodot-cpp.")
+            for obj in lib.sources
+        ]
+        if not godot_cpp_objects:
+            print("ERROR: iOS packaging requires godot-cpp objects (build_library=yes).")
+            Exit(1)
         ext_lib = api_env.StaticLibrary(
             target=os.path.join(build_root, "bin", static_name),
-            source=all_ios_objs,
+            source=all_ios_objs + godot_cpp_objects,
         )
     else:
         api_env.Prepend(LIBS=static_libs)
