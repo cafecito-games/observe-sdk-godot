@@ -501,9 +501,17 @@ assert "/Users/secretplayer/" not in log_text, log_text
 assert "[REDACTED]" in log_text, log_text
 
 # 5. Feedback submitted via ObserveFeedbackForm associated with event_id
-feedback_resp = fetch_json(f"/v1/feedback?project={project_slug}")
-feedback_items = feedback_resp.get("feedback", [])
-matching = [item for item in feedback_items if item.get("id") == feedback_id]
+feedback_deadline = time.time() + 15.0
+feedback_resp = None
+matching = []
+while time.time() < feedback_deadline:
+    feedback_resp = fetch_json(f"/v1/feedback?project={project_slug}")
+    feedback_items = feedback_resp.get("feedback", [])
+    matching = [item for item in feedback_items if item.get("id") == feedback_id]
+    if matching:
+        break
+    time.sleep(0.2)
+
 assert len(matching) == 1, feedback_resp
 fb = matching[0]
 assert fb["associated_event_id"] == event_id, fb
