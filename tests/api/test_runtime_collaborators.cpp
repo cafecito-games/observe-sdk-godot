@@ -17,11 +17,13 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -232,8 +234,19 @@ public:
 
 	core::Status enqueue_session(core::SessionRecord record) override {
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (const core::Status failure = check_enqueue_locked(); !failure.ok()) {
-			return failure;
+		core::Status status = core::Status::success();
+		if (!session_enqueue_script_.empty()) {
+			status = std::move(session_enqueue_script_.front());
+			session_enqueue_script_.pop_front();
+		} else {
+			status = check_enqueue_locked();
+		}
+		session_enqueue_attempts_.push_back(SessionEnqueueAttempt{
+			.record = record,
+			.status = status,
+		});
+		if (!status.ok()) {
+			return status;
 		}
 		sessions_.push_back(std::move(record));
 		++stats_.accepted;
@@ -295,9 +308,25 @@ public:
 		return stats_;
 	}
 
+	struct SessionEnqueueAttempt {
+		core::SessionRecord record;
+		core::Status status;
+	};
+
 	void set_enqueue_override(core::Status status) {
 		std::lock_guard<std::mutex> lock(mutex_);
 		enqueue_override_status_ = std::move(status);
+	}
+
+	void set_session_enqueue_script(std::deque<core::Status> statuses) {
+		std::lock_guard<std::mutex> lock(mutex_);
+		session_enqueue_script_ = std::move(statuses);
+	}
+
+	void clear_session_history() {
+		std::lock_guard<std::mutex> lock(mutex_);
+		sessions_.clear();
+		session_enqueue_attempts_.clear();
 	}
 
 	void set_block_shutdown(bool block) {
@@ -398,6 +427,10 @@ public:
 		std::lock_guard<std::mutex> lock(mutex_);
 		return sessions_;
 	}
+	std::vector<SessionEnqueueAttempt> session_enqueue_attempts() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return session_enqueue_attempts_;
+	}
 
 private:
 	core::Status check_enqueue_locked() const {
@@ -416,6 +449,7 @@ private:
 	bool block_shutdown_ = false;
 	bool shutdown_entered_ = false;
 	core::Status enqueue_override_status_ = core::Status::success();
+	std::deque<core::Status> session_enqueue_script_;
 	DeliveryStatsSnapshot stats_;
 	uint64_t next_waiter_id_ = 1U;
 	std::map<uint64_t, AsyncFlushCompletionCallback> flush_waiters_;
@@ -426,6 +460,7 @@ private:
 	std::vector<core::TransactionRecord> transactions_;
 	std::vector<core::FeedbackRecord> feedbacks_;
 	std::vector<core::SessionRecord> sessions_;
+	std::vector<SessionEnqueueAttempt> session_enqueue_attempts_;
 	DeliveryOutcomeCallback delivery_callback_;
 	BackendDropCallback drop_callback_;
 	BackendDiagnosticCallback diagnostic_callback_;
@@ -527,6 +562,8 @@ TEST_CASE("SessionCoordinator enforces start/end ordering, error counts, and inv
 		core::ErrorCode::NotInitialized);
 	CHECK(coordinator.start_session(core::LifecycleState::Disabled, cfg, record_enqueue).code ==
 		  core::ErrorCode::Disabled);
+	CHECK(coordinator.start_session(core::LifecycleState::ShuttingDown, cfg, record_enqueue).code ==
+		  core::ErrorCode::ShuttingDown);
 	CHECK(coordinator.start_session(core::LifecycleState::Running, std::nullopt, record_enqueue)
 			  .code == core::ErrorCode::NotInitialized);
 	CHECK(enqueued.empty());
@@ -636,6 +673,481 @@ TEST_CASE("SessionCoordinator enforces start/end ordering, error counts, and inv
 		}
 	}
 	CHECK(started_ids == ended_ids);
+}
+
+TEST_CASE("SessionCoordinator preserves committed state on rejected start, end, replacement, "
+		  "candidate validation, missing sink, and reentrant transitions") {
+	struct ScriptedAttempt {
+		core::SessionRecord record;
+		core::Status status;
+	};
+
+	const core::ObserveConfig cfg = make_valid_config();
+	const core::ErrorCode failure_codes[] = {
+		core::ErrorCode::QueueFull,
+		core::ErrorCode::ShuttingDown,
+	};
+
+	for (const core::ErrorCode failure_code : failure_codes) {
+		const core::Status injected_failure =
+			core::Status::failure(failure_code, "injected enqueue failure");
+		std::atomic<double> fake_now{1000.0};
+		SessionCoordinator coordinator([&]() { return fake_now.load(std::memory_order_relaxed); });
+
+		std::deque<core::Status> script;
+		std::vector<ScriptedAttempt> attempts;
+		std::vector<core::SessionRecord> accepted;
+		std::function<void(const core::SessionRecord &)> on_enqueue;
+
+		auto scripted_enqueue = [&](core::SessionRecord session) -> core::Status {
+			if (on_enqueue) {
+				on_enqueue(session);
+			}
+			core::Status status = core::Status::success();
+			if (!script.empty()) {
+				status = std::move(script.front());
+				script.pop_front();
+			}
+			attempts.push_back(ScriptedAttempt{
+				.record = session,
+				.status = status,
+			});
+			if (status.ok()) {
+				accepted.push_back(std::move(session));
+			}
+			return status;
+		};
+
+		// 1. Rejected start returns original error and leaves no phantom session.
+		script = {injected_failure};
+		const core::Status rejected_start =
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue);
+		CHECK(rejected_start.code == failure_code);
+		CHECK(rejected_start.message == "injected enqueue failure");
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+		REQUIRE(attempts.size() == 1U);
+		CHECK(attempts[0].record.status == core::SessionStatus::Ok);
+		CHECK(accepted.empty());
+
+		// Ending an absent session after rejected start is a successful no-op.
+		CHECK(coordinator.end_session(true, scripted_enqueue).ok());
+		CHECK(attempts.size() == 1U);
+		CHECK(accepted.empty());
+
+		// Subsequent successful start emits one initial Ok record.
+		fake_now.store(1005.0, std::memory_order_relaxed);
+		script = {core::Status::success()};
+		REQUIRE(
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue).ok());
+		REQUIRE(attempts.size() == 2U);
+		REQUIRE(accepted.size() == 1U);
+		const std::string session_a_id = accepted[0].session_id;
+		CHECK(accepted[0].status == core::SessionStatus::Ok);
+		CHECK(accepted[0].started_timestamp_seconds == doctest::Approx(1005.0));
+		const std::optional<core::SessionRecord> snap_a = coordinator.active_session_snapshot();
+		REQUIRE(snap_a.has_value());
+		CHECK(snap_a->session_id == session_a_id);
+		CHECK(snap_a->status == core::SessionStatus::Ok);
+		CHECK(snap_a->error_count == 0U);
+
+		// 2a. Rejected end with 0 errors preserves ID, start time, Ok status, and error count;
+		// retry emits one Exited terminal.
+		fake_now.store(1010.0, std::memory_order_relaxed);
+		script = {injected_failure};
+		const core::Status rejected_end_exited = coordinator.end_session(true, scripted_enqueue);
+		CHECK(rejected_end_exited.code == failure_code);
+		REQUIRE(attempts.size() == 3U);
+		CHECK(attempts[2].record.session_id == session_a_id);
+		CHECK(attempts[2].record.status == core::SessionStatus::Exited);
+		CHECK(accepted.size() == 1U);
+
+		const std::optional<core::SessionRecord> preserved_a =
+			coordinator.active_session_snapshot();
+		REQUIRE(preserved_a.has_value());
+		CHECK(preserved_a->session_id == session_a_id);
+		CHECK(preserved_a->started_timestamp_seconds == doctest::Approx(1005.0));
+		CHECK(preserved_a->status == core::SessionStatus::Ok);
+		CHECK(preserved_a->error_count == 0U);
+
+		fake_now.store(1015.0, std::memory_order_relaxed);
+		script = {core::Status::success()};
+		REQUIRE(coordinator.end_session(true, scripted_enqueue).ok());
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+		REQUIRE(attempts.size() == 4U);
+		REQUIRE(accepted.size() == 2U);
+		CHECK(accepted[1].session_id == session_a_id);
+		CHECK(accepted[1].started_timestamp_seconds == doctest::Approx(1005.0));
+		CHECK(accepted[1].timestamp_seconds == doctest::Approx(1015.0));
+		CHECK(accepted[1].status == core::SessionStatus::Exited);
+		CHECK(accepted[1].error_count == 0U);
+
+		// Repeated end on absent session remains a successful no-op.
+		REQUIRE(coordinator.end_session(true, scripted_enqueue).ok());
+		CHECK(attempts.size() == 4U);
+
+		// 2b. Rejected end reconciles concurrent error increments during the failed callback and
+		// retry emits one Errored terminal with exact error count.
+		fake_now.store(2000.0, std::memory_order_relaxed);
+		script = {core::Status::success()};
+		REQUIRE(
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue).ok());
+		const std::string session_b_id = accepted.back().session_id;
+		fake_now.store(2005.0, std::memory_order_relaxed);
+		coordinator.increment_active_session_errors();
+
+		bool injected_concurrent_error = false;
+		on_enqueue = [&](const core::SessionRecord & /*session*/) {
+			if (!injected_concurrent_error) {
+				injected_concurrent_error = true;
+				fake_now.store(2012.0, std::memory_order_relaxed);
+				coordinator.increment_active_session_errors();
+			}
+		};
+		fake_now.store(2010.0, std::memory_order_relaxed);
+		script = {injected_failure};
+		CHECK(coordinator.end_session(true, scripted_enqueue).code == failure_code);
+		on_enqueue = {};
+
+		const std::optional<core::SessionRecord> preserved_b =
+			coordinator.active_session_snapshot();
+		REQUIRE(preserved_b.has_value());
+		CHECK(preserved_b->session_id == session_b_id);
+		CHECK(preserved_b->started_timestamp_seconds == doctest::Approx(2000.0));
+		CHECK(preserved_b->timestamp_seconds == doctest::Approx(2012.0));
+		CHECK(preserved_b->status == core::SessionStatus::Ok);
+		CHECK(preserved_b->error_count == 2U);
+
+		fake_now.store(2018.0, std::memory_order_relaxed);
+		coordinator.increment_active_session_errors();
+
+		fake_now.store(2025.0, std::memory_order_relaxed);
+		script = {core::Status::success()};
+		REQUIRE(coordinator.end_session(true, scripted_enqueue).ok());
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+		CHECK(accepted.back().session_id == session_b_id);
+		CHECK(accepted.back().started_timestamp_seconds == doctest::Approx(2000.0));
+		CHECK(accepted.back().timestamp_seconds == doctest::Approx(2025.0));
+		CHECK(accepted.back().status == core::SessionStatus::Errored);
+		CHECK(accepted.back().error_count == 3U);
+
+		// 3. Replacement where predecessor terminal is rejected: never enqueues successor;
+		// predecessor stays active with exact state; retry emits predecessor terminal then
+		// successor Ok.
+		fake_now.store(3000.0, std::memory_order_relaxed);
+		script = {core::Status::success()};
+		REQUIRE(
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue).ok());
+		const std::string replace_a_id = accepted.back().session_id;
+		fake_now.store(3005.0, std::memory_order_relaxed);
+		coordinator.increment_active_session_errors();
+
+		const std::size_t attempts_before_replace_a_fail = attempts.size();
+		const std::size_t accepted_before_replace_a_fail = accepted.size();
+		fake_now.store(3010.0, std::memory_order_relaxed);
+		script = {injected_failure};
+		const core::Status replace_a_fail =
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue);
+		CHECK(replace_a_fail.code == failure_code);
+		REQUIRE(attempts.size() == attempts_before_replace_a_fail + 1U);
+		CHECK(attempts.back().record.session_id == replace_a_id);
+		CHECK(attempts.back().record.status == core::SessionStatus::Errored);
+		CHECK(accepted.size() == accepted_before_replace_a_fail);
+
+		const std::optional<core::SessionRecord> still_replace_a =
+			coordinator.active_session_snapshot();
+		REQUIRE(still_replace_a.has_value());
+		CHECK(still_replace_a->session_id == replace_a_id);
+		CHECK(still_replace_a->started_timestamp_seconds == doctest::Approx(3000.0));
+		CHECK(still_replace_a->status == core::SessionStatus::Ok);
+		CHECK(still_replace_a->error_count == 1U);
+
+		fake_now.store(3020.0, std::memory_order_relaxed);
+		script = {core::Status::success(), core::Status::success()};
+		REQUIRE(
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue).ok());
+		REQUIRE(accepted.size() == accepted_before_replace_a_fail + 2U);
+		CHECK(accepted[accepted_before_replace_a_fail].session_id == replace_a_id);
+		CHECK(accepted[accepted_before_replace_a_fail].status == core::SessionStatus::Errored);
+		CHECK(accepted[accepted_before_replace_a_fail].error_count == 1U);
+		const std::string replace_b_id = accepted[accepted_before_replace_a_fail + 1U].session_id;
+		CHECK(replace_b_id != replace_a_id);
+		CHECK(accepted[accepted_before_replace_a_fail + 1U].status == core::SessionStatus::Ok);
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == replace_b_id);
+
+		// 4. Replacement where predecessor terminal succeeds and successor start fails:
+		// predecessor stays closed, no session is active, and retry starts one fresh session.
+		const std::size_t attempts_before_b_fail = attempts.size();
+		const std::size_t accepted_before_b_fail = accepted.size();
+		fake_now.store(4000.0, std::memory_order_relaxed);
+		script = {core::Status::success(), injected_failure};
+		const core::Status replace_b_fail =
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue);
+		CHECK(replace_b_fail.code == failure_code);
+		REQUIRE(attempts.size() == attempts_before_b_fail + 2U);
+		CHECK(attempts[attempts_before_b_fail].record.session_id == replace_b_id);
+		CHECK(attempts[attempts_before_b_fail].record.status == core::SessionStatus::Exited);
+		CHECK(attempts[attempts_before_b_fail].status.ok());
+		CHECK(attempts[attempts_before_b_fail + 1U].record.session_id != replace_b_id);
+		CHECK(attempts[attempts_before_b_fail + 1U].record.status == core::SessionStatus::Ok);
+		CHECK(attempts[attempts_before_b_fail + 1U].status.code == failure_code);
+		REQUIRE(accepted.size() == accepted_before_b_fail + 1U);
+		CHECK(accepted.back().session_id == replace_b_id);
+		CHECK(accepted.back().status == core::SessionStatus::Exited);
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+
+		// Retrying start_session now enqueues ONLY the new session (never re-ends replace_b_id).
+		fake_now.store(4010.0, std::memory_order_relaxed);
+		script = {core::Status::success()};
+		REQUIRE(
+			coordinator.start_session(core::LifecycleState::Running, cfg, scripted_enqueue).ok());
+		REQUIRE(attempts.size() == attempts_before_b_fail + 3U);
+		CHECK(attempts.back().record.status == core::SessionStatus::Ok);
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == accepted.back().session_id);
+	}
+
+	// 5. Missing sink, candidate validation failure, and deliberate non-emitting teardown.
+	{
+		std::atomic<double> fake_now{5000.0};
+		SessionCoordinator coordinator([&]() { return fake_now.load(std::memory_order_relaxed); });
+		std::vector<core::SessionRecord> calls;
+		auto ok_enqueue = [&](core::SessionRecord session) {
+			calls.push_back(std::move(session));
+			return core::Status::success();
+		};
+
+		REQUIRE(coordinator.start_session(core::LifecycleState::Running, cfg, ok_enqueue).ok());
+		REQUIRE(calls.size() == 1U);
+		const std::string active_id = calls[0].session_id;
+
+		// Missing sink on start_session preserves active predecessor without ending it.
+		CHECK(coordinator.start_session(core::LifecycleState::Running, cfg, {}).code ==
+			  core::ErrorCode::ShuttingDown);
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == active_id);
+		CHECK(calls.size() == 1U);
+
+		// Invalid candidate config preserves active predecessor without ending it.
+		core::ObserveConfig bad_cfg = cfg;
+		bad_cfg.common.release = std::string(4096U, 'x');
+		CHECK_FALSE(
+			coordinator.start_session(core::LifecycleState::Running, bad_cfg, ok_enqueue).ok());
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == active_id);
+		CHECK(calls.size() == 1U);
+
+		// Non-finite clock on candidate preserves active predecessor without ending it.
+		fake_now.store(std::numeric_limits<double>::quiet_NaN(), std::memory_order_relaxed);
+		CHECK(coordinator.start_session(core::LifecycleState::Running, cfg, ok_enqueue).code ==
+			  core::ErrorCode::NonFiniteNumber);
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == active_id);
+		CHECK(calls.size() == 1U);
+		fake_now.store(5010.0, std::memory_order_relaxed);
+
+		// Missing sink on emitting end_session returns ShuttingDown and preserves active session.
+		CHECK(coordinator.end_session(true, {}).code == core::ErrorCode::ShuttingDown);
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == active_id);
+
+		// Deliberate non-emitting teardown clears intentionally and succeeds without emitting.
+		CHECK(coordinator.end_session(false, {}).ok());
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+		CHECK(calls.size() == 1U);
+
+		// Explicit clear_active_session clears intentionally without emitting.
+		REQUIRE(coordinator.start_session(core::LifecycleState::Running, cfg, ok_enqueue).ok());
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		coordinator.clear_active_session();
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+		CHECK(calls.size() == 2U);
+	}
+
+	// 6. Reentrant identity guards and bounded recursion.
+	{
+		std::atomic<double> fake_now{6000.0};
+		SessionCoordinator coordinator([&]() { return fake_now.load(std::memory_order_relaxed); });
+
+		// 6a. Reentrant start(C) during start(B) whose outer enqueue fails must NOT undo C.
+		std::string nested_c_id;
+		bool did_nested_start = false;
+		const core::Status outer_fail = coordinator.start_session(
+			core::LifecycleState::Running, cfg, [&](core::SessionRecord session) -> core::Status {
+				if (!did_nested_start) {
+					did_nested_start = true;
+					REQUIRE(coordinator
+								.start_session(core::LifecycleState::Running, cfg,
+											   [&](core::SessionRecord inner) -> core::Status {
+												   if (inner.status == core::SessionStatus::Ok) {
+													   nested_c_id = inner.session_id;
+												   }
+												   return core::Status::success();
+											   })
+								.ok());
+					return core::Status::failure(core::ErrorCode::QueueFull, "outer start full");
+				}
+				(void)session;
+				return core::Status::success();
+			});
+		CHECK(outer_fail.code == core::ErrorCode::QueueFull);
+		REQUIRE_FALSE(nested_c_id.empty());
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == nested_c_id);
+
+		// 6b. Reentrant start(D) during end(C) whose outer enqueue fails must NOT overwrite D.
+		std::string nested_d_id;
+		bool did_nested_during_end = false;
+		const core::Status end_fail_with_reentrant_start =
+			coordinator.end_session(true, [&](core::SessionRecord /*ending*/) -> core::Status {
+				if (!did_nested_during_end) {
+					did_nested_during_end = true;
+					REQUIRE(coordinator
+								.start_session(core::LifecycleState::Running, cfg,
+											   [&](core::SessionRecord inner) -> core::Status {
+												   nested_d_id = inner.session_id;
+												   return core::Status::success();
+											   })
+								.ok());
+				}
+				return core::Status::failure(core::ErrorCode::QueueFull, "outer end full");
+			});
+		CHECK(end_fail_with_reentrant_start.code == core::ErrorCode::QueueFull);
+		REQUIRE_FALSE(nested_d_id.empty());
+		REQUIRE(coordinator.active_session_snapshot().has_value());
+		CHECK(coordinator.active_session_snapshot()->session_id == nested_d_id);
+
+		// 6c. Reentrant start(E) + end(E) during end(D) whose outer enqueue fails must NOT
+		// resurrect stale D.
+		bool did_start_and_end = false;
+		const core::Status end_fail_after_cycle =
+			coordinator.end_session(true, [&](core::SessionRecord /*ending*/) -> core::Status {
+				if (!did_start_and_end) {
+					did_start_and_end = true;
+					REQUIRE(coordinator
+								.start_session(
+									core::LifecycleState::Running, cfg,
+									[](core::SessionRecord) { return core::Status::success(); })
+								.ok());
+					REQUIRE(
+						coordinator
+							.end_session(
+								true, [](core::SessionRecord) { return core::Status::success(); })
+							.ok());
+				}
+				return core::Status::failure(core::ErrorCode::QueueFull, "stale outer end");
+			});
+		CHECK(end_fail_after_cycle.code == core::ErrorCode::QueueFull);
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+
+		// 6d. Reentrant failing end(F) during start(F) whose outer start ALSO fails must still
+		// roll back phantom F.
+		bool did_failing_reentrant_end = false;
+		const core::Status double_fail = coordinator.start_session(
+			core::LifecycleState::Running, cfg, [&](core::SessionRecord /*session*/) {
+				if (!did_failing_reentrant_end) {
+					did_failing_reentrant_end = true;
+					CHECK(coordinator
+							  .end_session(true,
+										   [](core::SessionRecord) {
+											   return core::Status::failure(
+												   core::ErrorCode::QueueFull, "inner end full");
+										   })
+							  .code == core::ErrorCode::QueueFull);
+				}
+				return core::Status::failure(core::ErrorCode::QueueFull, "outer start full");
+			});
+		CHECK(double_fail.code == core::ErrorCode::QueueFull);
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+
+		// 6e. Unbounded recursive reentrant start_session is bounded and returns InternalError.
+		int recursive_calls = 0;
+		std::function<core::Status(core::SessionRecord)> recursive_sink;
+		recursive_sink = [&](core::SessionRecord session) -> core::Status {
+			if (session.status == core::SessionStatus::Ok) {
+				++recursive_calls;
+				const core::Status nested =
+					coordinator.start_session(core::LifecycleState::Running, cfg, recursive_sink);
+				if (nested.code == core::ErrorCode::InternalError) {
+					return nested;
+				}
+			}
+			return core::Status::success();
+		};
+		const core::Status bounded_status =
+			coordinator.start_session(core::LifecycleState::Running, cfg, recursive_sink);
+		CHECK(bounded_status.code == core::ErrorCode::InternalError);
+		CHECK(recursive_calls <= 9);
+		coordinator.clear_active_session();
+	}
+
+	// 7. Concurrent stress with intermittent QueueFull / ShuttingDown rejections (ASan/TSan):
+	// accepted records must always have strictly paired Ok -> single terminal per session_id.
+	{
+		std::atomic<double> fake_now{7000.0};
+		SessionCoordinator coordinator([&]() { return fake_now.load(std::memory_order_relaxed); });
+		std::mutex sink_mutex;
+		std::vector<core::SessionRecord> accepted_records;
+		std::atomic<uint64_t> call_counter{0U};
+
+		auto flaky_enqueue = [&](core::SessionRecord session) -> core::Status {
+			const uint64_t seq = call_counter.fetch_add(1U, std::memory_order_relaxed);
+			if ((seq % 3U) == 0U) {
+				return core::Status::failure((seq % 2U) == 0U ? core::ErrorCode::QueueFull
+															  : core::ErrorCode::ShuttingDown,
+											 "intermittent failure");
+			}
+			std::lock_guard<std::mutex> lock(sink_mutex);
+			accepted_records.push_back(std::move(session));
+			return core::Status::success();
+		};
+
+		std::vector<std::thread> workers;
+		for (int t = 0; t < 4; ++t) {
+			workers.emplace_back([&, t]() {
+				for (int i = 0; i < 60; ++i) {
+					if ((i + t) % 3 == 0) {
+						(void)coordinator.start_session(core::LifecycleState::Running, cfg,
+														flaky_enqueue);
+					} else if ((i + t) % 3 == 1) {
+						coordinator.increment_active_session_errors();
+					} else {
+						(void)coordinator.end_session(true, flaky_enqueue);
+					}
+					(void)coordinator.active_session_snapshot();
+				}
+			});
+		}
+		for (std::thread &th : workers) {
+			th.join();
+		}
+
+		// Final reliable end closes whatever active session remains (if any).
+		REQUIRE(coordinator
+					.end_session(true,
+								 [&](core::SessionRecord session) {
+									 std::lock_guard<std::mutex> lock(sink_mutex);
+									 accepted_records.push_back(std::move(session));
+									 return core::Status::success();
+								 })
+					.ok());
+		CHECK_FALSE(coordinator.active_session_snapshot().has_value());
+
+		std::set<std::string> started_ids;
+		std::set<std::string> ended_ids;
+		for (const core::SessionRecord &record : accepted_records) {
+			if (record.status == core::SessionStatus::Ok) {
+				CHECK(started_ids.count(record.session_id) == 0U);
+				CHECK(ended_ids.count(record.session_id) == 0U);
+				started_ids.insert(record.session_id);
+			} else {
+				CHECK(started_ids.count(record.session_id) == 1U);
+				CHECK(ended_ids.count(record.session_id) == 0U);
+				ended_ids.insert(record.session_id);
+			}
+		}
+		CHECK(started_ids == ended_ids);
+	}
 }
 
 TEST_CASE("DeliveryEngineBackendSink standalone lifecycle, stage-1 overflow, and shutdown stats") {
@@ -923,6 +1435,7 @@ TEST_CASE("ProducerPipeline and ObserveRuntimeHub characterize all 6 producer pa
 		CHECK(hub.capture_transaction(make_valid_transaction()).code == core::ErrorCode::QueueFull);
 		CHECK(hub.capture_feedback(make_valid_feedback()).code == core::ErrorCode::QueueFull);
 		CHECK(hub.start_session().code == core::ErrorCode::QueueFull);
+		CHECK_FALSE(hub.active_session_snapshot().has_value());
 
 		CHECK(hub.delivery_stats().rejected_queue_full == 6U);
 		const std::vector<MainThreadEvent> drops = hub.drain_main_thread_events();
@@ -931,7 +1444,9 @@ TEST_CASE("ProducerPipeline and ObserveRuntimeHub characterize all 6 producer pa
 		CHECK(drops[5].discard_reason == core::DiscardReason::QueueOverflow);
 		CHECK(drops[5].category == core::TelemetryCategory::Session);
 		sink->set_enqueue_override(core::Status::success());
-		(void)hub.end_session();
+		const std::size_t sessions_before_noop_end = sink->sessions().size();
+		CHECK(hub.end_session().ok());
+		CHECK(sink->sessions().size() == sessions_before_noop_end);
 	}
 
 	// 7. Sampled out (`error_sample_rate = 0.0`): increments sampled_out, skips enricher & hook.
@@ -1315,4 +1830,239 @@ TEST_CASE("ProducerPipeline standalone covers hook exceptions, post-hook ID refi
 	const core::CaptureResult no_sink = pipeline.capture_event(make_valid_event("no sink"));
 	CHECK(no_sink.code == core::ErrorCode::ShuttingDown);
 	CHECK(pipeline.counters().rejected_shutting_down.load() == 1U);
+}
+
+TEST_CASE("ObserveRuntimeHub and ProducerPipeline preserve session state, counters, and "
+		  "diagnostics across QueueFull, ShuttingDown, shutdown, and reinitialization") {
+	// 1. Manual start, end, and replacement failures with both QueueFull and ShuttingDown.
+	const core::ErrorCode failure_codes[] = {
+		core::ErrorCode::QueueFull,
+		core::ErrorCode::ShuttingDown,
+	};
+	for (const core::ErrorCode failure_code : failure_codes) {
+		ObserveRuntimeHub hub;
+		auto sink = std::make_shared<RecordingFakeSink>();
+		hub.set_backend_sink(sink);
+		REQUIRE(hub.initialize(make_valid_config()).ok());
+
+		const core::Status fail_status =
+			core::Status::failure(failure_code, "scripted session failure");
+		const bool expect_queue_full = (failure_code == core::ErrorCode::QueueFull);
+		uint64_t expected_accepted = 0U;
+		uint64_t expected_queue_full = 0U;
+		uint64_t expected_shutting_down = 0U;
+
+		auto check_counters = [&]() {
+			const DeliveryStatsSnapshot stats = hub.delivery_stats();
+			CHECK(stats.accepted == expected_accepted);
+			CHECK(stats.rejected_queue_full == expected_queue_full);
+			CHECK(stats.rejected_shutting_down == expected_shutting_down);
+		};
+
+		// 1a. Rejected start leaves no phantom session and accounts once.
+		sink->set_session_enqueue_script({fail_status});
+		CHECK(hub.start_session().code == failure_code);
+		CHECK_FALSE(hub.active_session_snapshot().has_value());
+		if (expect_queue_full) {
+			++expected_queue_full;
+		} else {
+			++expected_shutting_down;
+		}
+		check_counters();
+		{
+			const std::vector<MainThreadEvent> drained = hub.drain_main_thread_events();
+			if (expect_queue_full) {
+				REQUIRE(drained.size() == 1U);
+				CHECK(drained[0].kind == MainThreadEvent::Kind::TelemetryDropped);
+				CHECK(drained[0].discard_reason == core::DiscardReason::QueueOverflow);
+				CHECK(drained[0].category == core::TelemetryCategory::Session);
+			} else {
+				CHECK(drained.empty());
+			}
+		}
+
+		// Retry start succeeds with one Ok record.
+		REQUIRE(hub.start_session().ok());
+		++expected_accepted;
+		check_counters();
+		REQUIRE(hub.active_session_snapshot().has_value());
+		const std::string session_a_id = hub.active_session_snapshot()->session_id;
+		const double session_a_start = hub.active_session_snapshot()->started_timestamp_seconds;
+		REQUIRE(sink->sessions().size() == 1U);
+		CHECK(sink->sessions()[0].session_id == session_a_id);
+		CHECK(sink->sessions()[0].status == core::SessionStatus::Ok);
+
+		// Capture an error event to bump session error_count to 1.
+		REQUIRE(hub.capture_event(make_valid_event("session err", core::SeverityLevel::Error))
+					.accepted());
+		++expected_accepted;
+		REQUIRE(hub.active_session_snapshot().has_value());
+		CHECK(hub.active_session_snapshot()->error_count == 1U);
+
+		// 1b. Rejected end preserves ID, start time, and error count.
+		sink->set_session_enqueue_script({fail_status});
+		CHECK(hub.end_session().code == failure_code);
+		if (expect_queue_full) {
+			++expected_queue_full;
+		} else {
+			++expected_shutting_down;
+		}
+		check_counters();
+		(void)hub.drain_main_thread_events();
+		REQUIRE(hub.active_session_snapshot().has_value());
+		CHECK(hub.active_session_snapshot()->session_id == session_a_id);
+		CHECK(hub.active_session_snapshot()->started_timestamp_seconds ==
+			  doctest::Approx(session_a_start));
+		CHECK(hub.active_session_snapshot()->error_count == 1U);
+
+		// 1c. Replacement where A's terminal fails never enqueues B.
+		const std::size_t attempts_before_replace_fail = sink->session_enqueue_attempts().size();
+		sink->set_session_enqueue_script({fail_status});
+		CHECK(hub.start_session().code == failure_code);
+		if (expect_queue_full) {
+			++expected_queue_full;
+		} else {
+			++expected_shutting_down;
+		}
+		check_counters();
+		(void)hub.drain_main_thread_events();
+		REQUIRE(sink->session_enqueue_attempts().size() == attempts_before_replace_fail + 1U);
+		CHECK(sink->session_enqueue_attempts().back().record.session_id == session_a_id);
+		CHECK(sink->session_enqueue_attempts().back().record.status ==
+			  core::SessionStatus::Errored);
+		REQUIRE(hub.active_session_snapshot().has_value());
+		CHECK(hub.active_session_snapshot()->session_id == session_a_id);
+		CHECK(hub.active_session_snapshot()->error_count == 1U);
+
+		// 1d. Replacement where A's terminal succeeds and B's start fails: A stays closed, no
+		// active session, counters reflect +1 accepted and +1 rejection.
+		sink->set_session_enqueue_script({core::Status::success(), fail_status});
+		CHECK(hub.start_session().code == failure_code);
+		++expected_accepted;
+		if (expect_queue_full) {
+			++expected_queue_full;
+		} else {
+			++expected_shutting_down;
+		}
+		check_counters();
+		(void)hub.drain_main_thread_events();
+		CHECK_FALSE(hub.active_session_snapshot().has_value());
+		REQUIRE(sink->sessions().size() == 2U);
+		CHECK(sink->sessions()[1].session_id == session_a_id);
+		CHECK(sink->sessions()[1].status == core::SessionStatus::Errored);
+		CHECK(sink->sessions()[1].error_count == 1U);
+
+		// Retry start_session starts one fresh session without re-ending A.
+		REQUIRE(hub.start_session().ok());
+		++expected_accepted;
+		check_counters();
+		REQUIRE(sink->sessions().size() == 3U);
+		CHECK(sink->sessions()[2].status == core::SessionStatus::Ok);
+		CHECK(sink->sessions()[2].session_id != session_a_id);
+		REQUIRE(hub.shutdown(1000U).ok());
+		CHECK_FALSE(hub.active_session_snapshot().has_value());
+	}
+
+	// 2. Automatic start failure during initialize surfaces a redacted warning diagnostic and
+	// leaves no phantom session.
+	for (const core::ErrorCode failure_code : failure_codes) {
+		ObserveRuntimeHub hub;
+		auto sink = std::make_shared<RecordingFakeSink>();
+		hub.set_backend_sink(sink);
+
+		core::ObserveConfig auto_cfg = make_valid_config();
+		auto_cfg.auto_session_tracking = true;
+		sink->set_session_enqueue_script(
+			{core::Status::failure(failure_code, "init fail with " + auto_cfg.project_key)});
+
+		REQUIRE(hub.initialize(auto_cfg).ok());
+		CHECK(hub.is_initialized());
+		CHECK_FALSE(hub.active_session_snapshot().has_value());
+		CHECK(sink->sessions().empty());
+
+		const std::vector<MainThreadEvent> events = hub.drain_main_thread_events();
+		bool saw_init_warning = false;
+		for (const MainThreadEvent &ev : events) {
+			if (ev.kind == MainThreadEvent::Kind::SdkDiagnostic &&
+				ev.diagnostic_level == core::SeverityLevel::Warning) {
+				saw_init_warning = true;
+				CHECK(ev.message.find("Automatic session start during initialization failed") !=
+					  std::string::npos);
+				CHECK(ev.message.find(auto_cfg.project_key) == std::string::npos);
+				CHECK(ev.message.find("[REDACTED]") != std::string::npos);
+			}
+		}
+		CHECK(saw_init_warning);
+
+		// Shutting down afterwards must NOT emit a terminal session for the unstarted session.
+		const std::size_t attempts_before_shutdown = sink->session_enqueue_attempts().size();
+		REQUIRE(hub.shutdown(1000U).ok());
+		CHECK(sink->session_enqueue_attempts().size() == attempts_before_shutdown);
+		CHECK(sink->sessions().empty());
+		CHECK_FALSE(hub.active_session_snapshot().has_value());
+	}
+
+	// 3. Automatic end failure during synchronous shutdown and shutdown_async surfaces a warning
+	// diagnostic and clears active session so no stale state crosses shutdown and reinitialization.
+	for (const bool use_async_shutdown : {false, true}) {
+		for (const core::ErrorCode failure_code : failure_codes) {
+			ObserveRuntimeHub hub;
+			auto sink = std::make_shared<RecordingFakeSink>();
+			hub.set_backend_sink(sink);
+
+			core::ObserveConfig auto_cfg = make_valid_config();
+			auto_cfg.auto_session_tracking = true;
+			REQUIRE(hub.initialize(auto_cfg).ok());
+			REQUIRE(hub.active_session_snapshot().has_value());
+			const std::string initial_id = hub.active_session_snapshot()->session_id;
+			(void)hub.drain_main_thread_events();
+
+			sink->set_session_enqueue_script(
+				{core::Status::failure(failure_code, "shutdown end fail " + auto_cfg.project_key)});
+
+			if (use_async_shutdown) {
+				std::shared_ptr<OperationState> shut_op = hub.shutdown_async(1000U);
+				REQUIRE(shut_op != nullptr);
+				REQUIRE(wait_until([&]() { return shut_op->is_done(); }));
+				CHECK(shut_op->get_error_code() == core::ErrorCode::Ok);
+			} else {
+				REQUIRE(hub.shutdown(1000U).ok());
+			}
+
+			CHECK(hub.lifecycle_state() == core::LifecycleState::Stopped);
+			CHECK_FALSE(hub.active_session_snapshot().has_value());
+
+			const std::vector<MainThreadEvent> events = hub.drain_main_thread_events();
+			bool saw_shutdown_warning = false;
+			for (const MainThreadEvent &ev : events) {
+				if (ev.kind == MainThreadEvent::Kind::SdkDiagnostic &&
+					ev.diagnostic_level == core::SeverityLevel::Warning) {
+					saw_shutdown_warning = true;
+					CHECK(ev.message.find("Automatic session end during shutdown failed") !=
+						  std::string::npos);
+					CHECK(ev.message.find(auto_cfg.project_key) == std::string::npos);
+					CHECK(ev.message.find("[REDACTED]") != std::string::npos);
+				}
+			}
+			CHECK(saw_shutdown_warning);
+
+			// Reinitialize with auto_session_tracking = false: no stale session may survive!
+			core::ObserveConfig reinit_cfg = make_valid_config();
+			reinit_cfg.auto_session_tracking = false;
+			REQUIRE(hub.initialize(reinit_cfg).ok());
+			CHECK_FALSE(hub.active_session_snapshot().has_value());
+
+			// Calling end_session after reinit must be a no-op and never emit the stale session.
+			const std::size_t sessions_before = sink->sessions().size();
+			REQUIRE(hub.end_session().ok());
+			CHECK(sink->sessions().size() == sessions_before);
+			for (const core::SessionRecord &record : sink->sessions()) {
+				if (record.session_id == initial_id) {
+					CHECK(record.status == core::SessionStatus::Ok);
+				}
+			}
+
+			REQUIRE(hub.shutdown(1000U).ok());
+		}
+	}
 }

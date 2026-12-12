@@ -226,6 +226,8 @@ public:
 	[[nodiscard]] core::Status start_session();
 	/// Ends the active session if one exists. Thread-safe.
 	[[nodiscard]] core::Status end_session();
+	/// Returns a thread-safe snapshot copy of the currently active session, if any.
+	[[nodiscard]] std::optional<core::SessionRecord> active_session_snapshot() const;
 
 	/// Queues an internal SDK diagnostic event for main-thread signal emission. Thread-safe.
 	void record_diagnostic(core::SeverityLevel level, std::string message);

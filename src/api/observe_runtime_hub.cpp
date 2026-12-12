@@ -302,6 +302,7 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	}
 
 	if (!config.enabled) {
+		session_coordinator_.clear_active_session();
 		return core::Status::success();
 	}
 
@@ -331,6 +332,7 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		dropped_child_spans_ = 0U;
 	}
 	dispatcher_.reset_for_generation(next_generation);
+	session_coordinator_.clear_active_session();
 
 	if (const core::Status complete_status = lifecycle_.complete_initialize();
 		!complete_status.ok()) {
@@ -343,7 +345,12 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	}
 
 	if (config.auto_session_tracking) {
-		(void)start_session();
+		if (const core::Status session_status = start_session(); !session_status.ok()) {
+			record_diagnostic(core::SeverityLevel::Warning,
+							  "Automatic session start during initialization failed (" +
+								  std::string(core::error_code_name(session_status.code)) + "): " +
+								  redact_project_key(session_status.message, config.project_key));
+		}
 	}
 
 	{
@@ -471,13 +478,21 @@ void ObserveRuntimeHub::run_shutdown_preamble(core::LifecycleState previous_stat
 	}
 
 	if (previous_state == core::LifecycleState::Running) {
-		(void)end_session();
+		if (const core::Status end_status = end_session(); !end_status.ok()) {
+			record_diagnostic(
+				core::SeverityLevel::Warning,
+				"Automatic session end during shutdown failed (" +
+					std::string(core::error_code_name(end_status.code)) +
+					"): " + redact_project_key(end_status.message, previous_config.project_key));
+		}
 	}
 
 	(void)lifecycle_.begin_shutdown();
+	session_coordinator_.clear_active_session();
 }
 
 void ObserveRuntimeHub::finalize_shutdown_teardown(const core::Status &sink_status) {
+	session_coordinator_.clear_active_session();
 	std::vector<std::shared_ptr<OperationState>> waiters;
 	{
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
@@ -719,6 +734,10 @@ core::Status ObserveRuntimeHub::end_session() {
 		[this](core::SessionRecord session) {
 			return producer_pipeline_.enqueue_session(std::move(session));
 		});
+}
+
+std::optional<core::SessionRecord> ObserveRuntimeHub::active_session_snapshot() const {
+	return session_coordinator_.active_session_snapshot();
 }
 
 void ObserveRuntimeHub::record_diagnostic(core::SeverityLevel level, std::string message) {

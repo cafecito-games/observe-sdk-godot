@@ -485,6 +485,23 @@ core::CaptureResult ProducerPipeline::add_breadcrumb(core::BreadcrumbRecord brea
 }
 
 core::Status ProducerPipeline::enqueue_session(core::SessionRecord session) {
+	if (deps_.lifecycle != nullptr) {
+		const core::LifecycleState state = deps_.lifecycle->state();
+		if (state != core::LifecycleState::Running) {
+			if (state == core::LifecycleState::ShuttingDown) {
+				counters_.record_rejected_shutting_down();
+				return core::Status::failure(core::ErrorCode::ShuttingDown,
+											 "Observe SDK is shutting down.");
+			}
+			if (state == core::LifecycleState::Disabled) {
+				counters_.record_rejected_disabled();
+				return core::Status::failure(core::ErrorCode::Disabled, "Observe SDK is disabled.");
+			}
+			counters_.record_rejected_disabled();
+			return core::Status::failure(core::ErrorCode::NotInitialized,
+										 "Observe SDK is not initialized.");
+		}
+	}
 	std::shared_ptr<TelemetryBackendSink> sink_copy =
 		deps_.sink_provider ? deps_.sink_provider() : nullptr;
 	const core::Status enqueue_status =
@@ -496,6 +513,8 @@ core::Status ProducerPipeline::enqueue_session(core::SessionRecord session) {
 	} else if (enqueue_status.code == core::ErrorCode::QueueFull) {
 		counters_.record_rejected_queue_full();
 		record_drop(core::DiscardReason::QueueOverflow, core::TelemetryCategory::Session);
+	} else if (enqueue_status.code == core::ErrorCode::ShuttingDown) {
+		counters_.record_rejected_shutting_down();
 	}
 	return enqueue_status;
 }
