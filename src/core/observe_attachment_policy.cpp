@@ -589,7 +589,7 @@ read_bounded_recent_log(const std::filesystem::path &path,
 		return result;
 	}
 
-	struct stat file_stat {};
+	struct stat file_stat = {};
 	if (::fstat(fd, &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
 		::close(fd);
 		result.status = Status::failure(ErrorCode::PathRejected,

@@ -377,7 +377,7 @@ constexpr std::size_t kDefaultMaxQuarantineBytes = std::size_t{4} * 1024U * 1024
 		return normalize_status;
 	}
 
-	struct stat root_stat {};
+	struct stat root_stat = {};
 	bool created_directory = false;
 	if (::lstat(normalized_root.c_str(), &root_stat) == 0) {
 		if (S_ISLNK(root_stat.st_mode)) {
@@ -784,7 +784,7 @@ category_from_item_type(std::string_view item_type) noexcept {
 		return core::Status::failure(core::ErrorCode::IoError, "failed to open spool file");
 	}
 
-	struct stat st {};
+	struct stat st = {};
 	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
 		::close(fd);
 		return core::Status::failure(core::ErrorCode::PathRejected,
@@ -910,7 +910,7 @@ SpoolDirectoryResult derive_default_spool_directory(const std::filesystem::path 
 		base_path / "observe" / "spool" / destination_hash,
 	};
 	for (const std::filesystem::path &candidate : managed_chain) {
-		struct stat candidate_stat {};
+		struct stat candidate_stat = {};
 		if (::lstat(candidate.c_str(), &candidate_stat) == 0) {
 			if (S_ISLNK(candidate_stat.st_mode)) {
 				result.status =
@@ -1339,7 +1339,7 @@ void SpoolStore::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
 		if (name == "." || name == "..") {
 			continue;
 		}
-		struct stat st {};
+		struct stat st = {};
 		if (::fstatat(qdir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
 			continue;
 		}
@@ -1385,7 +1385,7 @@ void SpoolStore::quarantine_regular_file_locked(const std::filesystem::path &sou
 	}
 
 	const std::filesystem::path qdir = quarantine_directory();
-	struct stat qstat {};
+	struct stat qstat = {};
 	if (::lstat(qdir.c_str(), &qstat) == 0) {
 		if (S_ISLNK(qstat.st_mode) || !S_ISDIR(qstat.st_mode)) {
 			// Refuse to follow a symlinked or non-directory quarantine path; remove corrupt entry
@@ -1469,7 +1469,7 @@ SpoolReconcileResult SpoolStore::reconcile() {
 		return result;
 	}
 
-	struct stat quarantine_stat {};
+	struct stat quarantine_stat = {};
 	if (::fstatat(dir_fd, "quarantine", &quarantine_stat, AT_SYMLINK_NOFOLLOW) == 0) {
 		if (S_ISLNK(quarantine_stat.st_mode) || !S_ISDIR(quarantine_stat.st_mode)) {
 			::close(dir_fd);
@@ -1507,7 +1507,7 @@ SpoolReconcileResult SpoolStore::reconcile() {
 	std::vector<SpoolEntry> candidates;
 	for (const std::string &name : names) {
 		const std::filesystem::path full_path = config_.directory / name;
-		struct stat st {};
+		struct stat st = {};
 		if (::lstat(full_path.c_str(), &st) != 0) {
 			continue;
 		}
@@ -1750,7 +1750,7 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 	}
 
 	const std::filesystem::path target_path = config_.directory / filename;
-	struct stat pre_stat {};
+	struct stat pre_stat = {};
 	const bool existed_before = (::lstat(target_path.c_str(), &pre_stat) == 0);
 
 	const core::Status write_status = config_.atomic_write_override
@@ -1758,7 +1758,7 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 										  : platform::atomic_write_file(target_path, bytes);
 	if (!write_status.ok()) {
 		result.status = write_status;
-		struct stat landed_stat {};
+		struct stat landed_stat = {};
 		const bool target_present = (::lstat(target_path.c_str(), &landed_stat) == 0);
 		const bool newly_landed =
 			target_present && (!existed_before || landed_stat.st_ino != pre_stat.st_ino);
@@ -1911,7 +1911,7 @@ core::Status SpoolStore::quarantine_entry(const std::string &filename) {
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	const std::filesystem::path target = config_.directory / filename;
-	struct stat file_stat {};
+	struct stat file_stat = {};
 	if (::lstat(target.c_str(), &file_stat) == 0) {
 		if (S_ISREG(file_stat.st_mode)) {
 			const std::size_t file_size =

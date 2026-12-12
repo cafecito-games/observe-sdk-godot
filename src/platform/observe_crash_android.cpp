@@ -1551,7 +1551,7 @@ discover_android_recovery_artifacts_bounded(const std::filesystem::path &recover
 		}
 		++inspected;
 
-		struct stat file_stat {};
+		struct stat file_stat = {};
 		if (::lstat(file_path.c_str(), &file_stat) != 0) {
 			continue;
 		}
@@ -1573,7 +1573,7 @@ discover_android_recovery_artifacts_bounded(const std::filesystem::path &recover
 			continue;
 		}
 
-		struct stat opened_stat {};
+		struct stat opened_stat = {};
 		if (::fstat(fd, &opened_stat) != 0 || !S_ISREG(opened_stat.st_mode) ||
 			opened_stat.st_size <= 0 ||
 			static_cast<uint64_t>(opened_stat.st_size) > kMaxAndroidRecoveryArtifactJsonBytes) {
@@ -1635,7 +1635,7 @@ core::Status cleanup_android_recovery_artifact_file(const std::filesystem::path 
 									 "Invalid Android recovery artifact filename");
 	}
 	const std::filesystem::path target_path = recovery_directory / std::string(source_filename);
-	struct stat target_stat {};
+	struct stat target_stat = {};
 	if (::lstat(target_path.c_str(), &target_stat) != 0) {
 		if (errno == ENOENT) {
 			return core::Status::success();
@@ -1720,7 +1720,7 @@ core::Status install_android_native_crash_handler(const AndroidCrashHandlerConfi
 		}
 	}
 
-	struct sigaction action {};
+	struct sigaction action = {};
 	action.sa_sigaction = &android_posix_signal_handler;
 	sigemptyset(&action.sa_mask);
 	action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
