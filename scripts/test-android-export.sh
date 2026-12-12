@@ -645,6 +645,28 @@ EOF
             exit 1
         fi
 
+        # Fail before a long export rather than after it when an installed native variant
+        # is a packaging placeholder instead of a built library.
+        local variant abi installed_library
+        for variant in template_debug template_release; do
+            for abi in arm64-v8a x86_64; do
+                case "${abi}" in
+                    arm64-v8a)
+                        installed_library="${consumer_dir}/addons/observe/bin/android/arm64/libobserve.android.${variant}.arm64.so"
+                        ;;
+                    x86_64)
+                        installed_library="${consumer_dir}/addons/observe/bin/android/x86_64/libobserve.android.${variant}.x86_64.so"
+                        ;;
+                esac
+                if [[ ! -f "${installed_library}" ]]; then
+                    echo "error: gpm install did not place ${installed_library}" >&2
+                    exit 1
+                fi
+                assert_elf_library "${installed_library}" "${abi}" \
+                    "the installed ${abi} ${variant} Observe native library"
+            done
+        done
+
         printf '%s\n' "res://addons/observe/observe.gdextension" \
             > "${consumer_dir}/.godot/extension_list.cfg"
 
@@ -761,22 +783,80 @@ print(len(entries))
 PY
     }
 
+    # Proves a file is a real 64-bit little-endian ELF shared object for the given ABI.
+    # Packaging may substitute placeholders for platforms this host cannot build, so an
+    # expected filename inside an archive is never accepted as evidence on its own.
+    assert_elf_library() {
+        local library_path="$1"
+        local abi="$2"
+        local label="$3"
+
+        python3 - "${library_path}" "${abi}" "${label}" <<'ELFCHECK'
+import sys
+
+library_path, abi, label = sys.argv[1], sys.argv[2], sys.argv[3]
+expected_machine = {"arm64-v8a": 0xB7, "x86_64": 0x3E}[abi]
+
+with open(library_path, "rb") as handle:
+    header = handle.read(20)
+
+if header[:4] != b"\x7fELF":
+    sys.exit(f"error: {label} is not an ELF object (likely a packaging placeholder): {library_path}")
+if header[4] != 2:
+    sys.exit(f"error: {label} is not ELF64: {library_path}")
+if header[5] != 1:
+    sys.exit(f"error: {label} is not little-endian: {library_path}")
+
+object_type = int.from_bytes(header[16:18], "little")
+machine = int.from_bytes(header[18:20], "little")
+if object_type != 3:
+    sys.exit(f"error: {label} is not a shared object (e_type={object_type}): {library_path}")
+if machine != expected_machine:
+    sys.exit(
+        f"error: {label} targets e_machine=0x{machine:x}, expected 0x{expected_machine:x} for {abi}"
+    )
+ELFCHECK
+    }
+
+    native_library_entry() {
+        local lib_prefix="$1"
+        local variant="$2"
+        local abi="$3"
+
+        case "${abi}" in
+            arm64-v8a)
+                printf '%slib/%s/libobserve.android.%s.arm64.so\n' "${lib_prefix}" "${abi}" "${variant}"
+                ;;
+            x86_64)
+                printf '%slib/%s/libobserve.android.%s.x86_64.so\n' "${lib_prefix}" "${abi}" "${variant}"
+                ;;
+            *)
+                echo "error: unsupported ABI: ${abi}" >&2
+                exit 1
+                ;;
+        esac
+    }
+
+    # Asserts the exported artifact ships a real Observe native library per supported ABI.
     assert_native_libraries() {
         local archive="$1"
         local lib_prefix="$2"
         local variant="$3"
+        local extract_dir="$4"
         local listing abi expected
 
+        rm -rf "${extract_dir}"
+        mkdir -p "${extract_dir}"
         listing="$(unzip -Z1 "${archive}")"
         for abi in arm64-v8a x86_64; do
-            case "${abi}" in
-                arm64-v8a) expected="${lib_prefix}lib/${abi}/libobserve.android.${variant}.arm64.so" ;;
-                x86_64) expected="${lib_prefix}lib/${abi}/libobserve.android.${variant}.x86_64.so" ;;
-            esac
+            expected="$(native_library_entry "${lib_prefix}" "${variant}" "${abi}")"
             if ! printf '%s\n' "${listing}" | grep -Fxq "${expected}"; then
                 echo "error: ${archive} is missing the ${abi} Observe native library (${expected})" >&2
                 exit 1
             fi
+            unzip -q -o "${archive}" "${expected}" -d "${extract_dir}"
+            assert_elf_library "${extract_dir}/${expected}" "${abi}" \
+                "the ${abi} Observe native library in $(basename "${archive}")"
         done
     }
 
@@ -810,7 +890,7 @@ PY
     aab_definitions="$(count_bridge_class_definitions "${AAB_PATH}" 'base/dex/*' "${OUTPUT_DIR}/aab-dex")"
     aab_metadata="$(count_bridge_metadata_entries "${OUTPUT_DIR}/aab-manifest.xml")"
     assert_bridge_presence "release AAB base module" "${aab_definitions}" "${aab_metadata}" 1
-    assert_native_libraries "${AAB_PATH}" "base/" "template_release"
+    assert_native_libraries "${AAB_PATH}" "base/" "template_release" "${OUTPUT_DIR}/aab-libs"
     echo "[ok] release AAB keeps the Observe native library for both supported ABIs"
 
     echo "==> [5/6] Exporting a debug APK with both supported ABIs"
@@ -821,7 +901,7 @@ PY
     apk_definitions="$(count_bridge_class_definitions "${APK_PATH}" 'classes*.dex' "${OUTPUT_DIR}/apk-dex")"
     apk_metadata="$(count_bridge_metadata_entries "${OUTPUT_DIR}/apk-manifest.xml")"
     assert_bridge_presence "debug APK" "${apk_definitions}" "${apk_metadata}" 1
-    assert_native_libraries "${APK_PATH}" "" "template_debug"
+    assert_native_libraries "${APK_PATH}" "" "template_debug" "${OUTPUT_DIR}/apk-libs"
     echo "[ok] debug APK keeps the Observe native library for both supported ABIs"
 
     echo "==> [6/6] Disabled-plugin control export"

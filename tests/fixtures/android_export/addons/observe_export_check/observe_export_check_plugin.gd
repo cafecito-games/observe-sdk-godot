@@ -189,6 +189,19 @@ func _check_aar_resolution(export_plugin: EditorExportPlugin) -> void:
 		)
 
 
+## Returns the instance ID of the plugin's live export plugin, or 0 when none is held.
+##
+## The lookup lives in its own frame so no strong reference to the registered instance
+## outlives the call; the returned ID stays valid only while something else still holds
+## the object. That is what lets the lifecycle check below distinguish a real
+## [code]remove_export_plugin()[/code] from a cleared reference.
+func _registered_instance_id(plugin: EditorPlugin) -> int:
+	var registration: Variant = plugin.get("_android_export_plugin")
+	if registration == null:
+		return 0
+	return (registration as Object).get_instance_id()
+
+
 ## Drives the shipped plugin instance through enable -> disable -> re-enable, both
 ## directly and through the editor's own plugin toggle, and proves exactly one live
 ## registration survives each round.
@@ -197,39 +210,54 @@ func _check_registration_lifecycle() -> void:
 	var plugin: EditorPlugin = plugin_script.new()
 
 	_expect(
-		plugin.get("_android_export_plugin") == null,
+		_registered_instance_id(plugin) == 0,
 		"a fresh Observe editor plugin should hold no export plugin"
 	)
 
 	plugin._enter_tree()
-	var first_registration: Variant = plugin.get("_android_export_plugin")
-	_expect(first_registration != null, "_enter_tree() should register an export plugin")
+	var first_registration_id := _registered_instance_id(plugin)
+	_expect(first_registration_id != 0, "_enter_tree() should register an export plugin")
 
 	plugin._enter_tree()
 	_expect(
-		plugin.get("_android_export_plugin") == first_registration,
+		_registered_instance_id(plugin) == first_registration_id,
 		"a repeated _enter_tree() must not replace or duplicate the registration"
 	)
 
 	plugin._exit_tree()
 	_expect(
-		plugin.get("_android_export_plugin") == null,
+		_registered_instance_id(plugin) == 0,
 		"_exit_tree() should clear the export plugin reference"
+	)
+	# Only the editor's own export plugin list can still be holding the instance, so a
+	# surviving object means _exit_tree() cleared the reference without unregistering.
+	_expect(
+		not is_instance_id_valid(first_registration_id),
+		"_exit_tree() must unregister the export plugin, not just clear the reference"
 	)
 
 	# A second _exit_tree() must stay silent rather than removing an absent plugin.
 	plugin._exit_tree()
 	_expect(
-		plugin.get("_android_export_plugin") == null,
+		_registered_instance_id(plugin) == 0,
 		"a repeated _exit_tree() must leave the reference cleared"
 	)
 
 	plugin._enter_tree()
+	var second_registration_id := _registered_instance_id(plugin)
 	_expect(
-		plugin.get("_android_export_plugin") != null,
+		second_registration_id != 0,
 		"re-enabling should register exactly one export plugin again"
 	)
+	_expect(
+		second_registration_id != first_registration_id,
+		"re-enabling should register a fresh instance, not revive the removed one"
+	)
 	plugin._exit_tree()
+	_expect(
+		not is_instance_id_valid(second_registration_id),
+		"the re-enabled export plugin must be unregistered on the next disable"
+	)
 	plugin.free()
 
 	EditorInterface.set_plugin_enabled(_OBSERVE_PLUGIN_NAME, false)
