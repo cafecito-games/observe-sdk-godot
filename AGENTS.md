@@ -45,11 +45,23 @@ demo/                 Standalone consumer/demo project
 tests/                Unit, fixture, integration, and external-project tests
 packaging/            gpm-package.toml; never place it at repository root
 scripts/              Build, staging, packaging, and verification entry points
+skills/               Installable AI agent skills for SDK consumers
 docs/                 Architecture, contracts, guides, and decision records
 ```
 
 Build-time source and vendored dependencies do not belong in `addons/observe`. Release
 packaging always operates on a staged shippable tree.
+
+## Keep consumer skills current
+
+Whenever a public API change, new feature, changed default, or newly discovered best
+practice affects how games use the SDK, update the relevant `skills/*/SKILL.md` guidance
+and examples in the same change. Add a skill for a distinct new workflow when appropriate.
+Keep each skill usable from a consumer project without an SDK source checkout.
+
+Check examples against the public API and exercise changed usage paths, including relevant
+failure cases. Run `npx skills add . --list` from the repository root to verify discovery.
+Keep the README skill list and install instructions in sync.
 
 ## Working with other agents
 

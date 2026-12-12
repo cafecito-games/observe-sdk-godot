@@ -34,10 +34,16 @@ tradeoff.
 
 ## Quickstart
 
+For manual initialization, disable `observe/config/auto_init` in Project Settings.
+Defer startup until Godot finishes adding the initial scene's children.
+
 ```gdscript
 extends Node
 
 func _ready() -> void:
+	_start_observe.call_deferred()
+
+func _start_observe() -> void:
 	var options := ObserveOptions.from_project_settings()
 	options.endpoint = "https://observe.example.com"
 	options.project_id = "my-game"
@@ -157,6 +163,23 @@ gpm install
 > On Apple targets, `SwiftGodot.framework` is embedded exclusively by your own `SwiftGodot`
 > addon; Observe never bundles or declares a second copy
 > ([ADR 0008](docs/decisions/0008-cmake-build-and-platform-floors.md)).
+
+## AI agent skills
+
+From your game project, run the following command and select the skills you want.
+Install the SDK itself separately with [gpm](#installation).
+
+```bash
+npx skills add cafecito-games/observe-sdk-godot
+```
+
+| Skill | Example request |
+| --- | --- |
+| [observe-godot-setup](skills/observe-godot-setup/SKILL.md) | Configure Observe for Android and shut it down cleanly on quit. |
+| [observe-godot-instrument](skills/observe-godot-instrument/SKILL.md) | Trace level loading and capture save failures with scoped context. |
+| [observe-godot-diagnose](skills/observe-godot-diagnose/SKILL.md) | Find out why my accepted events aren't visible in Observe. |
+
+To preview the skills from a local SDK checkout, run `npx skills add . --list` at its root.
 
 ## What you get
 
