@@ -78,7 +78,7 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 	// end it cleanly before installing the new active session; fail closed if the reentrancy
 	// bound is exceeded rather than overwriting an active session without a terminal record.
 	bool installed = false;
-	for (std::size_t attempt = 0U; attempt < 8U; ++attempt) {
+	for (std::size_t attempt = 0U; attempt <= 8U; ++attempt) {
 		{
 			std::lock_guard<std::mutex> lock(session_mutex_);
 			if (!active_session_.has_value()) {
@@ -86,6 +86,9 @@ core::Status SessionCoordinator::start_session(core::LifecycleState state,
 				installed = true;
 				break;
 			}
+		}
+		if (attempt == 8U) {
+			break;
 		}
 		(void)end_session(true, enqueue_session);
 	}
