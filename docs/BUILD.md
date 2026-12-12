@@ -81,6 +81,9 @@ scons tests_only=yes use_tsan=yes -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
 ```
 
 SCons automatically emits `compile_commands.json` into `build/core-debug/` for `clang-tidy`.
+Core CI restores a toolchain- and source-specific SCons cache across the debug, AddressSanitizer,
+and ThreadSanitizer builds. SCons revalidates each restored output against its complete build
+signature, and every doctest binary still executes on every run.
 
 ## 4. Platform builds
 
@@ -171,7 +174,9 @@ task build:android
 Pull-request CI builds `template_debug` for `arm64-v8a` and `x86_64` in parallel with the Java
 plugin build, unit tests, and lint. A final Ubuntu job downloads and re-inspects the combined
 debug payload. Pushes to `main` and manual qualification runs add `template_release` for both
-ABIs and publish the full Android payload for package reproducibility.
+ABIs and publish the full Android payload for package reproducibility. Native compiler caches are
+isolated by pinned NDK fingerprint, ABI, variant, dependency pins, and relevant source inputs;
+restored SCons outputs are revalidated before the build and ELF inspection complete.
 
 ## 5. Generated Godot XML documentation
 

@@ -155,7 +155,9 @@ XML documentation drift, and publishes the artifact consumed by black-box integr
 Pull-request Android CI builds and inspects the debug variant for arm64-v8a and x86_64 in
 parallel with the Java plugin tests and lint. Pushes to `main`, manual qualification, and release
 workflows add every release variant. A final Android gate always reassembles and inspects the
-selected native and plugin payload.
+selected native and plugin payload. Android native compiler caches are isolated by pinned NDK
+toolchain, ABI, variant, and relevant source inputs; restored outputs remain subject to SCons
+signature validation and final ELF inspection.
 
 Pull-request Apple CI builds and inspects the debug variant for macOS arm64, iOS arm64 device,
 and iOS arm64 simulator. Pushes to `main`, manual qualification, and release workflows add every

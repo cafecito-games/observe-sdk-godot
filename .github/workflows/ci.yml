@@ -62,20 +62,45 @@ jobs:
             python3 \
             scons
 
+      - name: Fingerprint core build toolchain
+        id: core-toolchain
+        run: |
+          toolchain_cache_key="$({
+            g++ --version
+            ld --version
+            scons --version
+          } | sha256sum | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache core and sanitizer compiler outputs
+        uses: actions/cache@v4
+        with:
+          path: .cache/scons/core
+          key: core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'src/**', 'tests/**') }}
+          restore-keys: |
+            core-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.core-toolchain.outputs.cache-key }}-
+
       - name: Fetch pinned doctest
         run: ./scripts/fetch-deps.sh doctest
 
       - name: Build and test core-debug
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/core
         run: |
           scons tests_only=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-debug/bin
 
       - name: Build and test core-asan
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/core
         run: |
           scons tests_only=yes use_asan=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-asan/bin
 
       - name: Build and test core-tsan
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/core
         run: |
           scons tests_only=yes use_tsan=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-tsan/bin
@@ -405,11 +430,33 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
             "ndk;${ANDROID_NDK_VERSION}"
 
+      - name: Fingerprint pinned Android native toolchain
+        id: android-toolchain
+        run: |
+          ndk_bin="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "${ndk_bin}/clang++"
+          test -x "${ndk_bin}/llvm-ar"
+          toolchain_cache_key="$({
+            "${ndk_bin}/clang++" --version
+            "${ndk_bin}/llvm-ar" --version
+            scons --version
+          } | sha256sum | awk '{print $1}')"
+          test -n "${toolchain_cache_key}"
+          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
+
       - name: Cache verified dependency downloads
         uses: actions/cache@v4
         with:
           path: .cache/deps
           key: deps-android-native-${{ hashFiles('scripts/deps-manifest.json') }}
+
+      - name: Cache Android native compiler outputs
+        uses: actions/cache@v4
+        with:
+          path: .cache/scons/android/${{ matrix.build_target }}-${{ matrix.build_variant }}
+          key: android-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.android-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-${{ hashFiles('scripts/deps-manifest.json', 'SConstruct', 'scripts/build-android-all.sh', 'scripts/extract-godot-lib.sh', 'src/**') }}
+          restore-keys: |
+            android-scons-${{ runner.os }}-${{ runner.arch }}-${{ steps.android-toolchain.outputs.cache-key }}-${{ matrix.build_target }}-${{ matrix.build_variant }}-
 
       - name: Fetch pinned Android native build dependencies
         run: ./scripts/fetch-deps.sh godot-cpp
@@ -421,6 +468,8 @@ jobs:
           path: .cache/deps/src/godot-api
 
       - name: Build and inspect ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/android/${{ matrix.build_target }}-${{ matrix.build_variant }}
         run: |
           ./scripts/build-android-all.sh \
             --build-target "${{ matrix.build_target }}" \
