@@ -1867,10 +1867,13 @@ core::Status SpoolStore::remove(const std::string &filename) {
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	const core::Status unlink_status = unlink_entry_file_locked(filename);
-	if (const auto it = entries_.find(filename); it != entries_.end()) {
-		current_bytes_ =
-			current_bytes_ >= it->second.size_bytes ? current_bytes_ - it->second.size_bytes : 0U;
-		entries_.erase(it);
+	if (unlink_status.ok()) {
+		if (const auto it = entries_.find(filename); it != entries_.end()) {
+			current_bytes_ = current_bytes_ >= it->second.size_bytes
+								 ? current_bytes_ - it->second.size_bytes
+								 : 0U;
+			entries_.erase(it);
+		}
 	}
 	return unlink_status;
 }

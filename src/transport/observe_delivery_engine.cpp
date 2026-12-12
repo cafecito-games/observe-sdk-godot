@@ -843,6 +843,7 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 	}
 
 	const std::string primary_event_id = event_ids.empty() ? std::string{} : event_ids.front();
+	bool session_strip_attempted = false;
 	bool spool_session_stripped = false;
 	bool spool_removed_for_session_safety = false;
 
@@ -850,6 +851,7 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 		if (spool_ == nullptr || spool_filename.empty() || recovery_id.empty()) {
 			return;
 		}
+		session_strip_attempted = true;
 		const core::Status replace_status =
 			spool_->replace_envelope_bytes(spool_filename, stripped_bytes, /*has_session=*/false);
 		if (replace_status.ok()) {
@@ -891,9 +893,29 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 		// full filesystem). Remove the session-bearing spool file so a restart cannot replay the
 		// already-transmitted crashed session; ledger.json (crashed_session_emitted=true) and the
 		// staged crash artifact remain on disk for event-only recovery on the next launch.
-		(void)spool_->remove(spool_filename);
-		spool_removed_for_session_safety = true;
-		spool_session_stripped = true;
+		const core::Status remove_status = spool_->remove(spool_filename);
+		if (remove_status.ok()) {
+			spool_removed_for_session_safety = true;
+			spool_session_stripped = true;
+			return;
+		}
+		// Even last-resort spool deletion failed (e.g., read-only filesystem). Surface an explicit
+		// error diagnostic and leave removal flags false so later removal attempts are not
+		// suppressed if the filesystem recovers.
+		push_outcome(DeliveryOutcome{
+			.kind = DeliveryOutcome::Kind::Diagnostic,
+			.error_code = remove_status.code,
+			.http_status_code = 0,
+			.sequence = batch_max_seq,
+			.event_ids = event_ids,
+			.message =
+				"failed to remove session-bearing crash recovery spool file '" + spool_filename +
+				"' after spool replacement and ledger guard failed: " + remove_status.message,
+			.discard_reason = core::DiscardReason::NetworkError,
+			.dropped_categories = {},
+			.diagnostic_level = core::SeverityLevel::Error,
+			.synchronous_rejection = false,
+		});
 	};
 
 	if (spool_ != nullptr && !spool_filename.empty() && !recovery_id.empty() &&
@@ -927,20 +949,42 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 					ensure_spooled_session_stripped(*stripped);
 				}
 			}
-			if (spool_removed_for_session_safety) {
+			if (spool_removed_for_session_safety ||
+				(session_strip_attempted && !spool_session_stripped)) {
 				preserve_spool = false;
 			}
 		}
 	} else if (result.permanent_failure && !recovery_id.empty() &&
 			   result.error_code != core::ErrorCode::PermanentFailure) {
 		// Transient/offline retry exhaustion on a crash recovery envelope: preserve the durable
-		// spool file across offline relaunches rather than dropping unacknowledged crash evidence.
-		preserve_spool = !spool_removed_for_session_safety;
+		// spool file across offline relaunches unless a transmitted crashed session could not be
+		// stripped or guarded durably (in which case we must allow spool removal to be retried).
+		preserve_spool = !spool_removed_for_session_safety &&
+						 (!session_strip_attempted || spool_session_stripped);
 	}
 
+	bool final_spool_preserved = preserve_spool;
 	if (result.should_remove_spool && !preserve_spool && !spool_removed_for_session_safety &&
 		spool_ != nullptr && !spool_filename.empty()) {
-		(void)spool_->remove(spool_filename);
+		const core::Status remove_status = spool_->remove(spool_filename);
+		if (!remove_status.ok() && !recovery_id.empty()) {
+			final_spool_preserved = true;
+			push_outcome(DeliveryOutcome{
+				.kind = DeliveryOutcome::Kind::Diagnostic,
+				.error_code = remove_status.code,
+				.http_status_code = 0,
+				.sequence = batch_max_seq,
+				.event_ids = event_ids,
+				.message = "failed to remove crash recovery spool file '" + spool_filename +
+						   "': " + remove_status.message,
+				.discard_reason = core::DiscardReason::NetworkError,
+				.dropped_categories = {},
+				.diagnostic_level = core::SeverityLevel::Error,
+				.synchronous_rejection = false,
+			});
+		} else if (remove_status.ok() && session_strip_attempted && !spool_session_stripped) {
+			spool_removed_for_session_safety = true;
+		}
 	}
 
 	if (result.acknowledged) {
@@ -976,12 +1020,12 @@ EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 				.spool_filename = spool_filename,
 				.includes_crashed_session = includes_crashed_session,
 				.committed_on_disk = true,
-				.spool_preserved = preserve_spool,
+				.spool_preserved = final_spool_preserved,
 				.error_code = result.error_code,
 				.message = result.diagnostic_message,
 			});
 		}
-		const bool recovery_deferred = preserve_spool || spool_removed_for_session_safety;
+		const bool recovery_deferred = final_spool_preserved || spool_removed_for_session_safety;
 		if (!is_client_report_only && !recovery_deferred) {
 			stats_.add_permanent_failures(result.failed_records);
 			for (const CategoryCount &cat : result.dropped_categories) {

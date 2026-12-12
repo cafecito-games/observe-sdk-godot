@@ -252,6 +252,8 @@ public final class ObserveAndroidHttpAdapter {
         }
 
         boolean requestTransmitted = false;
+        int receivedStatusCode = 0;
+        Map<String, String> receivedHeaders = Map.of();
         HttpURLConnection connection = null;
         try {
             var rawConnection = targetUrl.openConnection();
@@ -291,10 +293,10 @@ public final class ObserveAndroidHttpAdapter {
                 return cancelledResponse(requestTransmitted);
             }
 
-            int statusCode = connection.getResponseCode();
+            receivedStatusCode = connection.getResponseCode();
             requestTransmitted = true;
-            var responseHeaders = extractHeaders(connection);
-            var stream = selectResponseStream(connection, statusCode);
+            receivedHeaders = extractHeaders(connection);
+            var stream = selectResponseStream(connection, receivedStatusCode);
             var readOutcome = readBoundedBody(stream, request.maxResponseBytes(), cancel, connection);
 
             if (cancel.isCancelled()) {
@@ -302,8 +304,8 @@ public final class ObserveAndroidHttpAdapter {
             }
 
             return new HttpResponse(
-                    statusCode,
-                    responseHeaders,
+                    receivedStatusCode,
+                    receivedHeaders,
                     readOutcome.bytes(),
                     false,
                     false,
@@ -317,6 +319,8 @@ public final class ObserveAndroidHttpAdapter {
                 return cancelledResponse(requestTransmitted);
             }
             return errorResponse(
+                    receivedStatusCode,
+                    receivedHeaders,
                     true,
                     false,
                     requestTransmitted,
@@ -326,6 +330,8 @@ public final class ObserveAndroidHttpAdapter {
                 return cancelledResponse(requestTransmitted);
             }
             return errorResponse(
+                    receivedStatusCode,
+                    receivedHeaders,
                     false,
                     true,
                     requestTransmitted,
@@ -335,6 +341,8 @@ public final class ObserveAndroidHttpAdapter {
                 return cancelledResponse(requestTransmitted);
             }
             return errorResponse(
+                    receivedStatusCode,
+                    receivedHeaders,
                     false,
                     false,
                     requestTransmitted,
@@ -543,16 +551,26 @@ public final class ObserveAndroidHttpAdapter {
 
     private static HttpResponse errorResponse(
             boolean timedOut, boolean tlsError, boolean requestTransmitted, String diagnostic) {
+        return errorResponse(0, Map.of(), timedOut, tlsError, requestTransmitted, diagnostic);
+    }
+
+    private static HttpResponse errorResponse(
+            int statusCode,
+            Map<String, String> headers,
+            boolean timedOut,
+            boolean tlsError,
+            boolean requestTransmitted,
+            String diagnostic) {
         return new HttpResponse(
-                0,
-                Map.of(),
+                statusCode,
+                headers,
                 new byte[0],
                 !timedOut && !tlsError,
                 timedOut,
                 tlsError,
                 false,
-                false,
-                requestTransmitted,
+                statusCode > 0,
+                requestTransmitted || statusCode > 0,
                 diagnostic);
     }
 }

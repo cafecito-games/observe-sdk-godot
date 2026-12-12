@@ -19,6 +19,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -83,6 +86,12 @@ public:
 			resp.status_code = 429;
 			resp.request_transmitted = true;
 			resp.diagnostic = "rate limited";
+		} else if (current_mode == 4291) {
+			resp.status_code = 429;
+			resp.timed_out = true;
+			resp.request_transmitted = true;
+			resp.response_truncated = true;
+			resp.diagnostic = "rate limited response body timed out";
 		} else if (current_mode == -1) {
 			resp.network_error = true;
 			resp.request_transmitted = true;
@@ -735,7 +744,7 @@ TEST_CASE("HTTP 429 retains crashed session across retry while failed spool stri
 		};
 
 		auto http = std::make_shared<ScriptedHttpAdapter>();
-		http->scripted_modes = {429, 200};
+		http->scripted_modes = {429, 4291, 200};
 		DeliveryEngineHooks engine_hooks{};
 		engine_hooks.base_backoff_ms = 1.0;
 		engine_hooks.max_backoff_ms = 5.0;
@@ -748,9 +757,10 @@ TEST_CASE("HTTP 429 retains crashed session across retry while failed spool stri
 		REQUIRE(hub.shutdown(2000U).ok());
 
 		const auto reqs = http->snapshot_requests();
-		REQUIRE(reqs.size() == 2U);
+		REQUIRE(reqs.size() == 3U);
 		CHECK(reqs[0].body_text.find("\"type\":\"session\"") != std::string::npos);
 		CHECK(reqs[1].body_text.find("\"type\":\"session\"") != std::string::npos);
+		CHECK(reqs[2].body_text.find("\"type\":\"session\"") != std::string::npos);
 		CHECK_FALSE(raw_present.load(std::memory_order_acquire));
 		CHECK(count_env_files(spool_dir) == 0U);
 	}
@@ -866,4 +876,100 @@ TEST_CASE("HTTP 429 retains crashed session across retry while failed spool stri
 			CHECK(count_env_files(spool_dir) == 0U);
 		}
 	}
+
+	// 3. When spool replacement, ledger persistence, AND spool removal all fail (e.g., read-only
+	//    filesystem), DeliveryEngine MUST NOT silently report removal success: it emits an explicit
+	//    error diagnostic and leaves the spool entry tracked for future removal attempts.
+#if !defined(_WIN32)
+	if (::geteuid() != 0U) {
+		TempDirGuard temp("readonly-spool-remove-fail");
+		const auto spool_dir = temp.path / "spool";
+		ObserveConfig cfg = make_config(spool_dir, "proj_readonly");
+		cfg.max_attempts = 1U;
+		const std::string project_identity = compute_project_identity(cfg.endpoint, cfg.project_id);
+
+		struct PermRestoreGuard {
+			std::filesystem::path dir;
+			~PermRestoreGuard() {
+				std::error_code ec;
+				std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+											 std::filesystem::perm_options::replace, ec);
+			}
+		} restore_guard{spool_dir};
+
+		std::atomic<bool> raw_present{true};
+		std::atomic<bool> saw_remove_error_diagnostic{false};
+
+		CrashPlatformHooks hooks{};
+		hooks.install_handler = [](const CrashPlatformInstallRequest &) {
+			return Status::success();
+		};
+		hooks.uninstall_handler = []() { return Status::success(); };
+		hooks.discover_artifacts = [&](const std::filesystem::path &,
+									   const std::filesystem::path &) {
+			PlatformArtifactDiscoveryResult res{};
+			if (raw_present.load(std::memory_order_acquire)) {
+				res.artifacts.push_back(DiscoveredPlatformArtifact{
+					.artifact = make_crash_artifact("rec-readonly-1", project_identity,
+													"11112222-3333-4444-8555-666677778888"),
+					.source_token = "crash-readonly.obsraw",
+				});
+			}
+			return res;
+		};
+		hooks.cleanup_source_artifact = [&](const std::filesystem::path &,
+											std::string_view) -> Status {
+			raw_present.store(false, std::memory_order_release);
+			return Status::success();
+		};
+		hooks.ledger_hooks.atomic_write_override = [&](const std::filesystem::path &path,
+													   std::span<const uint8_t> bytes) -> Status {
+			const std::string_view text(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+			if (path.filename() == "ledger.json" &&
+				text.find("\"session_transmitted\":true") != std::string_view::npos) {
+				return Status::failure(ErrorCode::IoError, "read-only ledger");
+			}
+			return observe::platform::atomic_write_file(path, bytes);
+		};
+
+		auto http = std::make_shared<ScriptedHttpAdapter>();
+		http->mode.store(-1, std::memory_order_release);
+		DeliveryEngineHooks engine_hooks{};
+		engine_hooks.after_spool_persist_hook = [&](const SpoolEntry &) {
+			// Freeze spool directory read-only after initial commit so both atomic replacement and
+			// unlink fail with EACCES.
+			std::error_code ec;
+			std::filesystem::permissions(
+				spool_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+				std::filesystem::perm_options::replace, ec);
+		};
+
+		ObserveRuntimeHub hub;
+		hub.set_backend_sink(create_delivery_engine_backend_sink(http, &engine_hooks));
+		hub.set_crash_platform_hooks(hooks);
+		REQUIRE(hub.initialize(cfg).ok());
+		(void)hub.flush(5000U);
+		for (const MainThreadEvent &event : hub.drain_main_thread_events()) {
+			if (event.kind == MainThreadEvent::Kind::SdkDiagnostic &&
+				event.diagnostic_level == SeverityLevel::Error &&
+				event.message.find("failed to remove") != std::string::npos) {
+				saw_remove_error_diagnostic.store(true, std::memory_order_release);
+			}
+		}
+		REQUIRE(hub.shutdown(2000U).ok());
+		for (const MainThreadEvent &event : hub.drain_main_thread_events()) {
+			if (event.kind == MainThreadEvent::Kind::SdkDiagnostic &&
+				event.diagnostic_level == SeverityLevel::Error &&
+				event.message.find("failed to remove") != std::string::npos) {
+				saw_remove_error_diagnostic.store(true, std::memory_order_release);
+			}
+		}
+
+		std::error_code ec;
+		std::filesystem::permissions(spool_dir, std::filesystem::perms::owner_all,
+									 std::filesystem::perm_options::replace, ec);
+		CHECK(saw_remove_error_diagnostic.load(std::memory_order_acquire));
+		CHECK(count_env_files(spool_dir) == 1U);
+	}
+#endif
 }
