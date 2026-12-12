@@ -9,6 +9,11 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -18,6 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  OBSERVE_RELEASE_VERSION: ${{ inputs.release_version }}
   GODOT_VERSION: v4.7.2-20261128.1
   OBSERVE_VERSION: v0.14.0
   GPM_VERSION: 0.6.1
@@ -924,6 +930,13 @@ jobs:
           mkdir -p "${payload_dir}"
           cp "${source_dir}"/* "${payload_dir}/"
 
+      - name: Extract macOS symbols while object files are available
+        if: inputs.release_version && matrix.build_target == 'macos'
+        run: |
+          for binary in "${{ matrix.artifact_root }}-${{ matrix.build_variant }}/bin/"*.dylib; do
+            ./scripts/extract-debug-symbols.sh --platform macos --no-strip "$binary" apple-artifact-payload/build/apple/symbols
+          done
+
       - name: Upload ${{ matrix.build_target }} ${{ matrix.build_variant }} artifact
         uses: actions/upload-artifact@v4
         with:
@@ -998,6 +1011,7 @@ jobs:
             build/macos-arm64-template_release/bin/*.dylib
             build/apple/observe.ios.template_debug.xcframework
             build/apple/observe.ios.template_release.xcframework
+            build/apple/symbols
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -1070,11 +1084,22 @@ jobs:
 
       - name: Run package reproducibility verification
         run: |
-          if [ -x scripts/test-package-addon ]; then
-            PATH="${PWD}/.cache/deps/src/tools/gpm:${PATH}" ./scripts/test-package-addon "0.1.0-ci"
-          else
-            echo "[pending] package verification suite (scripts/test-package-addon) is not yet installed"
-          fi
+          ./scripts/test-package-addon "${OBSERVE_RELEASE_VERSION:-0.1.0-ci}"
+
+      - name: Record Godot ABI and checksum release assets
+        if: inputs.release_version
+        run: |
+          sha256sum .cache/deps/src/godot-api/extension_api.json > dist/extension-api.sha256
+          cd dist
+          sha256sum extension-api.sha256 package-metadata.json observe-*-symbols.tar.gz >> SHA256SUMS.txt
+
+      - name: Retain verified release assets
+        if: inputs.release_version
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-release-${{ inputs.release_version }}
+          path: dist/
+          if-no-files-found: error
 
   dependency-license-security:
     name: Dependency, License & Security

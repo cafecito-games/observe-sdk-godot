@@ -10,7 +10,11 @@ namespace observe::core {
 /// Canonical Observe SDK identifier string.
 inline constexpr std::string_view kSdkName = "observe-godot";
 /// Current Observe SDK semantic version string.
+#ifdef OBSERVE_RELEASE_VERSION
+inline constexpr std::string_view kSdkVersion = OBSERVE_RELEASE_VERSION;
+#else
 inline constexpr std::string_view kSdkVersion = "0.1.0-dev";
+#endif
 
 /// Returns the canonical Observe SDK name (`kSdkName`).
 [[nodiscard]] std::string_view get_sdk_name() noexcept;

@@ -4,6 +4,25 @@ This document defines the Observe server compatibility contract, the release-can
 checklist, the mandatory physical device / emulator smoke procedures for Android and iOS, and the
 draft `v0.1.0` release notes.
 
+## Cutting a GitHub release
+
+Complete the release-candidate checklist below, including runtime sign-off, on the default
+branch commit you intend to ship. Open **Actions → Release → Run workflow** on that branch.
+Choose **patch**, **minor**, or **major**. The workflow increments the highest stable
+`vX.Y.Z` Git tag and resets lower components to zero. With no stable tags the base is
+`v0.0.0`, so choose **minor** for `v0.1.0`. Pushing an explicit stable tag also runs Release.
+
+The workflow runs the full CI matrix at the triggering commit and checks that the installed
+SDK reports the selected version. A manual run creates the annotated tag only after CI
+passes. The publish job needs permission to create tags and GitHub releases with the
+repository token. The release includes the generated `gpm-index.toml`, six component archives,
+the shared Android AAR archive, package metadata, the Godot ABI digest, a separate symbols
+archive and `SHA256SUMS.txt`. For iOS, keep the final game's dSYMs as described in section 4.
+
+The final job installs all platforms from the published index in a fresh project. If this
+check fails, inspect the published assets and rerun the failed check for transient download
+errors. Supersede defective releases with a new version. Never move a tag or replace assets.
+
 ## 1. Observe server compatibility policy
 
 ### Minimum compatible server version

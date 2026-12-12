@@ -77,6 +77,7 @@ run_shellcheck() {
 
 run_python_tests() {
     python3 "${REPO_ROOT}/tests/scripts/test_dependency_fingerprint.py"
+    python3 "${REPO_ROOT}/tests/scripts/test_release_version.py"
     echo "[ok] Python utility tests passed"
 }
 

@@ -548,7 +548,10 @@ strip_staged_binaries() {
         case "${fmt}" in
             macho)
                 if [[ -n "${sym_subdir}" ]]; then
-                    if [[ -x "/usr/bin/dsymutil" ]] || command -v dsymutil >/dev/null 2>&1; then
+                    if [[ -n "${OBSERVE_RELEASE_VERSION:-}" ]]; then
+                        # dsymutil needs the original macOS runner's object files.
+                        cp -R "${BUILD_DIR}/apple/symbols/$(basename "${bin_file}").dSYM" "${sym_subdir}/"
+                    elif [[ -x "/usr/bin/dsymutil" ]] || command -v dsymutil >/dev/null 2>&1; then
                         local dsym_bin="/usr/bin/dsymutil"
                         if [[ ! -x "${dsym_bin}" ]]; then
                             dsym_bin="$(command -v dsymutil)"

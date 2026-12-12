@@ -1,0 +1,132 @@
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: Semantic version component to increment
+        required: true
+        type: choice
+        options: [patch, minor, major]
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve release version
+        id: resolve
+        env:
+          INCREMENT: ${{ inputs.increment }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          test -z "$(git status --porcelain)"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+              echo "::error::Run Release from $DEFAULT_BRANCH"
+              exit 1
+            fi
+            version=$(python3 .github/scripts/release-version.py --increment "$INCREMENT")
+          else
+            version=$(python3 .github/scripts/release-version.py --tag "$GITHUB_REF_NAME")
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building v$version from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  qualify:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_version: ${{ needs.prepare.outputs.version }}
+
+  publish:
+    needs: [prepare, qualify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: observe-release-${{ env.VERSION }}
+          path: dist
+      - name: Check verified assets and prepare notes
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          {
+            echo "Commit \`$GITHUB_SHA\`"
+            echo
+            echo 'Minimum Observe server is v0.11.1.'
+            echo
+            echo '### Dependencies and SHA-256 digests'
+            echo '```'
+            jq -r '.dependencies | to_entries[] | [.key, .value.version, .value.sha256] | @tsv' scripts/deps-manifest.json
+            cat dist/extension-api.sha256
+            echo '```'
+            echo '### Release SHA-256 digests'
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+      - name: Tag the qualified commit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          # A retry may already have pushed this tag. Check its commit before publishing.
+          existing=$(git ls-remote origin "refs/tags/v$VERSION")
+          if [[ -n "$existing" ]]; then
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -a "v$VERSION" -m "Observe SDK for Godot v$VERSION"
+          git push origin "refs/tags/v$VERSION"
+      - name: Publish immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch origin "refs/tags/v$VERSION"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
+          gh release create "v$VERSION" dist/* --verify-tag --generate-notes \
+            --title "Observe SDK for Godot v$VERSION" --notes-file notes.md
+
+  verify-install:
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install all components from the published index
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ./scripts/fetch-deps.sh gpm-linux-amd64
+          project=$(mktemp -d)
+          echo 'config_version=5' > "$project/project.godot"
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+          cat > "$project/addons.toml" <<EOF
+          [project]
+          platforms = []
+          [addons.observe]
+          source = "archive"
+          url = "$base/observe-$VERSION-core.zip"
+          index = "$base/gpm-index.toml"
+          EOF
+          .cache/deps/src/tools/gpm/gpm install --all-platforms --dir "$project"
+          grep -Fx "version=\"$VERSION\"" "$project/addons/observe/plugin.cfg"
