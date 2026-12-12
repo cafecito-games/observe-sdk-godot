@@ -1,0 +1,59 @@
+# Copyright (c) 2026 Cafecito Games LLC
+# SPDX-License-Identifier: MIT
+
+name: Closed PR Cache Cleanup
+
+on:
+  pull_request_target:
+    types:
+      - closed
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cache-cleanup-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  delete-closed-pr-caches:
+    name: Delete Closed PR Caches
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete caches scoped to the closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! [[ "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: invalid pull request number: ${PR_NUMBER}" >&2
+            exit 1
+          fi
+
+          pr_ref="refs/pull/${PR_NUMBER}/merge"
+          mapfile -t cache_ids < <(
+            gh api --method GET \
+              "repos/${GH_REPO}/actions/caches" \
+              -f ref="${pr_ref}" \
+              -f per_page=100 \
+              --paginate \
+              --jq '.actions_caches[].id'
+          )
+
+          if [ "${#cache_ids[@]}" -eq 0 ]; then
+            echo "[ok] no caches found for ${pr_ref}"
+            exit 0
+          fi
+
+          for cache_id in "${cache_ids[@]}"; do
+            if ! [[ "${cache_id}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "error: invalid cache id returned for ${pr_ref}: ${cache_id}" >&2
+              exit 1
+            fi
+            gh api --method DELETE \
+              "repos/${GH_REPO}/actions/caches/${cache_id}"
+          done
+
+          echo "[ok] deleted ${#cache_ids[@]} cache(s) for ${pr_ref}"
