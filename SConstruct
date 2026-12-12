@@ -3,6 +3,7 @@
 
 import os
 import platform as py_platform
+import re
 import sys
 
 import SCons.Defaults
@@ -380,6 +381,12 @@ else:
     SConsignFile(os.path.join(build_root, ".sconsign.dblite"))
 
     observe_env = env.Clone()
+    release_version = os.environ.get("OBSERVE_RELEASE_VERSION")
+    if release_version:
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}", release_version):
+            print("ERROR: OBSERVE_RELEASE_VERSION must be a stable X.Y.Z version")
+            Exit(1)
+        observe_env.Append(CPPDEFINES=[("OBSERVE_RELEASE_VERSION", f'\\"{release_version}\\"')])
     # Treat godot-cpp headers as system headers so -Wall -Wextra -Werror checks only Observe code.
     godot_cpp_paths = list(observe_env.get("CPPPATH", []))
     observe_env.Replace(CPPPATH=[])

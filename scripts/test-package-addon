@@ -130,6 +130,12 @@ if [[ ${#POSITIONAL[@]} -ne 1 ]]; then
 fi
 
 VERSION="${POSITIONAL[0]}"
+if [[ -n "${OBSERVE_RELEASE_VERSION:-}" ]]; then
+    if [[ "${VERSION}" != "${OBSERVE_RELEASE_VERSION}" || "${ALLOW_SYNTHETIC_MISSING}" == 1 || "${DO_STRIP}" != 1 ]]; then
+        echo "error: release verification requires matching version and real, stripped binaries" >&2
+        exit 1
+    fi
+fi
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/observe-pkg-test.XXXXXX")"
 HTTP_PID=""
@@ -235,8 +241,10 @@ echo "[ok] stage-addon-tree failed closed on missing artifacts"
 
 PKG_ARGS=(
     --build-dir "${BUILD_DIR}"
-    --with-monolithic-zip
 )
+if [[ -z "${OBSERVE_RELEASE_VERSION:-}" ]]; then
+    PKG_ARGS+=(--with-monolithic-zip)
+fi
 if [[ -n "${ANDROID_AAR}" ]]; then
     PKG_ARGS+=(--android-aar "${ANDROID_AAR}")
 fi
@@ -1072,6 +1080,11 @@ EOF
 extends SceneTree
 
 func _init() -> void:
+	var expected := OS.get_environment("OBSERVE_RELEASE_VERSION")
+	if not expected.is_empty() and ObserveSDK.get_sdk_version() != expected:
+		push_error("Installed SDK version does not match " + expected)
+		quit(1)
+		return
 	var has_sdk := ClassDB.class_exists("ObserveSDK")
 	var has_options := ClassDB.class_exists("ObserveOptions")
 	print("OBSERVE_GPM_LOAD_CHECK sdk=%s options=%s" % [str(has_sdk), str(has_options)])
@@ -1089,7 +1102,18 @@ EOF
     fi
     echo "[ok] headless Godot loaded gpm-installed Observe addon (ObserveSDK + ObserveOptions registered)"
 else
+    if [[ -n "${OBSERVE_RELEASE_VERSION:-}" ]]; then
+        echo "error: release requires the headless Godot load check" >&2
+        exit 1
+    fi
     echo "[skip] headless Godot load check skipped (HAS_REAL_HOST_BINARY=${HAS_REAL_HOST_BINARY}, godot='${GODOT_RESOLVED}')"
+fi
+
+if [[ -n "${OBSERVE_RELEASE_VERSION:-}" ]]; then
+    # Export exactly the tested set. Refuse to mix it with earlier builds.
+    mkdir "${REPO_ROOT}/dist"
+    cp "${RUN1_DIR}"/* "${REPO_ROOT}/dist/"
+    tar -czf "${REPO_ROOT}/dist/observe-${VERSION}-symbols.tar.gz" -C "${SYM1_DIR}" .
 fi
 
 echo "[ok] all package verification checks passed for observe ${VERSION}"
