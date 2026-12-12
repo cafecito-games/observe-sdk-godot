@@ -579,6 +579,7 @@ transport::HttpResponse marshal_android_http_response(const AndroidNativeHttpRes
 	response.tls_error = native_result.tls_error;
 	response.cancelled = native_result.cancelled;
 	response.response_truncated = native_result.response_truncated;
+	response.request_transmitted = (native_result.status_code > 0);
 	response.diagnostic = redact_android_http_diagnostic(native_result.diagnostic);
 
 	const std::size_t header_count =

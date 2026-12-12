@@ -189,6 +189,7 @@ def build_core_libraries(
 
     if include_runtime:
         runtime_sources = [
+            File(os.path.join(REPO_ROOT, "src", "api", "observe_crash_recovery_coordinator.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_delivery_backend_sink.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_main_thread_dispatcher.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_producer_pipeline.cpp")),

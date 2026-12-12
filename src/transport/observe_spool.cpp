@@ -462,7 +462,8 @@ public:
 	explicit JsonLineScanner(std::string_view text) noexcept : text_(text) {}
 
 	[[nodiscard]] bool parse_object(std::map<std::string, std::string> *string_fields = nullptr,
-									std::map<std::string, uint64_t> *uint_fields = nullptr) {
+									std::map<std::string, uint64_t> *uint_fields = nullptr,
+									std::string *nested_recovery_id_out = nullptr) {
 		skip_ws();
 		if (!consume('{')) {
 			return false;
@@ -484,7 +485,8 @@ public:
 				return false;
 			}
 			skip_ws();
-			if (!parse_value(&key, string_fields, uint_fields, 0U)) {
+			if (!parse_value(&key, string_fields, uint_fields, 0U,
+							 (key == "contexts") ? nested_recovery_id_out : nullptr, false)) {
 				return false;
 			}
 			skip_ws();
@@ -642,8 +644,9 @@ private:
 
 	[[nodiscard]] bool parse_value(const std::string *top_level_key,
 								   std::map<std::string, std::string> *string_fields,
-								   std::map<std::string, uint64_t> *uint_fields,
-								   std::size_t depth) {
+								   std::map<std::string, uint64_t> *uint_fields, std::size_t depth,
+								   std::string *recovery_id_target = nullptr,
+								   bool capture_recovery_id_string = false) {
 		if (depth > kMaxNestingDepth) {
 			return false;
 		}
@@ -656,6 +659,9 @@ private:
 			}
 			if (depth == 0U && top_level_key != nullptr && string_fields != nullptr) {
 				(*string_fields)[*top_level_key] = std::move(str_val);
+			} else if (capture_recovery_id_string && recovery_id_target != nullptr &&
+					   recovery_id_target->empty()) {
+				*recovery_id_target = std::move(str_val);
 			}
 			return true;
 		}
@@ -675,7 +681,18 @@ private:
 				if (!consume(':')) {
 					return false;
 				}
-				if (!parse_value(nullptr, nullptr, nullptr, depth + 1U)) {
+				std::string *child_recovery_target = nullptr;
+				bool child_capture_string = false;
+				if (recovery_id_target != nullptr) {
+					if (depth == 0U && nested_key == "recovery") {
+						child_recovery_target = recovery_id_target;
+					} else if (depth == 1U && nested_key == "recovery_id") {
+						child_recovery_target = recovery_id_target;
+						child_capture_string = true;
+					}
+				}
+				if (!parse_value(nullptr, nullptr, nullptr, depth + 1U, child_recovery_target,
+								 child_capture_string)) {
 					return false;
 				}
 				skip_ws();
@@ -692,7 +709,7 @@ private:
 				return true;
 			}
 			while (true) {
-				if (!parse_value(nullptr, nullptr, nullptr, depth + 1U)) {
+				if (!parse_value(nullptr, nullptr, nullptr, depth + 1U, nullptr, false)) {
 					return false;
 				}
 				skip_ws();
@@ -999,7 +1016,8 @@ std::optional<SpoolEntry> parse_spool_filename(std::string_view filename) {
 
 bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max_envelope_bytes,
 								 std::vector<CategoryCount> *categories_out,
-								 bool *has_client_report_out, bool *is_client_report_only_out) {
+								 bool *has_client_report_out, bool *is_client_report_only_out,
+								 std::string *recovery_id_out, bool *has_session_out) {
 	if (categories_out != nullptr) {
 		categories_out->clear();
 	}
@@ -1008,6 +1026,12 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 	}
 	if (is_client_report_only_out != nullptr) {
 		*is_client_report_only_out = false;
+	}
+	if (recovery_id_out != nullptr) {
+		recovery_id_out->clear();
+	}
+	if (has_session_out != nullptr) {
+		*has_session_out = false;
 	}
 	if (bytes.empty() || bytes.size() > max_envelope_bytes) {
 		return false;
@@ -1036,6 +1060,8 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 	std::size_t item_count = 0U;
 	std::size_t client_report_item_count = 0U;
 	std::size_t non_client_report_item_count = 0U;
+	bool saw_session_item = false;
+	std::string extracted_recovery_id;
 
 	while (pos < view.size()) {
 		if (view[pos] == '\n') {
@@ -1065,6 +1091,8 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 		}
 
 		pos = item_header_end + 1U;
+		const std::size_t payload_start = pos;
+		std::size_t payload_size = 0U;
 
 		const auto length_it = uint_fields.find("length");
 		if (length_it != uint_fields.end()) {
@@ -1072,7 +1100,8 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 			if (payload_length > static_cast<uint64_t>(view.size() - pos)) {
 				return false;
 			}
-			pos += static_cast<std::size_t>(payload_length);
+			payload_size = static_cast<std::size_t>(payload_length);
+			pos += payload_size;
 			if (pos < view.size()) {
 				if (view[pos] == '\r' && pos + 1U < view.size() && view[pos + 1U] == '\n') {
 					pos += 2U;
@@ -1088,13 +1117,30 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 				if (pos >= view.size()) {
 					return false;
 				}
+				payload_size = view.size() - pos;
 				pos = view.size();
 			} else {
 				if (payload_end == pos) {
 					return false;
 				}
+				payload_size = payload_end - pos;
 				pos = payload_end + 1U;
 			}
+		}
+
+		if (type_it->second == "event" && recovery_id_out != nullptr &&
+			extracted_recovery_id.empty() && payload_size > 0U) {
+			const std::string_view event_json = view.substr(payload_start, payload_size);
+			JsonLineScanner event_scanner(event_json);
+			std::string candidate_recovery_id;
+			if (event_scanner.parse_object(nullptr, nullptr, &candidate_recovery_id) &&
+				!candidate_recovery_id.empty() && candidate_recovery_id.size() <= 128U) {
+				extracted_recovery_id = std::move(candidate_recovery_id);
+			}
+		}
+
+		if (type_it->second == "session") {
+			saw_session_item = true;
 		}
 
 		if (type_it->second == "client_report") {
@@ -1126,6 +1172,12 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 	if (is_client_report_only_out != nullptr) {
 		*is_client_report_only_out = is_client_report_only;
 	}
+	if (recovery_id_out != nullptr) {
+		*recovery_id_out = std::move(extracted_recovery_id);
+	}
+	if (has_session_out != nullptr) {
+		*has_session_out = saw_session_item;
+	}
 
 	if (categories_out != nullptr) {
 		categories_out->reserve(category_totals.size());
@@ -1134,6 +1186,102 @@ bool validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max
 		}
 	}
 	return true;
+}
+
+std::optional<std::vector<uint8_t>>
+strip_session_items_from_envelope(std::span<const uint8_t> envelope_bytes) {
+	if (envelope_bytes.empty()) {
+		return std::nullopt;
+	}
+	const std::string_view view(reinterpret_cast<const char *>(envelope_bytes.data()),
+								envelope_bytes.size());
+	const std::size_t header_end = view.find('\n');
+	if (header_end == std::string_view::npos || header_end == 0U) {
+		return std::nullopt;
+	}
+
+	std::vector<uint8_t> out;
+	out.reserve(envelope_bytes.size());
+	out.insert(out.end(), envelope_bytes.begin(),
+			   envelope_bytes.begin() + static_cast<std::ptrdiff_t>(header_end + 1U));
+
+	std::size_t pos = header_end + 1U;
+	bool stripped_any = false;
+	std::size_t kept_items = 0U;
+
+	while (pos < view.size()) {
+		while (pos < view.size() && (view[pos] == '\n' || view[pos] == '\r')) {
+			++pos;
+		}
+		if (pos >= view.size()) {
+			break;
+		}
+		const std::size_t item_start = pos;
+		const std::size_t item_header_end = view.find('\n', pos);
+		if (item_header_end == std::string_view::npos || item_header_end == pos) {
+			return std::nullopt;
+		}
+		std::string_view item_header_line = view.substr(pos, item_header_end - pos);
+		if (!item_header_line.empty() && item_header_line.back() == '\r') {
+			item_header_line.remove_suffix(1U);
+		}
+		std::map<std::string, std::string> str_fields;
+		std::map<std::string, uint64_t> uint_fields;
+		{
+			JsonLineScanner scanner(item_header_line);
+			if (!scanner.parse_object(&str_fields, &uint_fields)) {
+				return std::nullopt;
+			}
+		}
+		const auto type_it = str_fields.find("type");
+		if (type_it == str_fields.end() || type_it->second.empty()) {
+			return std::nullopt;
+		}
+
+		pos = item_header_end + 1U;
+		if (const auto length_it = uint_fields.find("length"); length_it != uint_fields.end()) {
+			const uint64_t payload_length = length_it->second;
+			if (payload_length > static_cast<uint64_t>(view.size() - pos)) {
+				return std::nullopt;
+			}
+			pos += static_cast<std::size_t>(payload_length);
+			if (pos < view.size()) {
+				if (view[pos] == '\r' && pos + 1U < view.size() && view[pos + 1U] == '\n') {
+					pos += 2U;
+				} else if (view[pos] == '\n') {
+					++pos;
+				} else {
+					return std::nullopt;
+				}
+			}
+		} else {
+			const std::size_t payload_end = view.find('\n', pos);
+			if (payload_end == std::string_view::npos) {
+				if (pos >= view.size()) {
+					return std::nullopt;
+				}
+				pos = view.size();
+			} else {
+				if (payload_end == pos) {
+					return std::nullopt;
+				}
+				pos = payload_end + 1U;
+			}
+		}
+
+		if (type_it->second == "session") {
+			stripped_any = true;
+			continue;
+		}
+		out.insert(out.end(), envelope_bytes.begin() + static_cast<std::ptrdiff_t>(item_start),
+				   envelope_bytes.begin() + static_cast<std::ptrdiff_t>(pos));
+		++kept_items;
+	}
+
+	if (!stripped_any || kept_items == 0U) {
+		return std::nullopt;
+	}
+	return out;
 }
 
 SpoolStore::SpoolStore(SpoolConfig config) : config_(std::move(config)) {}
@@ -1412,8 +1560,13 @@ SpoolReconcileResult SpoolStore::reconcile() {
 		std::vector<CategoryCount> categories;
 		bool has_client_report = false;
 		bool is_client_report_only = false;
-		if (!validate_envelope_structure(payload, config_.max_envelope_bytes, &categories,
-										 &has_client_report, &is_client_report_only)) {
+		std::string recovery_id;
+		bool has_session = false;
+		if (!validate_envelope_structure(
+				payload, config_.max_envelope_bytes, &categories, &has_client_report,
+				&is_client_report_only,
+				parsed->priority == core::PriorityClass::Crash ? &recovery_id : nullptr,
+				&has_session)) {
 			quarantine_regular_file_locked(full_path, file_size);
 			++result.quarantined_count;
 			continue;
@@ -1424,6 +1577,8 @@ SpoolReconcileResult SpoolStore::reconcile() {
 		valid_entry.categories = std::move(categories);
 		valid_entry.has_client_report = has_client_report;
 		valid_entry.is_client_report_only = is_client_report_only;
+		valid_entry.recovery_id = std::move(recovery_id);
+		valid_entry.has_session = has_session;
 		candidates.push_back(std::move(valid_entry));
 	}
 
@@ -1493,7 +1648,8 @@ SpoolReconcileResult SpoolStore::reconcile() {
 
 SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass priority,
 									   std::string_view event_id, std::span<const uint8_t> bytes,
-									   std::vector<CategoryCount> categories, bool allow_eviction) {
+									   std::vector<CategoryCount> categories, bool allow_eviction,
+									   std::string_view recovery_id, bool has_session) {
 	SpoolPersistResult result;
 	if (config_.directory.empty()) {
 		result.status = core::Status::failure(core::ErrorCode::InvalidConfiguration,
@@ -1624,14 +1780,18 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 			// disk, so register the entry to keep spool accounting consistent.
 			bool has_client_report = false;
 			bool is_client_report_only = false;
+			bool parsed_has_session = false;
 			(void)validate_envelope_structure(bytes, config_.max_envelope_bytes, nullptr,
-											  &has_client_report, &is_client_report_only);
+											  &has_client_report, &is_client_report_only, nullptr,
+											  &parsed_has_session);
 
 			SpoolEntry stored = *parsed;
 			stored.size_bytes = bytes.size();
 			stored.categories = std::move(categories);
 			stored.has_client_report = has_client_report;
 			stored.is_client_report_only = is_client_report_only;
+			stored.recovery_id = std::string(recovery_id);
+			stored.has_session = has_session || parsed_has_session;
 
 			if (const auto existing_it = entries_.find(filename); existing_it != entries_.end()) {
 				current_bytes_ = current_bytes_ >= existing_it->second.size_bytes
@@ -1653,14 +1813,18 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 
 	bool has_client_report = false;
 	bool is_client_report_only = false;
+	bool parsed_has_session = false;
 	(void)validate_envelope_structure(bytes, config_.max_envelope_bytes, nullptr,
-									  &has_client_report, &is_client_report_only);
+									  &has_client_report, &is_client_report_only, nullptr,
+									  &parsed_has_session);
 
 	SpoolEntry stored = *parsed;
 	stored.size_bytes = bytes.size();
 	stored.categories = std::move(categories);
 	stored.has_client_report = has_client_report;
 	stored.is_client_report_only = is_client_report_only;
+	stored.recovery_id = std::string(recovery_id);
+	stored.has_session = has_session || parsed_has_session;
 
 	if (const auto existing_it = entries_.find(filename); existing_it != entries_.end()) {
 		current_bytes_ = current_bytes_ >= existing_it->second.size_bytes
@@ -1709,6 +1873,31 @@ core::Status SpoolStore::remove(const std::string &filename) {
 		entries_.erase(it);
 	}
 	return unlink_status;
+}
+
+core::Status SpoolStore::replace_envelope_bytes(const std::string &filename,
+												std::span<const uint8_t> new_bytes,
+												bool has_session) {
+	if (!parse_spool_filename(filename).has_value() || new_bytes.empty()) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "invalid spool filename or empty envelope replacement");
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	const auto it = entries_.find(filename);
+	if (it == entries_.end()) {
+		return core::Status::failure(core::ErrorCode::Unavailable, "spool entry not found");
+	}
+	const std::filesystem::path target = config_.directory / filename;
+	const core::Status write_status = platform::atomic_write_file(target, new_bytes);
+	if (!write_status.ok()) {
+		return write_status;
+	}
+	const std::size_t old_size = it->second.size_bytes;
+	current_bytes_ = current_bytes_ >= old_size ? (current_bytes_ - old_size) : 0U;
+	it->second.size_bytes = new_bytes.size();
+	it->second.has_session = has_session;
+	current_bytes_ += new_bytes.size();
+	return core::Status::success();
 }
 
 core::Status SpoolStore::quarantine_entry(const std::string &filename) {

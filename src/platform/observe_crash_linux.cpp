@@ -29,6 +29,7 @@
 #include <ctime>
 #include <elf.h>
 #include <link.h>
+#include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <ucontext.h>
@@ -79,7 +80,11 @@ constexpr std::array<int, 6> kHandledSignals = {
 };
 
 // Pre-allocated static BSS state used by the async-signal-safe fatal handler.
+constexpr std::size_t kMinUsableAltStackBytes = std::size_t{32} * 1024U;
 alignas(16) uint8_t g_alt_stack_storage[kLinuxCrashAltStackBytes] = {};
+stack_t g_previous_alt_stack = {};
+pthread_t g_alt_stack_owner_thread{};
+bool g_alt_stack_installed = false;
 DoubleBufferedImageTable g_image_tables[2] = {};
 std::atomic<uint32_t> g_active_image_slot{0U};
 
@@ -237,6 +242,7 @@ void populate_raw_metadata(LinuxCrashFrozenMetadataRaw &destination,
 	destination = LinuxCrashFrozenMetadataRaw{};
 	copy_bounded_string(destination.recovery_id, recovery_id);
 	copy_bounded_string(destination.frozen_event_id, frozen_event_id);
+	copy_bounded_string(destination.project_identity, source.project_identity);
 	copy_bounded_string(destination.session_id, source.session_id);
 	destination.session_started_seconds =
 		std::isfinite(source.session_started_seconds) ? source.session_started_seconds : 0.0;
@@ -785,13 +791,24 @@ core::Status install_linux_crash_handler(const LinuxCrashHandlerConfig &config) 
 	capture_image_table_into(g_image_tables[next_image_slot]);
 	g_active_image_slot.store(next_image_slot, std::memory_order_release);
 
-	stack_t alt_stack{};
-	alt_stack.ss_sp = g_alt_stack_storage;
-	alt_stack.ss_size = sizeof(g_alt_stack_storage);
-	alt_stack.ss_flags = 0;
-	if (::sigaltstack(&alt_stack, nullptr) != 0) {
-		return core::Status::failure(core::ErrorCode::InternalError,
-									 "Failed to configure alternate signal stack");
+	g_previous_alt_stack = stack_t{};
+	g_alt_stack_installed = false;
+	stack_t existing_alt_stack{};
+	const bool has_usable_existing_alt_stack =
+		(::sigaltstack(nullptr, &existing_alt_stack) == 0) &&
+		((existing_alt_stack.ss_flags & SS_DISABLE) == 0) &&
+		(existing_alt_stack.ss_size >= kMinUsableAltStackBytes);
+	if (!has_usable_existing_alt_stack) {
+		stack_t alt_stack{};
+		alt_stack.ss_sp = g_alt_stack_storage;
+		alt_stack.ss_size = sizeof(g_alt_stack_storage);
+		alt_stack.ss_flags = 0;
+		if (::sigaltstack(&alt_stack, &g_previous_alt_stack) != 0) {
+			return core::Status::failure(core::ErrorCode::InternalError,
+										 "Failed to configure alternate signal stack");
+		}
+		g_alt_stack_owner_thread = ::pthread_self();
+		g_alt_stack_installed = true;
 	}
 
 	g_handler_reentry_guard.store(0, std::memory_order_release);
@@ -809,6 +826,12 @@ core::Status install_linux_crash_handler(const LinuxCrashHandlerConfig &config) 
 					::sigaction(kHandledSignals[rollback], &g_previous_actions[rollback], nullptr);
 					g_previous_action_valid[rollback] = false;
 				}
+			}
+			if (g_alt_stack_installed) {
+				if (::pthread_equal(::pthread_self(), g_alt_stack_owner_thread) != 0) {
+					(void)::sigaltstack(&g_previous_alt_stack, nullptr);
+				}
+				g_alt_stack_installed = false;
 			}
 			return core::Status::failure(core::ErrorCode::InternalError,
 										 "Failed to install POSIX crash signal handler");
@@ -870,6 +893,12 @@ core::Status uninstall_linux_crash_handler() noexcept {
 			::sigaction(kHandledSignals[index], &g_previous_actions[index], nullptr);
 			g_previous_action_valid[index] = false;
 		}
+	}
+	if (g_alt_stack_installed) {
+		if (::pthread_equal(::pthread_self(), g_alt_stack_owner_thread) != 0) {
+			(void)::sigaltstack(&g_previous_alt_stack, nullptr);
+		}
+		g_alt_stack_installed = false;
 	}
 	g_handler_installed.store(false, std::memory_order_release);
 	g_handler_reentry_guard.store(0, std::memory_order_release);
@@ -976,6 +1005,7 @@ parse_linux_crash_artifact_bytes(std::span<const uint8_t> raw_bytes,
 		record.frozen_event_id = generated_event_id;
 	}
 
+	record.frozen_metadata.project_identity = read_bounded_string(raw.metadata.project_identity);
 	record.frozen_metadata.session_id = read_bounded_string(raw.metadata.session_id);
 	record.frozen_metadata.session_started_seconds = raw.metadata.session_started_seconds;
 	record.frozen_metadata.common.service = read_bounded_string(raw.metadata.service);
@@ -1064,18 +1094,41 @@ parse_linux_crash_artifact_bytes(std::span<const uint8_t> raw_bytes,
 	return {core::Status::success(), std::move(record)};
 }
 
-std::vector<core::CrashArtifactRecord>
-discover_and_parse_linux_crash_artifacts(const std::filesystem::path &crash_directory) {
-	std::vector<core::CrashArtifactRecord> discovered;
-	if (crash_directory.empty()) {
-		return discovered;
+LinuxCrashDiscoveryResult
+discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_directory,
+									   const std::filesystem::path &quarantine_directory,
+									   std::size_t max_files) {
+	LinuxCrashDiscoveryResult result;
+	if (crash_directory.empty() || max_files == 0U) {
+		return result;
 	}
 
 	std::error_code ec;
 	if (!std::filesystem::exists(crash_directory, ec) || ec ||
 		!std::filesystem::is_directory(crash_directory, ec) || ec) {
-		return discovered;
+		return result;
 	}
+
+	auto quarantine_file = [&](const std::filesystem::path &source_path, std::string_view reason) {
+		if (result.diagnostics.size() < 16U) {
+			result.diagnostics.push_back("Quarantined Linux crash artifact '" +
+										 source_path.filename().string() +
+										 "': " + std::string(reason));
+		}
+		if (quarantine_directory.empty()) {
+			return;
+		}
+		std::error_code qec;
+		std::filesystem::create_directories(quarantine_directory, qec);
+		if (qec) {
+			return;
+		}
+		const std::filesystem::path destination = quarantine_directory / source_path.filename();
+		std::filesystem::rename(source_path, destination, qec);
+		if (!qec) {
+			++result.quarantined_count;
+		}
+	};
 
 	std::vector<std::filesystem::path> candidate_files;
 	for (const std::filesystem::directory_entry &entry :
@@ -1087,43 +1140,137 @@ discover_and_parse_linux_crash_artifacts(const std::filesystem::path &crash_dire
 		if (entry_path.extension() != kLinuxCrashArtifactExtension) {
 			continue;
 		}
-		struct stat file_stat {};
-		if (::lstat(entry_path.c_str(), &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
-			continue;
-		}
-		if (file_stat.st_size <= 0 ||
-			static_cast<uint64_t>(file_stat.st_size) > kLinuxCrashMaxArtifactBytes) {
-			continue;
-		}
 		candidate_files.push_back(entry_path);
 	}
 
 	std::sort(candidate_files.begin(), candidate_files.end());
 
+	std::size_t inspected = 0U;
 	for (const std::filesystem::path &file_path : candidate_files) {
-		std::ifstream input(file_path, std::ios::binary | std::ios::ate);
-		if (!input.is_open()) {
+		if (inspected >= max_files) {
+			if (result.diagnostics.size() < 16U) {
+				result.diagnostics.push_back(
+					"Linux crash discovery reached per-launch inspection limit");
+			}
+			break;
+		}
+		++inspected;
+
+		struct stat file_stat {};
+		if (::lstat(file_path.c_str(), &file_stat) != 0) {
 			continue;
 		}
-		const std::streampos end_pos = input.tellg();
-		if (end_pos <= 0 || static_cast<uint64_t>(end_pos) > kLinuxCrashMaxArtifactBytes) {
+		if (!S_ISREG(file_stat.st_mode)) {
+			if (result.diagnostics.size() < 16U) {
+				result.diagnostics.push_back("Skipped non-regular Linux crash artifact '" +
+											 file_path.filename().string() + "'");
+			}
 			continue;
 		}
-		std::vector<uint8_t> bytes(static_cast<std::size_t>(end_pos));
-		input.seekg(0, std::ios::beg);
-		if (!input.read(reinterpret_cast<char *>(bytes.data()),
-						static_cast<std::streamsize>(bytes.size()))) {
+		if (file_stat.st_size <= 0 ||
+			static_cast<uint64_t>(file_stat.st_size) > kLinuxCrashMaxArtifactBytes) {
+			quarantine_file(file_path, "file size outside allowed bounds");
 			continue;
 		}
 
-		auto [status, artifact] =
-			parse_linux_crash_artifact_bytes(bytes, file_path.filename().string());
-		if (status.ok()) {
-			discovered.push_back(std::move(artifact));
+		const int fd = ::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) {
+			if (result.diagnostics.size() < 16U) {
+				result.diagnostics.push_back("Failed to open Linux crash artifact '" +
+											 file_path.filename().string() + "'");
+			}
+			continue;
 		}
+
+		struct stat opened_stat {};
+		if (::fstat(fd, &opened_stat) != 0 || !S_ISREG(opened_stat.st_mode) ||
+			opened_stat.st_size <= 0 ||
+			static_cast<uint64_t>(opened_stat.st_size) > kLinuxCrashMaxArtifactBytes) {
+			::close(fd);
+			quarantine_file(file_path, "opened artifact size or type invalid");
+			continue;
+		}
+
+		std::vector<uint8_t> bytes(static_cast<std::size_t>(opened_stat.st_size));
+		std::size_t total_read = 0U;
+		bool read_ok = true;
+		while (total_read < bytes.size()) {
+			const ssize_t count = ::read(fd, bytes.data() + total_read, bytes.size() - total_read);
+			if (count > 0) {
+				total_read += static_cast<std::size_t>(count);
+				continue;
+			}
+			if (count == -1 && errno == EINTR) {
+				continue;
+			}
+			read_ok = false;
+			break;
+		}
+		::close(fd);
+
+		if (!read_ok || total_read != bytes.size()) {
+			quarantine_file(file_path, "incomplete read");
+			continue;
+		}
+
+		const std::string filename = file_path.filename().string();
+		auto [status, artifact] = parse_linux_crash_artifact_bytes(bytes, filename);
+		if (!status.ok()) {
+			quarantine_file(file_path, status.message);
+			continue;
+		}
+
+		DiscoveredLinuxCrashArtifact item{};
+		item.artifact = std::move(artifact);
+		item.source_filename = filename;
+		result.artifacts.push_back(std::move(item));
 	}
 
+	return result;
+}
+
+std::vector<core::CrashArtifactRecord>
+discover_and_parse_linux_crash_artifacts(const std::filesystem::path &crash_directory) {
+	LinuxCrashDiscoveryResult bounded = discover_linux_crash_artifacts_bounded(crash_directory);
+	std::vector<core::CrashArtifactRecord> discovered;
+	discovered.reserve(bounded.artifacts.size());
+	for (DiscoveredLinuxCrashArtifact &item : bounded.artifacts) {
+		discovered.push_back(std::move(item.artifact));
+	}
 	return discovered;
+}
+
+core::Status cleanup_linux_crash_artifact_file(const std::filesystem::path &crash_directory,
+											   std::string_view source_filename) noexcept {
+	if (crash_directory.empty() || source_filename.empty()) {
+		return core::Status::success();
+	}
+	if (!source_filename.ends_with(kLinuxCrashArtifactExtension) ||
+		source_filename.find('/') != std::string_view::npos ||
+		source_filename.find('\\') != std::string_view::npos ||
+		source_filename.find('\0') != std::string_view::npos || source_filename == "." ||
+		source_filename == ".." || source_filename.find("..") != std::string_view::npos) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "Invalid Linux crash artifact filename");
+	}
+	const std::filesystem::path target_path = crash_directory / std::string(source_filename);
+	struct stat target_stat {};
+	if (::lstat(target_path.c_str(), &target_stat) != 0) {
+		if (errno == ENOENT) {
+			return core::Status::success();
+		}
+		return core::Status::failure(core::ErrorCode::IoError,
+									 "Failed to stat Linux crash artifact for cleanup");
+	}
+	if (!S_ISREG(target_stat.st_mode)) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "Refusing to unlink non-regular Linux crash artifact");
+	}
+	if (::unlink(target_path.c_str()) != 0 && errno != ENOENT) {
+		return core::Status::failure(core::ErrorCode::IoError,
+									 "Failed to unlink acknowledged Linux crash artifact");
+	}
+	return core::Status::success();
 }
 
 void trigger_test_segfault_for_testing() {

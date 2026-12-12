@@ -13,21 +13,23 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <variant>
 
 #if defined(__ANDROID__)
 #include <elf.h>
-#include <fcntl.h>
 #include <libunwind.h>
 #include <link.h>
+#include <pthread.h>
 #include <signal.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
-#include <unistd.h>
 #endif
 
 namespace observe::platform {
@@ -654,6 +656,7 @@ struct StaticFrozenState {
 	char recovery_dir[kPathBufferCap] = {};
 	char recovery_id[64] = {};
 	char frozen_event_id[40] = {};
+	char project_identity[64] = {};
 	char session_id[kFieldBufferCap] = {};
 	double session_started_seconds = 0.0;
 	char service[kFieldBufferCap] = {};
@@ -666,8 +669,10 @@ struct StaticFrozenState {
 	int32_t pid = 0;
 };
 
+constexpr std::size_t kMinUsableAltStackBytes = std::size_t{32} * 1024U;
 alignas(16) uint8_t g_alt_stack_storage[kAltStackSize] = {};
 stack_t g_previous_alt_stack{};
+pthread_t g_alt_stack_owner_thread{};
 bool g_alt_stack_installed = false;
 
 struct sigaction g_previous_actions[kSignalListCount] = {};
@@ -989,7 +994,9 @@ void write_crash_artifact_in_signal(int sig, const siginfo_t *info, const uconte
 	writer.write_hex_addr(fault_addr);
 	writer.write_cstr(
 		"\",\"mechanism_type\":\"signalhandler\",\"fatal\":true,\"frozen_metadata\":{");
-	writer.write_cstr("\"session_id\":");
+	writer.write_cstr("\"project_identity\":");
+	writer.write_json_escaped(frozen.project_identity);
+	writer.write_cstr(",\"session_id\":");
 	writer.write_json_escaped(frozen.session_id);
 	writer.write_cstr(",\"service\":");
 	writer.write_json_escaped(frozen.service);
@@ -1359,6 +1366,7 @@ core::Status parse_android_recovery_artifact_json(std::string_view json_text,
 
 	if (const auto it = root->find("frozen_metadata"); it != root->end()) {
 		if (const auto *meta = it->second.as_object()) {
+			out.frozen_metadata.project_identity = get_string_field(*meta, "project_identity");
 			out.frozen_metadata.session_id = get_string_field(*meta, "session_id");
 			out.frozen_metadata.session_started_seconds =
 				std::max(0.0, get_double_field(*meta, "session_started_seconds", 0.0));
@@ -1480,6 +1488,172 @@ core::Status parse_android_recovery_artifact_json(std::string_view json_text,
 	return core::Status::success();
 }
 
+AndroidCrashDiscoveryResult
+discover_android_recovery_artifacts_bounded(const std::filesystem::path &recovery_directory,
+											const std::filesystem::path &quarantine_directory,
+											std::size_t max_files) {
+	AndroidCrashDiscoveryResult result;
+	if (recovery_directory.empty() || max_files == 0U) {
+		return result;
+	}
+
+	std::error_code ec;
+	if (!std::filesystem::exists(recovery_directory, ec) || ec ||
+		!std::filesystem::is_directory(recovery_directory, ec) || ec) {
+		return result;
+	}
+
+	auto quarantine_file = [&](const std::filesystem::path &source_path, std::string_view reason) {
+		if (result.diagnostics.size() < 16U) {
+			result.diagnostics.push_back("Quarantined Android recovery artifact '" +
+										 source_path.filename().string() +
+										 "': " + std::string(reason));
+		}
+		if (quarantine_directory.empty()) {
+			return;
+		}
+		std::error_code qec;
+		std::filesystem::create_directories(quarantine_directory, qec);
+		if (qec) {
+			return;
+		}
+		const std::filesystem::path destination = quarantine_directory / source_path.filename();
+		std::filesystem::rename(source_path, destination, qec);
+		if (!qec) {
+			++result.quarantined_count;
+		}
+	};
+
+	std::vector<std::filesystem::path> candidate_files;
+	for (const std::filesystem::directory_entry &entry :
+		 std::filesystem::directory_iterator(recovery_directory, ec)) {
+		if (ec) {
+			break;
+		}
+		const std::filesystem::path entry_path = entry.path();
+		const std::string filename = entry_path.filename().string();
+		if (filename.starts_with(".tmp-") || !filename.ends_with(kAndroidRecoveryArtifactSuffix)) {
+			continue;
+		}
+		candidate_files.push_back(entry_path);
+	}
+
+	std::sort(candidate_files.begin(), candidate_files.end());
+
+	std::size_t inspected = 0U;
+	for (const std::filesystem::path &file_path : candidate_files) {
+		if (inspected >= max_files) {
+			if (result.diagnostics.size() < 16U) {
+				result.diagnostics.push_back(
+					"Android recovery discovery reached per-launch inspection limit");
+			}
+			break;
+		}
+		++inspected;
+
+		struct stat file_stat {};
+		if (::lstat(file_path.c_str(), &file_stat) != 0) {
+			continue;
+		}
+		if (!S_ISREG(file_stat.st_mode)) {
+			if (result.diagnostics.size() < 16U) {
+				result.diagnostics.push_back("Skipped non-regular Android recovery artifact '" +
+											 file_path.filename().string() + "'");
+			}
+			continue;
+		}
+		if (file_stat.st_size <= 0 ||
+			static_cast<uint64_t>(file_stat.st_size) > kMaxAndroidRecoveryArtifactJsonBytes) {
+			quarantine_file(file_path, "file size outside allowed bounds");
+			continue;
+		}
+
+		const int fd = ::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) {
+			continue;
+		}
+
+		struct stat opened_stat {};
+		if (::fstat(fd, &opened_stat) != 0 || !S_ISREG(opened_stat.st_mode) ||
+			opened_stat.st_size <= 0 ||
+			static_cast<uint64_t>(opened_stat.st_size) > kMaxAndroidRecoveryArtifactJsonBytes) {
+			::close(fd);
+			quarantine_file(file_path, "opened artifact size or type invalid");
+			continue;
+		}
+
+		std::string json_text(static_cast<std::size_t>(opened_stat.st_size), '\0');
+		std::size_t total_read = 0U;
+		bool read_ok = true;
+		while (total_read < json_text.size()) {
+			const ssize_t count =
+				::read(fd, json_text.data() + total_read, json_text.size() - total_read);
+			if (count > 0) {
+				total_read += static_cast<std::size_t>(count);
+				continue;
+			}
+			if (count == -1 && errno == EINTR) {
+				continue;
+			}
+			read_ok = false;
+			break;
+		}
+		::close(fd);
+
+		if (!read_ok || total_read != json_text.size()) {
+			quarantine_file(file_path, "incomplete read");
+			continue;
+		}
+
+		core::CrashArtifactRecord artifact{};
+		const core::Status parse_status = parse_android_recovery_artifact_json(json_text, artifact);
+		if (!parse_status.ok()) {
+			quarantine_file(file_path, parse_status.message);
+			continue;
+		}
+
+		DiscoveredAndroidCrashArtifact item{};
+		item.artifact = std::move(artifact);
+		item.source_filename = file_path.filename().string();
+		result.artifacts.push_back(std::move(item));
+	}
+
+	return result;
+}
+
+core::Status cleanup_android_recovery_artifact_file(const std::filesystem::path &recovery_directory,
+													std::string_view source_filename) noexcept {
+	if (recovery_directory.empty() || source_filename.empty()) {
+		return core::Status::success();
+	}
+	if (!source_filename.ends_with(kAndroidRecoveryArtifactSuffix) ||
+		source_filename.find('/') != std::string_view::npos ||
+		source_filename.find('\\') != std::string_view::npos ||
+		source_filename.find('\0') != std::string_view::npos || source_filename == "." ||
+		source_filename == ".." || source_filename.find("..") != std::string_view::npos) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "Invalid Android recovery artifact filename");
+	}
+	const std::filesystem::path target_path = recovery_directory / std::string(source_filename);
+	struct stat target_stat {};
+	if (::lstat(target_path.c_str(), &target_stat) != 0) {
+		if (errno == ENOENT) {
+			return core::Status::success();
+		}
+		return core::Status::failure(core::ErrorCode::IoError,
+									 "Failed to stat Android recovery artifact for cleanup");
+	}
+	if (!S_ISREG(target_stat.st_mode)) {
+		return core::Status::failure(core::ErrorCode::InvalidArgument,
+									 "Refusing to unlink non-regular Android recovery artifact");
+	}
+	if (::unlink(target_path.c_str()) != 0 && errno != ENOENT) {
+		return core::Status::failure(core::ErrorCode::IoError,
+									 "Failed to unlink acknowledged Android recovery artifact");
+	}
+	return core::Status::success();
+}
+
 #if defined(__ANDROID__)
 
 core::Status install_android_native_crash_handler(const AndroidCrashHandlerConfig &config) {
@@ -1508,6 +1682,8 @@ core::Status install_android_native_crash_handler(const AndroidCrashHandlerConfi
 	copy_cstr_bounded(slot.recovery_dir, sizeof(slot.recovery_dir), config.recovery_directory);
 	copy_cstr_bounded(slot.recovery_id, sizeof(slot.recovery_id), recovery_id);
 	copy_cstr_bounded(slot.frozen_event_id, sizeof(slot.frozen_event_id), frozen_event_id);
+	copy_cstr_bounded(slot.project_identity, sizeof(slot.project_identity),
+					  config.frozen_metadata.project_identity);
 	copy_cstr_bounded(slot.session_id, sizeof(slot.session_id), config.frozen_metadata.session_id);
 	slot.session_started_seconds = config.frozen_metadata.session_started_seconds;
 	copy_cstr_bounded(slot.service, sizeof(slot.service), config.frozen_metadata.common.service);
@@ -1526,12 +1702,22 @@ core::Status install_android_native_crash_handler(const AndroidCrashHandlerConfi
 
 	refresh_android_debug_images();
 
-	stack_t alt_stack{};
-	alt_stack.ss_sp = g_alt_stack_storage;
-	alt_stack.ss_size = kAltStackSize;
-	alt_stack.ss_flags = 0;
-	if (::sigaltstack(&alt_stack, &g_previous_alt_stack) == 0) {
-		g_alt_stack_installed = true;
+	g_previous_alt_stack = stack_t{};
+	g_alt_stack_installed = false;
+	stack_t existing_alt_stack{};
+	const bool has_usable_existing_alt_stack =
+		(::sigaltstack(nullptr, &existing_alt_stack) == 0) &&
+		((existing_alt_stack.ss_flags & SS_DISABLE) == 0) &&
+		(existing_alt_stack.ss_size >= kMinUsableAltStackBytes);
+	if (!has_usable_existing_alt_stack) {
+		stack_t alt_stack{};
+		alt_stack.ss_sp = g_alt_stack_storage;
+		alt_stack.ss_size = kAltStackSize;
+		alt_stack.ss_flags = 0;
+		if (::sigaltstack(&alt_stack, &g_previous_alt_stack) == 0) {
+			g_alt_stack_owner_thread = ::pthread_self();
+			g_alt_stack_installed = true;
+		}
 	}
 
 	struct sigaction action {};
@@ -1544,6 +1730,12 @@ core::Status install_android_native_crash_handler(const AndroidCrashHandlerConfi
 			for (std::size_t rollback = 0U; rollback < idx; ++rollback) {
 				(void)::sigaction(kHandledSignals[rollback], &g_previous_actions[rollback],
 								  nullptr);
+			}
+			if (g_alt_stack_installed) {
+				if (::pthread_equal(::pthread_self(), g_alt_stack_owner_thread) != 0) {
+					(void)::sigaltstack(&g_previous_alt_stack, nullptr);
+				}
+				g_alt_stack_installed = false;
 			}
 			return core::Status::failure(core::ErrorCode::IoError,
 										 "Failed to install Android POSIX signal handler");
@@ -1559,6 +1751,8 @@ void update_android_crash_frozen_metadata(const core::FrozenSessionMetadata &met
 	const uint32_t next_slot = (cur_slot + 1U) & 1U;
 	g_frozen_slots[next_slot] = g_frozen_slots[cur_slot];
 	StaticFrozenState &slot = g_frozen_slots[next_slot];
+	copy_cstr_bounded(slot.project_identity, sizeof(slot.project_identity),
+					  metadata.project_identity);
 	copy_cstr_bounded(slot.session_id, sizeof(slot.session_id), metadata.session_id);
 	slot.session_started_seconds = metadata.session_started_seconds;
 	copy_cstr_bounded(slot.service, sizeof(slot.service), metadata.common.service);
@@ -1588,7 +1782,9 @@ void uninstall_android_native_crash_handler() {
 		(void)::sigaction(kHandledSignals[idx], &g_previous_actions[idx], nullptr);
 	}
 	if (g_alt_stack_installed) {
-		(void)::sigaltstack(&g_previous_alt_stack, nullptr);
+		if (::pthread_equal(::pthread_self(), g_alt_stack_owner_thread) != 0) {
+			(void)::sigaltstack(&g_previous_alt_stack, nullptr);
+		}
 		g_alt_stack_installed = false;
 	}
 }

@@ -11,6 +11,7 @@
 #include "core/observe_version.h"
 #include "transport/observe_spool.h"
 
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -249,6 +250,10 @@ ObserveSDK::ErrorCode initialize_resolved_config(core::ObserveConfig resolved) {
 			return static_cast<ObserveSDK::ErrorCode>(spool_status.code);
 		}
 	}
+
+	const bool in_editor = (godot::Engine::get_singleton() != nullptr) &&
+						   godot::Engine::get_singleton()->is_editor_hint();
+	ObserveRuntimeHub::instance().set_running_in_editor(in_editor);
 
 	const core::Status status = ObserveRuntimeHub::instance().initialize(resolved);
 	return static_cast<ObserveSDK::ErrorCode>(status.code);

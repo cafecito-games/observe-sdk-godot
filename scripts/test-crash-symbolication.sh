@@ -204,6 +204,7 @@ __attribute__((noinline)) static void capture_and_stage_crash(int depth_marker) 
     artifact.mechanism_type = "signalhandler";
     artifact.fatal = true;
 
+    artifact.frozen_metadata.session_id = "11111111-2222-4333-8444-555555555555";
     artifact.frozen_metadata.session_started_seconds = g_crash_timestamp - 30.0;
     artifact.frozen_metadata.common.service = "fixture-game";
     artifact.frozen_metadata.common.server_id = "fixture-node-01";

@@ -106,13 +106,14 @@ std::vector<PendingRecord> select_next_batch(std::deque<PendingRecord> &pending_
 	const std::size_t take_count = std::min(pending_queue.size(), max_batch_size);
 	std::vector<PendingRecord> batch_items;
 	batch_items.reserve(take_count);
-	bool batch_has_attachments = false;
+	bool batch_is_isolated = false;
 	for (std::size_t idx = 0U; idx < take_count; ++idx) {
-		const bool next_has_attachments = record_has_attachments(pending_queue.front().payload);
-		if (!batch_items.empty() && (batch_has_attachments || next_has_attachments)) {
+		const bool next_is_isolated = pending_queue.front().prebuilt_batch.has_value() ||
+									  record_has_attachments(pending_queue.front().payload);
+		if (!batch_items.empty() && (batch_is_isolated || next_is_isolated)) {
 			break;
 		}
-		batch_has_attachments = batch_has_attachments || next_has_attachments;
+		batch_is_isolated = batch_is_isolated || next_is_isolated;
 		batch_items.push_back(std::move(pending_queue.front()));
 		pending_queue.pop_front();
 	}
@@ -125,6 +126,34 @@ BuiltTelemetryBatch build_telemetry_batch(std::span<const PendingRecord> batch_i
 	built.batch.sent_at_seconds = sent_at_seconds;
 	built.batch.priority = core::PriorityClass::Standard;
 	if (batch_items.empty()) {
+		return built;
+	}
+
+	if (batch_items.size() == 1U && batch_items.front().prebuilt_batch.has_value()) {
+		const PendingRecord &item = batch_items.front();
+		built.batch = *item.prebuilt_batch;
+		if (built.batch.sent_at_seconds <= 0.0) {
+			built.batch.sent_at_seconds = sent_at_seconds;
+		}
+		built.min_sequence = item.sequence;
+		built.max_sequence = item.sequence;
+		if (!built.batch.events.empty()) {
+			built.categories.push_back(CategoryCount{
+				.category = core::TelemetryCategory::Error,
+				.quantity = built.batch.events.size(),
+			});
+			for (const core::EventRecord &event : built.batch.events) {
+				if (!event.event_id.empty()) {
+					built.event_ids.push_back(event.event_id);
+				}
+			}
+		}
+		if (!built.batch.sessions.empty()) {
+			built.categories.push_back(CategoryCount{
+				.category = core::TelemetryCategory::Session,
+				.quantity = built.batch.sessions.size(),
+			});
+		}
 		return built;
 	}
 

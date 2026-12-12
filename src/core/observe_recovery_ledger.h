@@ -38,11 +38,20 @@ struct RecoveryLedgerLimits {
 	[[nodiscard]] bool operator==(const RecoveryLedgerLimits &) const = default;
 };
 
-/// Optional deterministic clock and randomness hooks for unit tests.
-/// Production callers leave all callbacks empty to use the system clock and OS CSPRNG.
+/// Optional deterministic clock, randomness, and persistence hooks for unit tests.
+/// Production callers leave all callbacks empty to use the system clock, OS CSPRNG, and atomic fs.
 struct RecoveryLedgerHooks {
 	std::function<double()> wall_clock_seconds;
 	RandomFillFn random_fill;
+	std::function<Status(const std::filesystem::path &, std::span<const uint8_t>)>
+		atomic_write_override;
+};
+
+/// Result of preparing a two-phase durable recovery delivery intent prior to spool commit.
+struct RecoveryDeliveryPreparation {
+	Status status;
+	TelemetryBatch batch;
+	RecoveryDeliveryIntent intent;
 };
 
 /// Summary returned by `RecoveryLedger::initialize` listing discovered, quarantined, and cleaned
@@ -60,6 +69,15 @@ struct RecoveryScanResult {
 
 /// Returns the stable snake_case name of `state`.
 [[nodiscard]] std::string_view recovery_ledger_state_name(RecoveryLedgerState state) noexcept;
+
+/// Computes a deterministic 32-character lowercase hexadecimal project identity from the normalized
+/// endpoint URL and project identifier. Never incorporates `project_key`. Returns an empty string
+/// if either input is empty or malformed. Thread-safe; pure function.
+[[nodiscard]] std::string compute_project_identity(std::string_view endpoint,
+												   std::string_view project_id);
+
+/// Returns true iff `identity` is a valid non-empty project identity token.
+[[nodiscard]] bool is_valid_project_identity(std::string_view identity) noexcept;
 
 /// Serializes `artifact` into a versioned, binary-safe container with magic header, exact payload
 /// length, and IEEE CRC32 checksum, strictly bounded by `limits.max_artifact_bytes`.
@@ -107,9 +125,10 @@ public:
 	[[nodiscard]] RecoveryScanResult initialize();
 
 	/// Atomically serializes and stages `artifact` into `<recovery_dir>/artifacts/`, discovers it
-	/// immediately, freezes its event/session identifiers, and persists the ledger state.
+	/// immediately, freezes its event identifier (and tracked session identifier if present, never
+	/// inventing one when absent), records optional `source_token`, and persists the ledger state.
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
-	stage_artifact(const CrashArtifactRecord &artifact);
+	stage_artifact(const CrashArtifactRecord &artifact, std::string_view source_token = {});
 
 	/// Validates a specific artifact path using lstat (rejecting symlinks and non-regular files)
 	/// and `platform::validate_contained_path` (rejecting traversal and root escapes), checks size
@@ -118,19 +137,55 @@ public:
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
 	discover_artifact_file(const std::filesystem::path &artifact_path);
 
-	/// Prepares a crash-priority `TelemetryBatch` for a pending (`Discovered` or `Accepted`) entry:
-	/// - Re-validates and loads the staged artifact safely from disk.
-	/// - Transitions the entry to `Accepted`, increments `attempt_count`, and marks
-	///   `crashed_session_emitted = true` atomically on disk BEFORE returning the batch so a lost
-	///   acknowledgement retry may duplicate the crash event at-least-once while NEVER emitting a
-	///   second crashed session.
+	/// Phase 1 of durable recovery handoff: re-validates the staged artifact, verifies project and
+	/// frozen identity consistency (failing closed with `InvalidProjectId` on foreign projects),
+	/// and persists an uncommitted `RecoveryDeliveryIntent` tying event, optional tracked session,
+	/// and recovery ID together WITHOUT marking `crashed_session_emitted` prior to durable spool
+	/// commit.
+	[[nodiscard]] RecoveryDeliveryPreparation begin_delivery_intent(std::string_view recovery_id,
+																	const ObserveConfig &config);
+
+	/// Phase 2 of durable recovery handoff: called only once the encoded recovery envelope is
+	/// durably committed in `SpoolStore`. Atomically transitions the entry to `Accepted`, records
+	/// the committed `spool_filename`, increments `attempt_count`, and marks
+	/// `crashed_session_emitted = true` iff `includes_crashed_session` and a tracked session
+	/// exists.
+	[[nodiscard]] Status commit_delivery_intent(std::string_view recovery_id,
+												std::string_view spool_filename,
+												bool includes_crashed_session);
+
+	/// Reconciles a pre-existing committed spool entry discovered on startup before scheduling
+	/// another copy. Returns `FilteredOut` if the entry is already `Acknowledged` or `Quarantined`,
+	/// `InvalidProjectId` if the entry belongs to a foreign project, or `Ok` after durably binding
+	/// the entry's `active_intent` (and `crashed_session_emitted` if the spooled envelope contains
+	/// a crashed session).
+	[[nodiscard]] Status reconcile_spooled_intent(std::string_view recovery_id,
+												  std::string_view expected_project_identity,
+												  std::string_view spool_filename,
+												  std::string_view event_id,
+												  bool includes_crashed_session);
+
+	/// Clears an uncommitted `active_intent` after enqueue rejection or pre-commit spool failure
+	/// without modifying `crashed_session_emitted`, keeping evidence recoverable on the next try.
+	[[nodiscard]] Status abort_uncommitted_intent(std::string_view recovery_id);
+
+	/// Clears a committed `active_intent` when delivery fails permanently or a committed spool file
+	/// vanished before acknowledgement, preserving `crashed_session_emitted` and pending state.
+	[[nodiscard]] Status clear_committed_intent_for_retry(std::string_view recovery_id,
+														  std::string_view spool_filename = {});
+
+	/// Legacy single-step preparation helper retained for standalone fixtures: re-validates the
+	/// staged artifact, enforces project identity, never invents an absent session, and transitions
+	/// the entry to `Accepted`. Production runtime code uses `begin_delivery_intent` +
+	/// `commit_delivery_intent` instead.
 	[[nodiscard]] std::pair<Status, TelemetryBatch>
 	prepare_recovery_batch(std::string_view recovery_id, const ObserveConfig &config);
 
-	/// Persists `RecoveryLedgerState::Acknowledged` atomically and removes the staged artifact file
-	/// so future launches never re-emit an acknowledged crash. Idempotent if already acknowledged.
-	/// Rejects quarantined or unknown entries.
-	[[nodiscard]] Status mark_acknowledged(std::string_view recovery_id);
+	/// Persists `RecoveryLedgerState::Acknowledged` atomically BEFORE removing the staged artifact
+	/// file so future launches never re-emit an acknowledged crash. Rejects foreign projects
+	/// (`InvalidProjectId`), quarantined, or unknown entries. Idempotent if already acknowledged.
+	[[nodiscard]] Status mark_acknowledged(std::string_view recovery_id,
+										   std::string_view expected_project_identity = {});
 
 	/// Transitions an entry to `RecoveryLedgerState::Quarantined`, moves its staged artifact into
 	/// `quarantine/` within `max_quarantine_bytes`, and persists the ledger atomically.
@@ -170,7 +225,10 @@ private:
 	[[nodiscard]] Status persist_ledger_locked() const;
 	void prune_terminal_entries_locked();
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
-	discover_path_locked(const std::filesystem::path &artifact_path, bool allow_outside_quarantine);
+	discover_path_locked(const std::filesystem::path &artifact_path, bool allow_outside_quarantine,
+						 std::string_view source_token = {});
+	[[nodiscard]] std::pair<Status, CrashArtifactRecord>
+	load_and_validate_entry_artifact_locked(RecoveryLedgerEntry &entry);
 	void record_quarantined_entry_locked(const std::string &recovery_id,
 										 const std::string &artifact_filename,
 										 const std::string &reason,

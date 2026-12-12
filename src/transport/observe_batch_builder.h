@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -27,9 +28,12 @@ struct PendingRecord {
 	uint64_t sequence = 0U;
 	core::PriorityClass priority = core::PriorityClass::Standard;
 	core::TelemetryCategory category = core::TelemetryCategory::Error;
-	std::string event_id;
-	TelemetryRecordVariant payload;
+	std::string event_id{};
+	TelemetryRecordVariant payload{};
 	std::chrono::steady_clock::time_point enqueued_at{};
+	std::optional<core::TelemetryBatch> prebuilt_batch = std::nullopt;
+	std::string recovery_id{};
+	bool includes_crashed_session = false;
 };
 
 struct BuiltTelemetryBatch {

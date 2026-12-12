@@ -43,6 +43,34 @@ struct EnqueueResult {
 
 using OutcomesAvailableCallback = std::function<void()>;
 
+enum class RecoveryDeliveryEventKind : int32_t {
+	BeforeSendRecovered = 0,
+	Spooled = 1,
+	Acknowledged = 2,
+	Failed = 3,
+};
+
+enum class RecoveryLifecycleDecision : int32_t {
+	Continue = 0,
+	DropAlreadyAcknowledged = 1,
+	DeferPreserveSpool = 2,
+};
+
+struct RecoveryDeliveryEvent {
+	RecoveryDeliveryEventKind kind = RecoveryDeliveryEventKind::Spooled;
+	std::string recovery_id;
+	std::string event_id;
+	std::string spool_filename;
+	bool includes_crashed_session = false;
+	bool committed_on_disk = false;
+	bool spool_preserved = false;
+	core::ErrorCode error_code = core::ErrorCode::Ok;
+	std::string message;
+};
+
+using RecoveryLifecycleCallback =
+	std::function<RecoveryLifecycleDecision(const RecoveryDeliveryEvent &)>;
+
 struct DeliveryOutcome {
 	enum class Kind : int32_t {
 		Acknowledged = 0,
@@ -142,6 +170,20 @@ public:
 	[[nodiscard]] EnqueueResult enqueue_session(core::SessionRecord record);
 	[[nodiscard]] EnqueueResult enqueue_record(TelemetryRecordVariant record);
 
+	// Non-blockingly admits an atomic crash-priority recovery batch (event + attachment + optional
+	// crashed session) bound to `recovery_id`. Never merged with ordinary telemetry and never
+	// split across envelopes. Rejects with QueueFull when bounded capacity is reached.
+	[[nodiscard]] EnqueueResult enqueue_recovery_batch(std::string recovery_id,
+													   core::TelemetryBatch batch,
+													   bool includes_crashed_session);
+
+	// Registers an internal delivery lifecycle callback for crash recovery entries that runs
+	// directly on the delivery worker thread, independent of bounded Godot signal queues.
+	void set_recovery_lifecycle_callback(RecoveryLifecycleCallback callback);
+
+	// Returns currently committed/recovered spool entries carrying a non-empty recovery_id.
+	[[nodiscard]] std::vector<SpoolEntry> active_recovery_spool_entries() const;
+
 	// Signals the worker to flush pending records promptly (e.g., app background transition).
 	void notify_background();
 
@@ -239,13 +281,17 @@ private:
 	[[nodiscard]] PersistEnvelopeOutcome
 	persist_encoded_envelope(core::PriorityClass priority, std::string_view event_id,
 							 std::span<const uint8_t> bytes,
-							 const std::vector<CategoryCount> &categories, bool is_client_report);
+							 const std::vector<CategoryCount> &categories, bool is_client_report,
+							 std::string_view recovery_id = {}, bool has_session = false);
 	[[nodiscard]] EnvelopeAttemptResult
 	deliver_encoded_envelope(const std::vector<uint8_t> &bytes, const std::string &spool_filename,
 							 const std::vector<CategoryCount> &categories,
 							 const std::vector<std::string> &event_ids, uint64_t batch_max_seq,
 							 uint64_t record_count, bool has_client_report,
-							 bool is_client_report_only);
+							 bool is_client_report_only, std::string_view recovery_id = {},
+							 bool includes_crashed_session = false);
+	[[nodiscard]] RecoveryLifecycleDecision
+	notify_recovery_lifecycle(const RecoveryDeliveryEvent &event);
 	[[nodiscard]] RecoveredProcessResult process_recovered_entry(const SpoolEntry &entry);
 	void send_standalone_client_report(bool persist_only);
 	[[nodiscard]] bool wait_for_backoff_ms(uint64_t delay_ms);
@@ -261,7 +307,7 @@ private:
 	core::ObserveConfig config_;
 	std::shared_ptr<HttpTransportAdapter> http_adapter_;
 	DeliveryEngineHooks hooks_;
-	std::unique_ptr<SpoolStore> spool_;
+	std::shared_ptr<SpoolStore> spool_;
 	DeliveryStatsTracker stats_;
 
 	std::string envelope_url_;
@@ -313,6 +359,10 @@ private:
 	std::size_t max_outcomes_ = 4096U;
 	uint64_t pending_outcome_overflow_ = 0U;
 	OutcomesAvailableCallback outcomes_available_callback_;
+
+	// Internal durable recovery lifecycle callback (independent of bounded outcome/signal queues).
+	mutable std::mutex recovery_callback_mutex_;
+	RecoveryLifecycleCallback recovery_lifecycle_callback_;
 };
 
 } // namespace observe::transport

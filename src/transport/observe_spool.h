@@ -33,10 +33,12 @@ struct SpoolEntry {
 	uint64_t sequence = 0U;
 	core::PriorityClass priority = core::PriorityClass::Standard;
 	std::string event_id;
+	std::string recovery_id;
 	std::size_t size_bytes = 0U;
 	std::vector<CategoryCount> categories;
 	bool has_client_report = false;
 	bool is_client_report_only = false;
+	bool has_session = false;
 
 	[[nodiscard]] bool operator==(const SpoolEntry &) const = default;
 };
@@ -96,12 +98,21 @@ derive_default_spool_directory(const std::filesystem::path &base_root, std::stri
 [[nodiscard]] std::optional<SpoolEntry> parse_spool_filename(std::string_view filename);
 
 // Validates basic Observe envelope framing (JSON header line + at least one framed item with valid
-// length bounds) and optionally extracts category counts and client-report flags.
+// length bounds) and optionally extracts category counts, client-report flags, recovery identity
+// (`contexts.recovery.recovery_id`), and whether a session item is present.
 [[nodiscard]] bool validate_envelope_structure(std::span<const uint8_t> bytes,
 											   std::size_t max_envelope_bytes,
 											   std::vector<CategoryCount> *categories_out = nullptr,
 											   bool *has_client_report_out = nullptr,
-											   bool *is_client_report_only_out = nullptr);
+											   bool *is_client_report_only_out = nullptr,
+											   std::string *recovery_id_out = nullptr,
+											   bool *has_session_out = nullptr);
+
+// Returns a copy of `envelope_bytes` with any `"type":"session"` items removed verbatim while
+// preserving the envelope header and all other items byte-for-byte. Returns `std::nullopt` if
+// no session item is present, the input is malformed, or no non-session items remain.
+[[nodiscard]] std::optional<std::vector<uint8_t>>
+strip_session_items_from_envelope(std::span<const uint8_t> envelope_bytes);
 
 // Priority-aware, bounded, crash-safe persistent spool backed by atomic file replacement.
 // Thread safety: all public methods are internally synchronized.
@@ -122,15 +133,22 @@ public:
 	// `max_spool_bytes` by evicting oldest lower-or-equal-priority entries while protecting higher
 	// priority entries (`Crash > Error > Standard`). When `allow_eviction` is false, any cap
 	// overflow rejects the incoming envelope without evicting existing entries.
-	[[nodiscard]] SpoolPersistResult persist(uint64_t sequence, core::PriorityClass priority,
-											 std::string_view event_id,
-											 std::span<const uint8_t> bytes,
-											 std::vector<CategoryCount> categories = {},
-											 bool allow_eviction = true);
+	[[nodiscard]] SpoolPersistResult
+	persist(uint64_t sequence, core::PriorityClass priority, std::string_view event_id,
+			std::span<const uint8_t> bytes, std::vector<CategoryCount> categories = {},
+			bool allow_eviction = true, std::string_view recovery_id = {},
+			bool has_session = false);
 
 	// Reads and validates a spooled envelope by basename without following symlinks.
 	[[nodiscard]] core::Status read_entry(const std::string &filename,
 										  std::vector<uint8_t> &bytes_out) const;
+
+	// Atomically replaces the bytes of an existing committed spool entry (used when stripping an
+	// already-transmitted crashed session item before an ambiguous lost-ack retry) and updates
+	// active accounting.
+	[[nodiscard]] core::Status replace_envelope_bytes(const std::string &filename,
+													  std::span<const uint8_t> new_bytes,
+													  bool has_session);
 
 	// Atomically removes a committed spool entry and syncs the spool directory.
 	[[nodiscard]] core::Status remove(const std::string &filename);

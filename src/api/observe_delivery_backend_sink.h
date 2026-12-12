@@ -6,6 +6,7 @@
 #include "core/observe_config.h"
 #include "core/observe_error.h"
 #include "core/observe_records.h"
+#include "transport/observe_delivery_engine.h"
 
 #include <atomic>
 #include <cstdint>
@@ -13,12 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
-
-namespace observe::transport {
-class DeliveryEngine;
-class HttpTransportAdapter;
-struct DeliveryEngineHooks;
-} // namespace observe::transport
+#include <vector>
 
 namespace observe::api {
 
@@ -81,6 +77,9 @@ public:
 	virtual void set_diagnostic_callback(BackendDiagnosticCallback /*callback*/) {}
 	/// Registers a wakeup callback invoked outside backend locks when outcomes become available.
 	virtual void set_outcomes_available_callback(std::function<void()> /*callback*/) {}
+	/// Registers an internal durable recovery lifecycle callback independent of bounded signals.
+	virtual void
+	set_recovery_lifecycle_callback(transport::RecoveryLifecycleCallback /*callback*/) {}
 	/// Starts the delivery backend with validated `config`.
 	[[nodiscard]] virtual core::Status start(const core::ObserveConfig &config) = 0;
 	/// Non-blockingly admits an immutable event record; returns QueueFull when at capacity.
@@ -95,6 +94,28 @@ public:
 	[[nodiscard]] virtual core::Status enqueue_feedback(core::FeedbackRecord record) = 0;
 	/// Non-blockingly admits an immutable session record; returns QueueFull when at capacity.
 	[[nodiscard]] virtual core::Status enqueue_session(core::SessionRecord record) = 0;
+	/// Non-blockingly admits an atomic crash-priority recovery batch bound to `recovery_id`.
+	[[nodiscard]] virtual core::Status enqueue_recovery_batch(std::string /*recovery_id*/,
+															  core::TelemetryBatch batch,
+															  bool /*includes_crashed_session*/) {
+		for (core::EventRecord &event : batch.events) {
+			const core::Status st = enqueue_event(std::move(event));
+			if (!st.ok()) {
+				return st;
+			}
+		}
+		for (core::SessionRecord &session : batch.sessions) {
+			const core::Status st = enqueue_session(std::move(session));
+			if (!st.ok()) {
+				return st;
+			}
+		}
+		return core::Status::success();
+	}
+	/// Returns currently committed/recovered spool entries carrying a non-empty recovery_id.
+	[[nodiscard]] virtual std::vector<transport::SpoolEntry> active_recovery_spool_entries() const {
+		return {};
+	}
 	/// Flushes accepted records up to the current sequence watermark within `timeout_ms`.
 	[[nodiscard]] virtual core::Status flush(uint32_t timeout_ms) = 0;
 	/// Registers a non-blocking flush waiter for the current accepted sequence watermark.
@@ -149,6 +170,7 @@ public:
 	void set_drop_callback(BackendDropCallback callback) override;
 	void set_diagnostic_callback(BackendDiagnosticCallback callback) override;
 	void set_outcomes_available_callback(std::function<void()> callback) override;
+	void set_recovery_lifecycle_callback(transport::RecoveryLifecycleCallback callback) override;
 
 	[[nodiscard]] core::Status start(const core::ObserveConfig &config) override;
 	[[nodiscard]] core::Status enqueue_event(core::EventRecord record) override;
@@ -157,6 +179,10 @@ public:
 	[[nodiscard]] core::Status enqueue_transaction(core::TransactionRecord record) override;
 	[[nodiscard]] core::Status enqueue_feedback(core::FeedbackRecord record) override;
 	[[nodiscard]] core::Status enqueue_session(core::SessionRecord record) override;
+	[[nodiscard]] core::Status enqueue_recovery_batch(std::string recovery_id,
+													  core::TelemetryBatch batch,
+													  bool includes_crashed_session) override;
+	[[nodiscard]] std::vector<transport::SpoolEntry> active_recovery_spool_entries() const override;
 	[[nodiscard]] core::Status flush(uint32_t timeout_ms) override;
 	[[nodiscard]] SinkAsyncFlushHandle
 	register_async_flush(AsyncFlushCompletionCallback callback) override;
@@ -181,6 +207,7 @@ private:
 	BackendDropCallback drop_callback_;
 	BackendDiagnosticCallback diagnostic_callback_;
 	std::function<void()> outcomes_available_callback_;
+	transport::RecoveryLifecycleCallback recovery_lifecycle_callback_;
 	std::atomic<uint64_t> pending_stage1_overflow_{0U};
 };
 

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "api/observe_crash_recovery_coordinator.h"
 #include "api/observe_delivery_backend_sink.h"
 #include "api/observe_main_thread_dispatcher.h"
 #include "api/observe_producer_pipeline.h"
@@ -159,6 +160,18 @@ public:
 	/// Overrides the bounded capacity of the main-thread signal queue (for C++ unit tests only).
 	void set_max_pending_main_thread_events_for_testing(std::size_t max_events);
 
+	/// Overrides platform crash/recovery hooks (for C++ unit and fault-injection tests).
+	void set_crash_platform_hooks(CrashPlatformHooks hooks);
+
+	/// Restores default platform crash/recovery hooks for the current compilation target.
+	void reset_crash_platform_hooks();
+
+	/// Sets whether the host process is running inside the Godot editor.
+	void set_running_in_editor(bool running_in_editor) noexcept;
+
+	/// Returns true when the native crash handler is currently armed by the runtime.
+	[[nodiscard]] bool is_crash_handler_installed() const;
+
 	/// Validates `config`, transitions lifecycle state, starts the backend sink, and notifies
 	/// observers.
 	[[nodiscard]] core::Status initialize(const core::ObserveConfig &config);
@@ -282,6 +295,7 @@ private:
 	core::HookRegistry hook_registry_;
 	MainThreadDispatcher dispatcher_;
 	SessionCoordinator session_coordinator_;
+	std::unique_ptr<CrashRecoveryCoordinator> crash_coordinator_;
 
 	mutable std::mutex sink_mutex_;
 	std::shared_ptr<TelemetryBackendSink> sink_;
@@ -307,6 +321,8 @@ private:
 
 	std::atomic<uint64_t> next_operation_id_{1U};
 	std::atomic<uint64_t> runtime_generation_{0U};
+	std::atomic<uint64_t> crash_generation_{0U};
+	std::atomic<bool> running_in_editor_{false};
 };
 
 } // namespace observe::api

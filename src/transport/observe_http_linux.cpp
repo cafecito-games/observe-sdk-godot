@@ -52,6 +52,7 @@ constexpr int kCurlOptWriteFunction = 20011;
 constexpr int kCurlOptHeaderFunction = 20079;
 
 constexpr int kCurlInfoResponseCode = 0x200002;
+constexpr int kCurlInfoSizeUploadT = 0x600007;
 
 constexpr int kCurleOk = 0;
 constexpr int kCurleWriteError = 23;
@@ -318,6 +319,10 @@ public:
 		long http_code = 0;
 		api_->easy_getinfo(easy, kCurlInfoResponseCode, &http_code);
 		response.status_code = static_cast<int>(http_code);
+
+		int64_t uploaded_bytes = 0;
+		(void)api_->easy_getinfo(easy, kCurlInfoSizeUploadT, &uploaded_bytes);
+		response.request_transmitted = (response.status_code > 0) || (uploaded_bytes > 0);
 
 		int transfer_result = kCurleOk;
 		int msgs_left = 0;

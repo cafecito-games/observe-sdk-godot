@@ -173,6 +173,8 @@ struct AppleTaskState {
 	}
 
 	std::lock_guard<std::mutex> lock(state->mutex);
+	state->response.request_transmitted =
+		(state->response.status_code > 0) || (task.countOfBytesSent > 0);
 	if (state->truncated) {
 		state->response.response_truncated = true;
 	} else if (state->cancelled_by_caller) {

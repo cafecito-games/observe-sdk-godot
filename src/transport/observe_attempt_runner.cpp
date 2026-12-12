@@ -163,6 +163,21 @@ EnvelopeAttemptResult run_envelope_attempts(const EnvelopeAttemptConfig &config,
 		}
 
 		// Retryable failure (network ambiguity, timeout, 408, 425, 429, 5xx).
+		// For crash recovery envelopes carrying a crashed session, if request bytes were already
+		// transmitted over the network (ambiguous/lost acknowledgement), strip the session item
+		// before any retry or preserved-spool relaunch so crashed sessions are never
+		// double-counted.
+		if (attempt_request.strip_session_on_ambiguous_retry && response.request_transmitted) {
+			if (std::optional<std::vector<uint8_t>> stripped =
+					strip_session_items_from_envelope(request.body);
+				stripped.has_value()) {
+				request.body = std::move(*stripped);
+				if (hooks.on_envelope_bytes_updated) {
+					hooks.on_envelope_bytes_updated(request.body);
+				}
+			}
+		}
+
 		if (attempt >= max_attempts) {
 			const core::ErrorCode terminal_code =
 				response.status_code == 429

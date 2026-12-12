@@ -36,6 +36,7 @@ struct EnvelopeAttemptRequest {
 	uint64_t record_count = 0U;
 	bool has_client_report = false;
 	bool is_client_report_only = false;
+	bool strip_session_on_ambiguous_retry = false;
 };
 
 // Optional deterministic clock, jitter, backoff-wait, and lifecycle observation hooks.
@@ -55,6 +56,9 @@ struct EnvelopeAttemptHooks {
 	std::function<void(uint32_t attempt_number, uint64_t delay_ms)> on_retry_scheduled;
 	// Invoked right after HTTP acknowledgement and before the caller removes the spool entry.
 	std::function<void()> on_before_spool_remove;
+	// Invoked when a recovery envelope strips its crashed session item after an ambiguous
+	// post-transmission failure so the caller can atomically update the committed spool file.
+	std::function<void(const std::vector<uint8_t> &)> on_envelope_bytes_updated;
 };
 
 // Terminal outcome and accounting summary produced by `run_envelope_attempts`.
