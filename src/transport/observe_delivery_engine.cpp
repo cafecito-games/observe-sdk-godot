@@ -42,13 +42,9 @@ std::string DeliveryEngine::build_envelope_url() const {
 
 core::Status DeliveryEngine::start() {
 	std::unique_lock<std::mutex> lock(mutex_);
-	if (state_ == EngineState::Running) {
-		return core::Status::failure(core::ErrorCode::AlreadyInitialized,
-									 "delivery engine is already running");
-	}
-	if (state_ == EngineState::ShuttingDown || state_ == EngineState::Stopped) {
-		return core::Status::failure(core::ErrorCode::ShuttingDown,
-									 "delivery engine has already been shut down");
+	const core::Status transition_status = shutdown_policy_.validate_start_transition();
+	if (!transition_status.ok()) {
+		return transition_status;
 	}
 
 	const core::Status config_status = core::validate_config(config_);
@@ -57,7 +53,7 @@ core::Status DeliveryEngine::start() {
 	}
 
 	if (!config_.enabled) {
-		state_ = EngineState::Disabled;
+		shutdown_policy_.mark_disabled();
 		return core::Status::success();
 	}
 
@@ -120,11 +116,8 @@ core::Status DeliveryEngine::start() {
 	}
 
 	attempt_cancel_flag_.store(false, std::memory_order_release);
-	shutdown_status_ = core::Status::success();
-	shutdown_deadline_expired_ = false;
 	client_report_attempted_on_shutdown_ = false;
-	shutdown_finalized_ = false;
-	state_ = EngineState::Running;
+	shutdown_policy_.mark_running();
 	worker_thread_ = std::thread(&DeliveryEngine::worker_main, this);
 	lock.unlock();
 
@@ -169,14 +162,14 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 	std::optional<DeliveryOutcome> rejected_outcome;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (state_ == EngineState::Disabled) {
+		if (shutdown_policy_.is_disabled()) {
 			stats_.add_rejected_disabled(1U);
 			return EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::Disabled, "delivery is disabled"),
 				.sequence = 0U,
 			};
 		}
-		if (state_ == EngineState::ShuttingDown || state_ == EngineState::Stopped) {
+		if (shutdown_policy_.is_shutting_down() || shutdown_policy_.is_stopped()) {
 			stats_.add_rejected_shutting_down(1U);
 			rejected_outcome = DeliveryOutcome{
 				.kind = DeliveryOutcome::Kind::Dropped,
@@ -196,7 +189,7 @@ EnqueueResult DeliveryEngine::enqueue_record(TelemetryRecordVariant record) {
 												"delivery engine is shutting down"),
 				.sequence = 0U,
 			};
-		} else if (state_ != EngineState::Running) {
+		} else if (!shutdown_policy_.is_running()) {
 			return EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::NotInitialized,
 												"delivery engine has not been started"),
@@ -283,21 +276,21 @@ EnqueueResult DeliveryEngine::enqueue_recovery_batch(std::string recovery_id,
 	std::optional<DeliveryOutcome> rejected_outcome;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (state_ == EngineState::Disabled) {
+		if (shutdown_policy_.is_disabled()) {
 			stats_.add_rejected_disabled(1U);
 			return EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::Disabled, "delivery is disabled"),
 				.sequence = 0U,
 			};
 		}
-		if (state_ == EngineState::ShuttingDown || state_ == EngineState::Stopped) {
+		if (shutdown_policy_.is_shutting_down() || shutdown_policy_.is_stopped()) {
 			stats_.add_rejected_shutting_down(1U);
 			rejected_result = EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::ShuttingDown,
 												"delivery engine is shutting down"),
 				.sequence = 0U,
 			};
-		} else if (state_ != EngineState::Running) {
+		} else if (!shutdown_policy_.is_running()) {
 			return EnqueueResult{
 				.status = core::Status::failure(core::ErrorCode::NotInitialized,
 												"delivery engine has not been started"),
@@ -406,7 +399,7 @@ DeliveryEngine::notify_recovery_lifecycle(const RecoveryDeliveryEvent &event) {
 void DeliveryEngine::notify_background() {
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (state_ != EngineState::Running) {
+		if (!shutdown_policy_.is_running()) {
 			return;
 		}
 		background_flush_requested_ = true;
@@ -424,12 +417,12 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 	bool wait_for_client_report = false;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
-		if (state_ == EngineState::NotStarted) {
+		if (shutdown_policy_.is_not_started()) {
 			result.status = core::Status::failure(core::ErrorCode::NotInitialized,
 												  "delivery engine has not been started");
 			return result;
 		}
-		if (state_ == EngineState::Disabled || state_ == EngineState::Stopped) {
+		if (shutdown_policy_.is_disabled() || shutdown_policy_.is_stopped()) {
 			result.status = core::Status::success();
 			result.completed = true;
 			return result;
@@ -457,7 +450,7 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 		const auto deadline =
 			std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 		const auto is_done = [&]() -> bool {
-			if (state_ == EngineState::Stopped) {
+			if (shutdown_policy_.is_stopped()) {
 				return true;
 			}
 			const bool window_done = flush_tracker_.is_waiter_satisfied(waiter_id);
@@ -491,7 +484,7 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 			completion_cv_.wait_for(lock, wait_slice, is_done);
 		}
 
-		if (state_ == EngineState::Stopped) {
+		if (shutdown_policy_.is_stopped()) {
 			return flush_tracker_.complete_stopped_waiter_result(waiter_id, watermark);
 		}
 
@@ -505,17 +498,17 @@ AsyncFlushHandle DeliveryEngine::register_async_flush(AsyncFlushCallback callbac
 	bool notify_worker = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (state_ == EngineState::NotStarted || state_ == EngineState::Stopped) {
+		if (shutdown_policy_.is_not_started() || shutdown_policy_.is_stopped()) {
 			handle.waiter_id = 0U;
 			handle.completed_immediately = true;
 			handle.immediate_result.status = core::Status::failure(
-				core::ErrorCode::NotInitialized, state_ == EngineState::Stopped
+				core::ErrorCode::NotInitialized, shutdown_policy_.is_stopped()
 													 ? "delivery engine has already been stopped"
 													 : "delivery engine has not been started");
 			handle.immediate_result.completed = false;
 			return handle;
 		}
-		if (state_ == EngineState::Disabled) {
+		if (shutdown_policy_.is_disabled()) {
 			handle.waiter_id = 0U;
 			handle.completed_immediately = true;
 			handle.immediate_result.status = core::Status::success();
@@ -573,63 +566,63 @@ void DeliveryEngine::invoke_async_flush_callbacks(std::vector<CompletedAsyncFlus
 }
 
 core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
-	bool owns_join = false;
-	bool transition_without_worker = false;
+	ShutdownEntryDecision entry_decision;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
-		if (state_ == EngineState::Stopped) {
-			return shutdown_status_;
+		entry_decision =
+			shutdown_policy_.begin_shutdown(timeout_ms, std::chrono::steady_clock::now());
+		if (entry_decision.action == ShutdownEntryAction::ReturnCachedStatus) {
+			return entry_decision.status;
 		}
-		if (state_ == EngineState::Disabled || state_ == EngineState::NotStarted) {
-			state_ = EngineState::Stopped;
-			shutdown_finalized_ = true;
-			transition_without_worker = true;
-		} else if (state_ == EngineState::ShuttingDown) {
-			shutdown_done_cv_.wait(
-				lock, [&]() { return state_ == EngineState::Stopped && shutdown_finalized_; });
-			return shutdown_status_;
-		} else {
-			owns_join = true;
-			state_ = EngineState::ShuttingDown;
+		if (entry_decision.action == ShutdownEntryAction::WaitForConcurrentShutdown) {
+			shutdown_done_cv_.wait(lock, [&]() { return shutdown_policy_.is_finalized(); });
+			return shutdown_policy_.shutdown_status();
+		}
+		if (entry_decision.action == ShutdownEntryAction::InitiateShutdown) {
 			flush_requested_watermark_ = std::max(flush_requested_watermark_, last_accepted_seq_);
 			if (stats_.has_pending_discards()) {
 				flush_client_report_requested_ = true;
 			}
-			if (timeout_ms == 0U) {
-				shutdown_deadline_expired_ = true;
+			if (entry_decision.cancel_attempts_immediately) {
 				attempt_cancel_flag_.store(true, std::memory_order_release);
 			}
 			worker_cv_.notify_all();
 
-			if (timeout_ms > 0U) {
-				const auto deadline =
-					std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-				const auto all_drained = [&]() -> bool {
-					return pending_queue_.empty() && in_flight_record_count_ == 0U &&
-						   flush_tracker_.recovered_completed() >=
-							   flush_tracker_.recovered_total_enqueued() &&
-						   !client_report_in_flight_ &&
-						   (!flush_client_report_requested_ ||
-							client_report_attempted_on_shutdown_) &&
-						   (!stats_.has_pending_discards() || client_report_attempted_on_shutdown_);
+			if (entry_decision.should_wait_for_drain && entry_decision.drain_deadline.has_value()) {
+				const auto make_drain_snapshot = [&]() -> ShutdownDrainSnapshot {
+					return ShutdownDrainSnapshot{
+						.pending_count = pending_queue_.size(),
+						.in_flight_count = in_flight_record_count_,
+						.recovered_completed = flush_tracker_.recovered_completed(),
+						.recovered_total_enqueued = flush_tracker_.recovered_total_enqueued(),
+						.client_report_in_flight = client_report_in_flight_,
+						.flush_client_report_requested = flush_client_report_requested_,
+						.has_pending_discards = stats_.has_pending_discards(),
+						.client_report_attempted_on_shutdown = client_report_attempted_on_shutdown_,
+					};
 				};
-				completion_cv_.wait_until(lock, deadline, all_drained);
-				if (!all_drained()) {
-					shutdown_deadline_expired_ = true;
+				completion_cv_.wait_until(lock, *entry_decision.drain_deadline, [&]() {
+					return ShutdownPolicy::is_drained(make_drain_snapshot());
+				});
+				const ShutdownDeadlineDecision post_wait =
+					shutdown_policy_.evaluate_post_wait_drain(make_drain_snapshot());
+				if (post_wait.cancel_attempts) {
 					attempt_cancel_flag_.store(true, std::memory_order_release);
+				}
+				if (post_wait.notify_worker) {
 					worker_cv_.notify_all();
 				}
 			}
 		}
 	}
 
-	if (transition_without_worker) {
+	if (entry_decision.action == ShutdownEntryAction::TransitionWithoutWorker) {
 		set_outcomes_available_callback({});
 		set_recovery_lifecycle_callback({});
-		return core::Status::success();
+		return entry_decision.status;
 	}
 
-	if (owns_join && worker_thread_.joinable()) {
+	if (entry_decision.owns_join && worker_thread_.joinable()) {
 		worker_thread_.join();
 	}
 
@@ -637,8 +630,7 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 	core::Status final_status;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		state_ = EngineState::Stopped;
-		final_status = shutdown_status_;
+		final_status = shutdown_policy_.mark_worker_joined_and_stopped();
 		completed_async_flushes = collect_stopped_async_flush_waiters_locked();
 	}
 	completion_cv_.notify_all();
@@ -647,7 +639,7 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 	set_recovery_lifecycle_callback({});
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		shutdown_finalized_ = true;
+		shutdown_policy_.mark_finalized();
 	}
 	shutdown_done_cv_.notify_all();
 	return final_status;
@@ -705,7 +697,7 @@ std::size_t DeliveryEngine::pending_failure_history_buckets() const noexcept {
 
 bool DeliveryEngine::is_running() const noexcept {
 	std::lock_guard<std::mutex> lock(mutex_);
-	return state_ == EngineState::Running;
+	return shutdown_policy_.is_running();
 }
 
 void DeliveryEngine::push_outcome(DeliveryOutcome outcome) {
@@ -796,9 +788,11 @@ bool DeliveryEngine::wait_for_backoff_ms(uint64_t delay_ms) {
 	std::unique_lock<std::mutex> lock(mutex_);
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
 	worker_cv_.wait_until(lock, deadline, [&]() {
-		return shutdown_deadline_expired_ || attempt_cancel_flag_.load(std::memory_order_acquire);
+		return shutdown_policy_.deadline_expired() ||
+			   attempt_cancel_flag_.load(std::memory_order_acquire);
 	});
-	return shutdown_deadline_expired_ || attempt_cancel_flag_.load(std::memory_order_acquire);
+	return shutdown_policy_.deadline_expired() ||
+		   attempt_cancel_flag_.load(std::memory_order_acquire);
 }
 
 EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
@@ -1131,13 +1125,11 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 		if (completed_max_sequence > 0U) {
 			flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
 		}
-		if (belongs_to_shutdown && shutdown_status_.ok()) {
+		if (belongs_to_shutdown) {
 			if (!persistence_failure_status.ok()) {
-				shutdown_status_ = persistence_failure_status;
+				shutdown_policy_.record_shutdown_failure(persistence_failure_status);
 			} else if (evicted_telemetry) {
-				shutdown_status_ = core::Status::failure(
-					core::ErrorCode::SizeLimitExceeded,
-					"Spool capacity exceeded during shutdown; older telemetry evicted");
+				shutdown_policy_.record_shutdown_eviction();
 			}
 		}
 		if (!stats_.has_pending_discards()) {
@@ -1357,11 +1349,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 
 	if (persist_outcome.evicted_telemetry && belongs_to_shutdown) {
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (shutdown_status_.ok()) {
-			shutdown_status_ = core::Status::failure(
-				core::ErrorCode::SizeLimitExceeded,
-				"Spool capacity exceeded during shutdown; older telemetry evicted");
-		}
+		shutdown_policy_.record_shutdown_eviction();
 	}
 
 	if (!recovery_id.empty()) {
@@ -1640,8 +1628,8 @@ void DeliveryEngine::worker_main() {
 			.background_flush_requested = background_flush_requested_,
 			.flush_client_report_requested = flush_client_report_requested_,
 			.has_pending_discards = stats_.has_pending_discards(),
-			.shutting_down = (state_ == EngineState::ShuttingDown),
-			.shutdown_deadline_expired = shutdown_deadline_expired_,
+			.shutting_down = shutdown_policy_.is_shutting_down(),
+			.shutdown_deadline_expired = shutdown_policy_.deadline_expired(),
 			.attempt_cancelled = attempt_cancel_flag_.load(std::memory_order_acquire),
 			.client_report_attempted_on_shutdown = client_report_attempted_on_shutdown_,
 		};

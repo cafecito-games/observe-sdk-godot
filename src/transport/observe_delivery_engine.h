@@ -12,6 +12,7 @@
 #include "transport/observe_flush_tracker.h"
 #include "transport/observe_http.h"
 #include "transport/observe_retry.h"
+#include "transport/observe_shutdown_policy.h"
 #include "transport/observe_spool.h"
 #include "transport/observe_stats.h"
 
@@ -234,14 +235,6 @@ public:
 	[[nodiscard]] bool is_running() const noexcept;
 
 private:
-	enum class EngineState : int32_t {
-		NotStarted = 0,
-		Disabled = 1,
-		Running = 2,
-		ShuttingDown = 3,
-		Stopped = 4,
-	};
-
 	struct RecoveredWorkItem {
 		uint64_t ordinal = 0U;
 		SpoolEntry entry;
@@ -325,8 +318,7 @@ private:
 	std::condition_variable completion_cv_;
 	std::condition_variable shutdown_done_cv_;
 
-	EngineState state_ = EngineState::NotStarted;
-	core::Status shutdown_status_ = core::Status::success();
+	ShutdownPolicy shutdown_policy_;
 
 	// Pending work: accepted live records awaiting batch selection and startup-recovered spool
 	// entries awaiting worker dispatch.
@@ -347,9 +339,7 @@ private:
 	uint64_t next_spool_seq_ = 1U;
 	bool background_flush_requested_ = false;
 	bool flush_client_report_requested_ = false;
-	bool shutdown_deadline_expired_ = false;
 	bool client_report_attempted_on_shutdown_ = false;
-	bool shutdown_finalized_ = false;
 
 	// Worker cancellation and single-owner join handle (`shutdown()` owns joining
 	// `worker_thread_`).
