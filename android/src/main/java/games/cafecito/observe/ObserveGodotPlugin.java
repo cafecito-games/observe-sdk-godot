@@ -146,6 +146,7 @@ public final class ObserveGodotPlugin extends GodotPlugin {
         var watchdog = anrWatchdog.get();
         if (watchdog != null) {
             watchdog.onMainResume();
+            notifyNativeAnrWatchdogState(true);
         }
         notifyNativeLifecycle(LifecycleState.RESUMED);
     }
@@ -159,6 +160,7 @@ public final class ObserveGodotPlugin extends GodotPlugin {
         var watchdog = anrWatchdog.get();
         if (watchdog != null) {
             watchdog.onMainPause();
+            notifyNativeAnrWatchdogState(false);
         }
         notifyNativeLifecycle(LifecycleState.PAUSED);
         super.onMainPause();
@@ -173,6 +175,7 @@ public final class ObserveGodotPlugin extends GodotPlugin {
         var watchdog = anrWatchdog.get();
         if (watchdog != null) {
             watchdog.onMainStop();
+            notifyNativeAnrWatchdogState(false);
         }
         notifyNativeLifecycle(LifecycleState.STOPPED);
         super.onMainStop();
@@ -366,10 +369,14 @@ public final class ObserveGodotPlugin extends GodotPlugin {
                     });
             if (anrWatchdog.compareAndSet(null, created)) {
                 var currentState = lifecycleState.get();
-                if (currentState == LifecycleState.PAUSED || currentState == LifecycleState.STOPPED) {
+                boolean suspended =
+                        currentState == LifecycleState.PAUSED
+                                || currentState == LifecycleState.STOPPED;
+                if (suspended) {
                     created.onMainPause();
                 }
                 created.start();
+                notifyNativeAnrWatchdogState(!suspended);
             }
         } catch (RuntimeException ignored) {
             // Pure JVM tests or environments without an initialized Android main Looper skip
@@ -382,6 +389,7 @@ public final class ObserveGodotPlugin extends GodotPlugin {
         if (existing != null) {
             existing.stop();
         }
+        notifyNativeAnrWatchdogState(false);
     }
 
     private static void updateProcessStateSummaryInternal(
@@ -467,11 +475,24 @@ public final class ObserveGodotPlugin extends GodotPlugin {
         }
     }
 
+    private void notifyNativeAnrWatchdogState(boolean active) {
+        if (!nativeBridgeAvailable.get()) {
+            return;
+        }
+        try {
+            nativeOnAnrWatchdogStateChanged(active);
+        } catch (UnsatisfiedLinkError ignored) {
+            // Leave the rest of the JNI bridge enabled and fail ANR capability closed.
+        }
+    }
+
     private static native void nativeRegisterBridge();
 
     private static native void nativeUnregisterBridge();
 
     private static native void nativeOnLifecycleStateChanged(int lifecycleState);
+
+    private static native void nativeOnAnrWatchdogStateChanged(boolean active);
 
     private static native void nativeOnMetadataUpdated(String metadataJson);
 

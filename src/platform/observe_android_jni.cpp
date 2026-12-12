@@ -433,6 +433,9 @@ void update_android_bridge_registration(bool registered) {
 	{
 		std::lock_guard<std::mutex> lock(bridge_state().mutex);
 		bridge_state().snapshot.bridge_registered = registered;
+		if (!registered) {
+			bridge_state().snapshot.anr_watchdog_active = false;
+		}
 		snapshot_copy = bridge_state().snapshot;
 		observer_copy = bridge_state().state_observer;
 	}
@@ -494,6 +497,24 @@ void notify_android_lifecycle_state(int32_t raw_state) {
 		} catch (...) {
 			// Never allow callback exceptions to escape JNI or platform hooks.
 		}
+	}
+	if (observer_copy) {
+		try {
+			observer_copy(snapshot_copy);
+		} catch (...) {
+		}
+	}
+}
+
+void notify_android_anr_watchdog_state(bool active) {
+	AndroidBridgeSnapshot snapshot_copy;
+	AndroidBridgeStateObserver observer_copy;
+	{
+		std::lock_guard<std::mutex> lock(bridge_state().mutex);
+		bridge_state().snapshot.anr_watchdog_active =
+			active && bridge_state().snapshot.bridge_registered;
+		snapshot_copy = bridge_state().snapshot;
+		observer_copy = bridge_state().state_observer;
 	}
 	if (observer_copy) {
 		try {
@@ -779,6 +800,12 @@ JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeUnre
 JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeOnLifecycleStateChanged(
 	JNIEnv * /*env*/, jclass /*plugin_class*/, jint lifecycle_state) {
 	observe::platform::notify_android_lifecycle_state(static_cast<int32_t>(lifecycle_state));
+}
+
+JNIEXPORT void JNICALL
+Java_games_cafecito_observe_ObserveGodotPlugin_nativeOnAnrWatchdogStateChanged(
+	JNIEnv * /*env*/, jclass /*plugin_class*/, jboolean active) {
+	observe::platform::notify_android_anr_watchdog_state(active == JNI_TRUE);
 }
 
 JNIEXPORT void JNICALL Java_games_cafecito_observe_ObserveGodotPlugin_nativeOnMetadataUpdated(

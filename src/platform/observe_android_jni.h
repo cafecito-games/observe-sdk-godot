@@ -57,6 +57,8 @@ struct AndroidNativeHttpResult {
 struct AndroidBridgeSnapshot {
 	/// True while the Android plugin has registered its JVM bridge handles.
 	bool bridge_registered = false;
+	/// True only while the Android ANR watchdog is actively started and not paused/stopped.
+	bool anr_watchdog_active = false;
 	/// Most recently observed Android UI/Godot lifecycle state.
 	AndroidLifecycleState lifecycle_state = AndroidLifecycleState::Created;
 	/// Latest serialized JSON device and OS metadata snapshot from Android.
@@ -119,6 +121,10 @@ void reset_android_bridge_state_for_tests();
 /// Records a lifecycle transition forwarded from Android and invokes the registered callback if
 /// set. Thread safety: internally synchronized; callback runs outside the internal lock.
 void notify_android_lifecycle_state(int32_t raw_state);
+
+/// Records whether the Android ANR watchdog is actively monitoring the main looper (false while
+/// unstarted, paused, stopped, or unavailable) and notifies the state observer outside locks.
+void notify_android_anr_watchdog_state(bool active);
 
 /// Records an updated Android metadata JSON snapshot (bounded to 64 KiB) and notifies callbacks.
 void notify_android_metadata_json(std::string metadata_json);

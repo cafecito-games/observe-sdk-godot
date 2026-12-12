@@ -31,21 +31,6 @@ std::string redact_project_key(std::string message, std::string_view project_key
 	return message;
 }
 
-bool is_android_anr_lifecycle_active(platform::AndroidLifecycleState state) noexcept {
-	switch (state) {
-	case platform::AndroidLifecycleState::MainLoopStarted:
-	case platform::AndroidLifecycleState::Resumed:
-	case platform::AndroidLifecycleState::Paused:
-	case platform::AndroidLifecycleState::Stopped:
-		return true;
-	case platform::AndroidLifecycleState::Created:
-	case platform::AndroidLifecycleState::Destroyed:
-	case platform::AndroidLifecycleState::Terminating:
-		return false;
-	}
-	return false;
-}
-
 core::PlatformBridgeRegistration probe_default_platform_bridge(const core::ObserveConfig &config) {
 	core::PlatformBridgeRegistration reg{};
 #if defined(__ANDROID__)
@@ -54,8 +39,8 @@ core::PlatformBridgeRegistration probe_default_platform_bridge(const core::Obser
 		reg.attached = true;
 		reg.bridge_id = "android_jni";
 		reg.supports_native_http = true;
-		reg.hang_or_anr_active = config.android_anr_detection_enabled &&
-								 is_android_anr_lifecycle_active(snapshot.lifecycle_state);
+		reg.hang_or_anr_active =
+			config.android_anr_detection_enabled && snapshot.anr_watchdog_active;
 		reg.metrickit_active = false;
 		reg.debug_image_enumeration_active = false;
 	}
@@ -77,7 +62,6 @@ core::PlatformBridgeRegistration probe_default_platform_bridge(const core::Obser
 	}
 #else
 	(void)config;
-	(void)is_android_anr_lifecycle_active;
 #endif
 	return reg;
 }
@@ -389,6 +373,7 @@ void ObserveRuntimeHub::set_platform_bridge_probe(PlatformBridgeProbe probe) {
 		std::lock_guard<std::mutex> lock(bridge_probe_mutex_);
 		platform_bridge_probe_ = std::move(probe);
 	}
+	bridge_event_epoch_.fetch_add(1U, std::memory_order_acq_rel);
 	refresh_platform_bridge_capabilities();
 }
 
@@ -397,6 +382,7 @@ void ObserveRuntimeHub::reset_platform_bridge_probe() {
 		std::lock_guard<std::mutex> lock(bridge_probe_mutex_);
 		platform_bridge_probe_ = {};
 	}
+	bridge_event_epoch_.fetch_add(1U, std::memory_order_acq_rel);
 	refresh_platform_bridge_capabilities();
 }
 
@@ -420,16 +406,28 @@ ObserveRuntimeHub::probe_platform_bridge(const core::ObserveConfig &config) cons
 }
 
 void ObserveRuntimeHub::refresh_platform_bridge_capabilities() {
-	const uint64_t active_gen = lifecycle_.capability_registry().active_generation();
-	if (active_gen == 0U || lifecycle_.state() != core::LifecycleState::Running) {
-		return;
+	bridge_event_epoch_.fetch_add(1U, std::memory_order_acq_rel);
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		const uint64_t epoch_before = bridge_event_epoch_.load(std::memory_order_acquire);
+		const uint64_t active_gen = lifecycle_.capability_registry().active_generation();
+		const core::LifecycleState state = lifecycle_.state();
+		if (active_gen == 0U || (state != core::LifecycleState::Initializing &&
+								 state != core::LifecycleState::Running)) {
+			return;
+		}
+		const std::optional<core::ObserveConfig> active_cfg = lifecycle_.active_config();
+		if (!active_cfg.has_value()) {
+			return;
+		}
+		const core::PlatformBridgeRegistration bridge_reg = probe_platform_bridge(*active_cfg);
+		if (bridge_event_epoch_.load(std::memory_order_acquire) != epoch_before) {
+			continue;
+		}
+		(void)lifecycle_.capability_registry().update_platform_bridge(active_gen, bridge_reg);
+		if (bridge_event_epoch_.load(std::memory_order_acquire) == epoch_before) {
+			return;
+		}
 	}
-	const std::optional<core::ObserveConfig> active_cfg = lifecycle_.active_config();
-	if (!active_cfg.has_value()) {
-		return;
-	}
-	const core::PlatformBridgeRegistration bridge_reg = probe_platform_bridge(*active_cfg);
-	(void)lifecycle_.capability_registry().update_platform_bridge(active_gen, bridge_reg);
 }
 
 void ObserveRuntimeHub::set_running_in_editor(bool running_in_editor) noexcept {
@@ -519,7 +517,6 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	}
 
 	const BackendTransportCapabilities transport_caps = sink_copy->transport_capabilities();
-	const core::PlatformBridgeRegistration bridge_reg = probe_platform_bridge(config);
 	const core::HttpProviderRegistration http_reg{
 		.active = transport_caps.native_http_active,
 		.provided_by_bridge = transport_caps.provided_by_platform_bridge,
@@ -528,7 +525,19 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		.active = lifecycle_.capability_registry().host_facts().debug_image_enumeration_supported,
 	};
 	(void)lifecycle_.capability_registry().update_providers(lifecycle_gen, http_reg, std::nullopt,
-															debug_image_reg, bridge_reg);
+															debug_image_reg, std::nullopt);
+	uint64_t bridge_epoch_before_probe = bridge_event_epoch_.load(std::memory_order_acquire);
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		bridge_epoch_before_probe = bridge_event_epoch_.load(std::memory_order_acquire);
+		const core::PlatformBridgeRegistration bridge_reg = probe_platform_bridge(config);
+		if (bridge_event_epoch_.load(std::memory_order_acquire) != bridge_epoch_before_probe) {
+			continue;
+		}
+		(void)lifecycle_.capability_registry().update_platform_bridge(lifecycle_gen, bridge_reg);
+		if (bridge_event_epoch_.load(std::memory_order_acquire) == bridge_epoch_before_probe) {
+			break;
+		}
+	}
 
 	{
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
@@ -555,6 +564,10 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		record_diagnostic(core::SeverityLevel::Error,
 						  redact_project_key(complete_status.message, config.project_key));
 		return complete_status;
+	}
+
+	if (bridge_event_epoch_.load(std::memory_order_acquire) != bridge_epoch_before_probe) {
+		refresh_platform_bridge_capabilities();
 	}
 
 	if (config.auto_session_tracking) {

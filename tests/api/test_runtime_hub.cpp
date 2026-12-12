@@ -1435,7 +1435,10 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		}
 	};
 
-	SUBCASE("Built-in Linux HTTP adapter reports native_http true even offline and resets on "
+	const platform::HostPlatformFacts host_facts = platform::detect_host_platform_facts();
+	const std::string host_crash_backend = default_platform_crash_backend_id();
+
+	SUBCASE("Built-in host HTTP adapter reports native_http true even offline and resets on "
 			"disabled, failed, and stopped states") {
 		TempDirGuard tmp("builtin-offline");
 		ObserveRuntimeHub hub;
@@ -1449,9 +1452,10 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 
 		// Uninitialized: host facts present, optional providers false.
 		const core::PlatformCapabilities pre = hub.platform_capabilities();
-		CHECK(pre.os_name == "linux");
-		CHECK(pre.secure_random);
-		CHECK(pre.atomic_fs);
+		CHECK(pre.os_name == host_facts.os_name);
+		CHECK(pre.architecture == host_facts.architecture);
+		CHECK(pre.secure_random == host_facts.secure_random);
+		CHECK(pre.atomic_fs == host_facts.atomic_fs);
 		CHECK_FALSE(pre.native_http);
 		CHECK_FALSE(pre.native_crash_capture);
 		CHECK_FALSE(pre.hang_or_anr_detection);
@@ -1464,8 +1468,8 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		core::ObserveConfig disabled_cfg = make_valid_config();
 		disabled_cfg.enabled = false;
 		REQUIRE(hub.initialize(disabled_cfg).ok());
-		CHECK(hub.platform_capabilities().os_name == "linux");
-		CHECK(hub.platform_capabilities().secure_random);
+		CHECK(hub.platform_capabilities().os_name == host_facts.os_name);
+		CHECK(hub.platform_capabilities().secure_random == host_facts.secure_random);
 		CHECK_FALSE(hub.platform_capabilities().native_http);
 		CHECK_FALSE(hub.platform_capabilities().debug_image_enumeration);
 
@@ -1473,11 +1477,11 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		core::ObserveConfig bad_spool_cfg = make_valid_config();
 		bad_spool_cfg.spool_directory.clear();
 		CHECK_FALSE(hub.initialize(bad_spool_cfg).ok());
-		CHECK(hub.platform_capabilities().os_name == "linux");
+		CHECK(hub.platform_capabilities().os_name == host_facts.os_name);
 		CHECK_FALSE(hub.platform_capabilities().native_http);
 		CHECK_FALSE(hub.platform_capabilities().native_crash_capture);
 
-		// Running offline with built-in Linux adapter and crash capture disabled.
+		// Running offline with built-in host adapter and crash capture disabled.
 		core::ObserveConfig offline_cfg = make_valid_config();
 		offline_cfg.endpoint = "http://127.0.0.1:1";
 		offline_cfg.spool_directory = (tmp.path / "offline-nocrash").string();
@@ -1487,11 +1491,13 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		REQUIRE(hub.initialize(offline_cfg).ok());
 
 		const core::RuntimeCapabilitySnapshot snap_nocrash = hub.capability_snapshot();
-		CHECK(snap_nocrash.capabilities.os_name == "linux");
-		CHECK(snap_nocrash.capabilities.secure_random);
-		CHECK(snap_nocrash.capabilities.atomic_fs);
-		CHECK(snap_nocrash.capabilities.native_http);
-		CHECK(snap_nocrash.capabilities.debug_image_enumeration);
+		CHECK(snap_nocrash.capabilities.os_name == host_facts.os_name);
+		CHECK(snap_nocrash.capabilities.architecture == host_facts.architecture);
+		CHECK(snap_nocrash.capabilities.secure_random == host_facts.secure_random);
+		CHECK(snap_nocrash.capabilities.atomic_fs == host_facts.atomic_fs);
+		CHECK(snap_nocrash.capabilities.native_http == host_facts.native_http_supported);
+		CHECK(snap_nocrash.capabilities.debug_image_enumeration ==
+			  host_facts.debug_image_enumeration_supported);
 		CHECK_FALSE(snap_nocrash.capabilities.native_crash_capture);
 		CHECK_FALSE(snap_nocrash.capabilities.hang_or_anr_detection);
 		CHECK_FALSE(snap_nocrash.capabilities.metrickit);
@@ -1505,13 +1511,13 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		REQUIRE(hub.shutdown(500U).ok());
 		CHECK_FALSE(hub.platform_capabilities().native_http);
 		CHECK_FALSE(hub.platform_capabilities().debug_image_enumeration);
-		CHECK(hub.platform_capabilities().secure_random);
-		CHECK(hub.platform_capabilities().atomic_fs);
+		CHECK(hub.platform_capabilities().secure_random == host_facts.secure_random);
+		CHECK(hub.platform_capabilities().atomic_fs == host_facts.atomic_fs);
 
 		// Reinitialize with crash capture enabled using fake crash hooks to verify crash
 		// availability and backend identity update together and clear on shutdown.
 		CrashPlatformHooks crash_hooks{};
-		crash_hooks.crash_backend_id = "posix_libunwind";
+		crash_hooks.crash_backend_id = host_crash_backend;
 		crash_hooks.install_handler = [](const CrashPlatformInstallRequest &) {
 			return core::Status::success();
 		};
@@ -1523,10 +1529,12 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		crash_cfg.native_crash_capture_enabled = true;
 		REQUIRE(hub.initialize(crash_cfg).ok());
 		CHECK(hub.is_crash_handler_installed());
-		CHECK(hub.platform_capabilities().native_http);
-		CHECK(hub.platform_capabilities().native_crash_capture);
-		CHECK(hub.version_info().crash_backend == "posix_libunwind");
-		CHECK(platform::query_host_capabilities().has_crash_backend);
+		CHECK(hub.platform_capabilities().native_http == host_facts.native_http_supported);
+		CHECK(hub.platform_capabilities().native_crash_capture ==
+			  host_facts.native_crash_supported);
+		CHECK(hub.version_info().crash_backend == host_crash_backend);
+		CHECK(platform::query_host_capabilities().has_crash_backend ==
+			  host_facts.native_crash_supported);
 
 		REQUIRE(hub.shutdown(500U).ok());
 		CHECK_FALSE(hub.is_crash_handler_installed());
@@ -1548,11 +1556,13 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		});
 		hub.set_backend_sink(sink_without_http);
 
-		// Invalid bridge claim on Linux is ignored fail-closed with a bounded warning diagnostic.
-		hub.set_platform_bridge_probe([](const core::ObserveConfig &) {
+		// Pick a bridge identity unsupported on the current compilation host.
+		const std::string unsupported_bridge_id =
+			host_facts.apple_bridge_supported ? "android_jni" : "apple_swift";
+		hub.set_platform_bridge_probe([unsupported_bridge_id](const core::ObserveConfig &) {
 			core::PlatformBridgeRegistration reg{};
 			reg.attached = true;
-			reg.bridge_id = "apple_swift";
+			reg.bridge_id = unsupported_bridge_id;
 			reg.supports_native_http = true;
 			reg.hang_or_anr_active = true;
 			reg.metrickit_active = true;
@@ -1598,5 +1608,45 @@ TEST_CASE("ObserveRuntimeHub reports runtime capabilities across built-in offlin
 		CHECK_FALSE(hub.capability_registry().update_http_provider(
 			gen1, core::HttpProviderRegistration{.active = true, .provided_by_bridge = false}));
 		CHECK_FALSE(hub.platform_capabilities().native_http);
+	}
+
+	SUBCASE("Bridge removal occurring during Initializing is not lost when Running publishes") {
+		ObserveRuntimeHub hub;
+		auto sink = std::make_shared<FakeBackendSink>();
+		sink->set_transport_capabilities(BackendTransportCapabilities{
+			.native_http_active = true,
+			.provided_by_platform_bridge = true,
+		});
+		hub.set_backend_sink(sink);
+
+		std::atomic<bool> bridge_present{true};
+		std::atomic<int> probe_calls{0};
+		hub.set_platform_bridge_probe([&](const core::ObserveConfig &) {
+			const int call_number = probe_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+			core::PlatformBridgeRegistration reg{};
+			if (bridge_present.load(std::memory_order_acquire)) {
+				reg.attached = true;
+				reg.bridge_id = host_facts.apple_bridge_supported ? "apple_swift" : "android_jni";
+				reg.supports_native_http = true;
+			}
+			// Simulate bridge unregistering mid-initialize right after the initial probe runs.
+			if (call_number == 1) {
+				bridge_present.store(false, std::memory_order_release);
+				hub.refresh_platform_bridge_capabilities();
+			}
+			return reg;
+		});
+
+		core::ObserveConfig cfg = make_valid_config();
+		cfg.native_crash_capture_enabled = false;
+		REQUIRE(hub.initialize(cfg).ok());
+
+		// Bridge was removed before initialization completed, so bridge-backed HTTP and bridge
+		// identity must both be cleared rather than retaining the stale first probe.
+		CHECK(probe_calls.load(std::memory_order_acquire) >= 2);
+		CHECK(hub.version_info().platform_bridge == "core");
+		CHECK_FALSE(hub.platform_capabilities().native_http);
+
+		REQUIRE(hub.shutdown(500U).ok());
 	}
 }

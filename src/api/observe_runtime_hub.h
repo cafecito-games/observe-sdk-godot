@@ -354,6 +354,7 @@ private:
 	std::atomic<uint64_t> next_operation_id_{1U};
 	std::atomic<uint64_t> runtime_generation_{0U};
 	std::atomic<uint64_t> crash_generation_{0U};
+	std::atomic<uint64_t> bridge_event_epoch_{0U};
 	std::atomic<bool> running_in_editor_{false};
 };
 
