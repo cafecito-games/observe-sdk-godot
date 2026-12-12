@@ -1,0 +1,19 @@
+; Engine configuration file.
+; Disabled-plugin control for scripts/test-android-export.sh --gradle: Observe is
+; installed by gpm but its editor plugin is never enabled.
+config_version=5
+
+[application]
+
+config/name="Observe Android Export Consumer (Observe disabled)"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7")
+config/icon="res://addons/observe/icons/observe.svg"
+
+[editor_plugins]
+
+enabled=PackedStringArray()
+
+[rendering]
+
+textures/vram_compression/import_etc2_astc=true

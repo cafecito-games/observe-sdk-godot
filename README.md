@@ -166,6 +166,37 @@ gpm install
 > addon; Observe never bundles or declares a second copy
 > ([ADR 0008](docs/decisions/0008-cmake-build-and-platform-floors.md)).
 
+### Android exports
+
+Observe carries its own Android bridge into Gradle builds. Enable the plugin and export normally:
+
+1. Select at least one Android slice (`android.arm64`, `android.x86_64`, or both) in
+   `addons.toml`. Both pull the same shared AAR, installed at
+   `addons/observe/bin/android/observe-android-plugin-release.aar`.
+2. Enable **Observe** under *Project Settings → Plugins*. The editor plugin registers the AAR with
+   Godot's Android exporter while it is enabled; nothing is contributed while it is disabled.
+3. Install the Android build template (*Project → Install Android Build Template*) and tick
+   **Use Gradle Build** on the Android preset. Gradle builds need the JDK, Android SDK, and build
+   tools pinned in [`docs/BUILD.md`](docs/BUILD.md#android-arm64-v8a--x86_64).
+4. Export the APK or AAB. No `EditorExportPlugin`, manifest injection, or extra Gradle dependency
+   belongs in your project — if you added one as a workaround for an earlier version, remove it so
+   the bridge is not included twice.
+
+To confirm an export, check the compiled manifest for a single `<meta-data>` entry named
+`org.godotengine.plugin.v2.ObserveAndroidPlugin` with the value
+`games.cafecito.observe.ObserveGodotPlugin`, and the `classes*.dex` files for exactly one
+definition of `Lgames/cafecito/observe/ObserveGodotPlugin;`:
+
+```bash
+# AAB
+bundletool dump manifest --bundle build/game.aab | grep ObserveAndroidPlugin
+# APK
+apkanalyzer manifest print build/game.apk | grep ObserveAndroidPlugin
+```
+
+A host-only install (no Android slice) is not an error: the editor plugin contributes nothing and
+the rest of the addon keeps working.
+
 ## AI agent skills
 
 From your game project, run the following command and select the skills you want.

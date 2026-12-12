@@ -183,6 +183,20 @@ task build:android
 ./scripts/build-android-all.sh
 ```
 
+The editor plugin registers the shared AAR with Godot's Android Gradle exporter, so no consumer
+export code is required. Two verification modes cover that contract:
+
+```bash
+# Headless editor checks of the registration lifecycle and AAR resolution (no Android SDK needed)
+task test:android-export
+
+# Real Gradle exports of a clean gpm-installed consumer: release AAB + debug APK for both ABIs,
+# compiled-manifest and classes*.dex inspection, plus a disabled-plugin control export.
+# Requires the JDK, Android SDK, build tools, bundletool, and apkanalyzer pinned above, plus a
+# built AAR from ./scripts/build-android-all.sh.
+task test:android-export:gradle
+```
+
 Pull-request CI builds `template_debug` for `arm64-v8a` and `x86_64` in parallel with the Java
 plugin build, unit tests, and lint. A final Ubuntu job downloads and re-inspects the combined
 debug payload. Pushes to `main` and manual qualification runs add `template_release` for both

@@ -1,0 +1,13 @@
+; Engine configuration file.
+; Disabled-plugin control for scripts/test-android-export.sh: the Android bridge AAR
+; is installed, but the Observe editor plugin is never enabled.
+config_version=5
+
+[application]
+
+config/name="Observe Android Export Check (Observe disabled)"
+config/features=PackedStringArray("4.7")
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/observe_export_check/plugin.cfg")

@@ -30,6 +30,39 @@ platforms = ["android.arm64"]
 - Reimport the project and verify `addons/observe/observe.gdextension` loads and
   `ObserveSDK` resolves. Check the host library if the singleton is missing.
   Use `addons/observe/doc_classes/` for the installed version's signatures.
+- Enable **Observe** under *Project Settings → Plugins*. The editor plugin owns the
+  `observe/*` settings and the Android export registration below. Observe never
+  enables itself.
+
+## Prepare Android exports
+
+Selecting `android.arm64`, `android.x86_64`, or both installs the same shared bridge
+AAR at `addons/observe/bin/android/observe-android-plugin-release.aar`. While the
+Observe editor plugin is enabled, it registers that AAR with Godot's Android
+exporter, so a standard Gradle export carries the Java bridge into the app.
+
+- Install the Android build template (*Project → Install Android Build Template*) and
+  tick **Use Gradle Build** on the Android preset. Gradle exports also need the JDK,
+  Android SDK, and build tools the SDK release pins; flag a host that lacks them
+  instead of exporting.
+- Do not add an `EditorExportPlugin`, manifest `<meta-data>` entry, or Gradle
+  dependency for Observe. Delete any such workaround left over from an earlier
+  version — a second contribution of the same AAR breaks the build or ships the
+  bridge twice.
+- Confirm a build rather than trusting a green Gradle run. The compiled manifest must
+  hold exactly one `<meta-data>` named
+  `org.godotengine.plugin.v2.ObserveAndroidPlugin` with the value
+  `games.cafecito.observe.ObserveGodotPlugin`, and the `classes*.dex` files exactly
+  one definition of `Lgames/cafecito/observe/ObserveGodotPlugin;`:
+
+```bash
+bundletool dump manifest --bundle build/game.aab | grep ObserveAndroidPlugin
+apkanalyzer manifest print build/game.apk | grep ObserveAndroidPlugin
+```
+
+- A host-only install (no Android slice) contributes nothing and is not an error.
+  Non-Android exports are untouched. With the plugin disabled, no bridge is included
+  at all, so Android ANR detection will not run.
 
 ## Choose one initialization owner
 
