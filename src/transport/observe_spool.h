@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -34,8 +35,19 @@ struct SpoolEntry {
 	std::string event_id;
 	std::size_t size_bytes = 0U;
 	std::vector<CategoryCount> categories;
+	bool has_client_report = false;
+	bool is_client_report_only = false;
 
 	[[nodiscard]] bool operator==(const SpoolEntry &) const = default;
+};
+
+struct SpoolDirectoryResult {
+	core::Status status;
+	std::filesystem::path path;
+
+	[[nodiscard]] bool ok() const noexcept {
+		return status.ok();
+	}
 };
 
 struct SpoolConfig {
@@ -43,6 +55,12 @@ struct SpoolConfig {
 	std::size_t max_spool_bytes = core::kDefaultMaxSpoolBytes;
 	std::size_t max_envelope_bytes = core::kDefaultMaxEnvelopeBytes;
 	std::size_t max_quarantine_bytes = 0U; // 0 derives a bounded default from max_spool_bytes.
+	// Optional file write override for deterministic fault testing. Leave unset in production.
+	std::function<core::Status(const std::filesystem::path &, std::span<const uint8_t>)>
+		atomic_write_override = {};
+	// Optional rollback unlink override for deterministic fault testing. Returning false simulates
+	// an unlink failure that leaves the landed file on disk. Leave unset in production.
+	std::function<bool(const std::filesystem::path &)> rollback_unlink_override = {};
 };
 
 struct SpoolPersistResult {
@@ -50,6 +68,7 @@ struct SpoolPersistResult {
 	SpoolEntry entry;
 	std::vector<SpoolEntry> evicted;
 	bool rejected_due_to_cap = false;
+	bool committed_on_disk = false;
 };
 
 struct SpoolReconcileResult {
@@ -59,6 +78,13 @@ struct SpoolReconcileResult {
 	uint64_t quarantined_count = 0U;
 	uint64_t orphan_temp_removed = 0U;
 };
+
+// Derives a deterministic, destination-isolated default spool directory under
+// `<base_root>/observe/spool/<sha256_32hex>` from the normalized endpoint and project identifier.
+// Never incorporates ingest keys. Fails closed if any input is empty or malformed.
+[[nodiscard]] SpoolDirectoryResult
+derive_default_spool_directory(const std::filesystem::path &base_root, std::string_view endpoint,
+							   std::string_view project_id);
 
 // Formats a canonical spool filename `<p>-<seq20>-<sanitized_id>.env`.
 [[nodiscard]] std::string format_spool_filename(core::PriorityClass priority, uint64_t sequence,
@@ -70,10 +96,12 @@ struct SpoolReconcileResult {
 [[nodiscard]] std::optional<SpoolEntry> parse_spool_filename(std::string_view filename);
 
 // Validates basic Observe envelope framing (JSON header line + at least one framed item with valid
-// length bounds) and optionally extracts category counts for client-report accounting.
-[[nodiscard]] bool
-validate_envelope_structure(std::span<const uint8_t> bytes, std::size_t max_envelope_bytes,
-							std::vector<CategoryCount> *categories_out = nullptr);
+// length bounds) and optionally extracts category counts and client-report flags.
+[[nodiscard]] bool validate_envelope_structure(std::span<const uint8_t> bytes,
+											   std::size_t max_envelope_bytes,
+											   std::vector<CategoryCount> *categories_out = nullptr,
+											   bool *has_client_report_out = nullptr,
+											   bool *is_client_report_only_out = nullptr);
 
 // Priority-aware, bounded, crash-safe persistent spool backed by atomic file replacement.
 // Thread safety: all public methods are internally synchronized.
@@ -91,11 +119,13 @@ public:
 
 	// Atomically persists an encoded envelope before its first network attempt, enforcing
 	// `max_spool_bytes` by evicting oldest lower-or-equal-priority entries while protecting higher
-	// priority entries (`Crash > Error > Standard`).
+	// priority entries (`Crash > Error > Standard`). When `allow_eviction` is false, any cap
+	// overflow rejects the incoming envelope without evicting existing entries.
 	[[nodiscard]] SpoolPersistResult persist(uint64_t sequence, core::PriorityClass priority,
 											 std::string_view event_id,
 											 std::span<const uint8_t> bytes,
-											 std::vector<CategoryCount> categories = {});
+											 std::vector<CategoryCount> categories = {},
+											 bool allow_eviction = true);
 
 	// Reads and validates a spooled envelope by basename without following symlinks.
 	[[nodiscard]] core::Status read_entry(const std::string &filename,
@@ -103,6 +133,10 @@ public:
 
 	// Atomically removes a committed spool entry and syncs the spool directory.
 	[[nodiscard]] core::Status remove(const std::string &filename);
+
+	// Quarantines an unreadable or corrupted spool entry (or removes it if non-regular/missing)
+	// and updates active spool accounting.
+	[[nodiscard]] core::Status quarantine_entry(const std::string &filename);
 
 	// Returns current active entries sorted by priority then FIFO sequence.
 	[[nodiscard]] std::vector<SpoolEntry> list_entries() const;

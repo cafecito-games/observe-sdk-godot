@@ -72,6 +72,18 @@ struct DeliveryEngineHooks {
 	// Optional hook invoked instead of sleeping on retry/rate-limit backoff delays.
 	// Return true if interrupted/cancelled early, false if the wait elapsed normally.
 	std::function<bool(uint64_t delay_ms, const std::atomic<bool> &cancel_flag)> backoff_wait_hook;
+	// Optional fault-injection hook invoked immediately before persisting an envelope to spool.
+	// Returning a non-OK status simulates a spool write failure without issuing HTTP.
+	std::function<core::Status(uint64_t sequence, bool is_client_report)> before_spool_persist_hook;
+	// Optional atomic file writer override forwarded to SpoolStore for deterministic fault testing.
+	std::function<core::Status(const std::filesystem::path &, std::span<const uint8_t>)>
+		spool_write_override;
+	// Optional rollback unlink override forwarded to SpoolStore for deterministic fault testing.
+	std::function<bool(const std::filesystem::path &)> spool_rollback_unlink_override;
+	// Optional synchronization hook invoked right after a flush() waiter registers its live and
+	// recovery watermarks, with no internal locks held.
+	std::function<void(uint64_t live_watermark, uint64_t recovery_watermark)>
+		on_flush_waiter_registered_hook;
 	// Invoked right after durable spool persistence and before the first HTTP attempt.
 	std::function<void(const SpoolEntry &entry)> after_spool_persist_hook;
 	// Invoked right after HTTP acknowledgement and before atomic spool removal.
@@ -137,6 +149,7 @@ public:
 	}
 	[[nodiscard]] std::size_t pending_count() const noexcept;
 	[[nodiscard]] std::size_t in_flight_count() const noexcept;
+	[[nodiscard]] std::size_t pending_failure_history_buckets() const noexcept;
 	[[nodiscard]] bool is_running() const noexcept;
 
 private:
@@ -164,23 +177,122 @@ private:
 		core::ErrorCode error_code = core::ErrorCode::Ok;
 	};
 
+	struct RecoveredWorkItem {
+		uint64_t ordinal = 0U;
+		SpoolEntry entry;
+	};
+
+	struct RecoveredProcessResult {
+		bool acknowledged = false;
+		bool permanent_failure = false;
+		bool cancelled = false;
+		uint64_t failed_records = 0U;
+	};
+
+	struct FailureRange {
+		uint64_t min_sequence = 0U;
+		uint64_t max_sequence = 0U;
+		uint64_t count = 0U;
+	};
+
+	struct BatchProcessResult {
+		uint64_t completed_max_sequence = 0U;
+		std::size_t released_in_flight_count = 0U;
+		bool cancelled = false;
+		bool evicted_telemetry = false;
+		std::vector<FailureRange> failed_ranges;
+		core::Status persistence_failure_status;
+	};
+
+	struct PersistEnvelopeOutcome {
+		core::Status status;
+		SpoolEntry entry;
+		bool rejected_due_to_cap = false;
+		bool committed_on_disk = false;
+		bool evicted_telemetry = false;
+	};
+
+	// Caller-locked (DeliveryEngine::mutex_) two-axis flush watermark and failure tracker.
+	class FlushTracker {
+	public:
+		void reset_recovery(uint64_t total_recovered) noexcept;
+		[[nodiscard]] uint64_t register_waiter(uint64_t live_upper);
+		[[nodiscard]] bool is_waiter_satisfied(uint64_t waiter_id) const noexcept;
+		[[nodiscard]] uint64_t waiter_failures(uint64_t waiter_id) const noexcept;
+		[[nodiscard]] uint64_t complete_waiter(uint64_t waiter_id);
+		void cancel_waiter(uint64_t waiter_id);
+
+		void record_live_failure(uint64_t min_sequence, uint64_t max_sequence);
+		void record_recovery_failure(uint64_t ordinal, uint64_t failed_records);
+		void advance_completed_live_sequence(uint64_t sequence) noexcept;
+		void advance_recovered_completed() noexcept;
+
+		[[nodiscard]] uint64_t completed_live_sequence() const noexcept {
+			return completed_live_sequence_;
+		}
+		[[nodiscard]] uint64_t recovered_total_enqueued() const noexcept {
+			return recovered_total_enqueued_;
+		}
+		[[nodiscard]] uint64_t recovered_completed() const noexcept {
+			return recovered_completed_;
+		}
+		[[nodiscard]] std::size_t history_bucket_count() const noexcept {
+			return live_failure_history_.size() + recovery_failure_history_.size();
+		}
+
+	private:
+		struct WaiterWindow {
+			uint64_t waiter_id = 0U;
+			uint64_t live_lower = 0U;
+			uint64_t live_upper = 0U;
+			uint64_t recovery_lower = 0U;
+			uint64_t recovery_upper = 0U;
+			uint64_t accumulated_failures = 0U;
+		};
+
+		[[nodiscard]] std::vector<uint64_t> collect_live_cut_points() const;
+		[[nodiscard]] std::vector<uint64_t> collect_recovery_cut_points() const;
+		void append_live_bucket_if_unconsumed(uint64_t segment_min, uint64_t segment_max);
+		static void compact_history(std::vector<FailureRange> &history,
+									const std::vector<uint64_t> &cut_points);
+		static void prune_history(std::vector<FailureRange> &history, uint64_t completed_watermark);
+
+		uint64_t next_waiter_id_ = 1U;
+		uint64_t completed_live_sequence_ = 0U;
+		uint64_t last_completed_live_watermark_ = 0U;
+		uint64_t recovered_total_enqueued_ = 0U;
+		uint64_t recovered_completed_ = 0U;
+		uint64_t last_completed_recovery_watermark_ = 0U;
+		std::vector<FailureRange> live_failure_history_;
+		std::vector<FailureRange> recovery_failure_history_;
+		std::vector<WaiterWindow> active_waiters_;
+	};
+
 	void worker_main();
-	void process_batch(std::vector<PendingRecord> &batch_items, bool persist_only);
+	void publish_live_leaf_completion(std::size_t leaf_record_count,
+									  uint64_t completed_max_sequence,
+									  const std::optional<FailureRange> &failure_range,
+									  BatchProcessResult &result);
+	void process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
+					   BatchProcessResult &result);
+	[[nodiscard]] PersistEnvelopeOutcome
+	persist_encoded_envelope(core::PriorityClass priority, std::string_view event_id,
+							 std::span<const uint8_t> bytes,
+							 const std::vector<CategoryCount> &categories, bool is_client_report);
 	[[nodiscard]] EnvelopeAttemptResult
 	deliver_encoded_envelope(const std::vector<uint8_t> &bytes, const std::string &spool_filename,
 							 const std::vector<CategoryCount> &categories,
 							 const std::vector<std::string> &event_ids, uint64_t batch_max_seq,
 							 uint64_t record_count, bool has_client_report,
 							 bool is_client_report_only);
-	void process_recovered_entry(const SpoolEntry &entry);
-	void send_standalone_client_report();
+	[[nodiscard]] RecoveredProcessResult process_recovered_entry(const SpoolEntry &entry);
+	void send_standalone_client_report(bool persist_only);
 	[[nodiscard]] bool wait_for_backoff_ms(uint64_t delay_ms);
 	[[nodiscard]] double now_epoch_seconds() const;
 	[[nodiscard]] double next_jitter_unit() const;
 	[[nodiscard]] std::string build_envelope_url() const;
 	void record_evicted_entries(const std::vector<SpoolEntry> &evicted);
 	void push_outcome(DeliveryOutcome outcome);
-	void note_permanent_failure_sequence(uint64_t sequence, uint64_t count);
 
 	core::ObserveConfig config_;
 	std::shared_ptr<HttpTransportAdapter> http_adapter_;
@@ -198,26 +310,22 @@ private:
 	std::condition_variable shutdown_done_cv_;
 
 	EngineState state_ = EngineState::NotStarted;
+	core::Status shutdown_status_ = core::Status::success();
 	std::deque<PendingRecord> pending_queue_;
 	std::chrono::steady_clock::time_point oldest_pending_time_{};
 	std::size_t in_flight_record_count_ = 0U;
 
-	std::deque<SpoolEntry> recovered_queue_;
-	uint64_t recovered_total_enqueued_ = 0U;
-	uint64_t recovered_completed_ = 0U;
+	std::deque<RecoveredWorkItem> recovered_queue_;
+	FlushTracker flush_tracker_;
 
 	uint64_t last_accepted_seq_ = 0U;
-	uint64_t completed_seq_ = 0U;
 	uint64_t flush_requested_watermark_ = 0U;
-	uint64_t last_flush_watermark_ = 0U;
 	uint64_t next_spool_seq_ = 1U;
 	bool background_flush_requested_ = false;
 	bool flush_client_report_requested_ = false;
 	bool client_report_in_flight_ = false;
 	bool shutdown_deadline_expired_ = false;
 	bool client_report_attempted_on_shutdown_ = false;
-
-	std::vector<std::pair<uint64_t, uint64_t>> permanent_failure_records_;
 
 	std::atomic<bool> attempt_cancel_flag_{false};
 	std::thread worker_thread_;

@@ -111,6 +111,227 @@ extract_unique_categories(const std::vector<CategoryCount> &counts) {
 
 } // namespace
 
+void DeliveryEngine::FlushTracker::reset_recovery(uint64_t total_recovered) noexcept {
+	recovered_total_enqueued_ = total_recovered;
+	recovered_completed_ = 0U;
+	last_completed_recovery_watermark_ = 0U;
+	recovery_failure_history_.clear();
+}
+
+uint64_t DeliveryEngine::FlushTracker::register_waiter(uint64_t live_upper) {
+	WaiterWindow waiter;
+	waiter.waiter_id = next_waiter_id_++;
+	waiter.live_lower = last_completed_live_watermark_;
+	waiter.live_upper = live_upper;
+	waiter.recovery_lower = last_completed_recovery_watermark_;
+	waiter.recovery_upper = recovered_total_enqueued_;
+
+	for (const FailureRange &bucket : live_failure_history_) {
+		if (bucket.min_sequence > waiter.live_lower && bucket.max_sequence <= waiter.live_upper) {
+			waiter.accumulated_failures += bucket.count;
+		}
+	}
+	for (const FailureRange &bucket : recovery_failure_history_) {
+		if (bucket.min_sequence > waiter.recovery_lower &&
+			bucket.max_sequence <= waiter.recovery_upper) {
+			waiter.accumulated_failures += bucket.count;
+		}
+	}
+
+	active_waiters_.push_back(waiter);
+	return waiter.waiter_id;
+}
+
+bool DeliveryEngine::FlushTracker::is_waiter_satisfied(uint64_t waiter_id) const noexcept {
+	for (const WaiterWindow &waiter : active_waiters_) {
+		if (waiter.waiter_id == waiter_id) {
+			return completed_live_sequence_ >= waiter.live_upper &&
+				   recovered_completed_ >= waiter.recovery_upper;
+		}
+	}
+	return true;
+}
+
+uint64_t DeliveryEngine::FlushTracker::waiter_failures(uint64_t waiter_id) const noexcept {
+	for (const WaiterWindow &waiter : active_waiters_) {
+		if (waiter.waiter_id == waiter_id) {
+			return waiter.accumulated_failures;
+		}
+	}
+	return 0U;
+}
+
+uint64_t DeliveryEngine::FlushTracker::complete_waiter(uint64_t waiter_id) {
+	uint64_t failures = 0U;
+	for (auto it = active_waiters_.begin(); it != active_waiters_.end(); ++it) {
+		if (it->waiter_id == waiter_id) {
+			failures = it->accumulated_failures;
+			last_completed_live_watermark_ =
+				std::max(last_completed_live_watermark_, it->live_upper);
+			last_completed_recovery_watermark_ =
+				std::max(last_completed_recovery_watermark_, it->recovery_upper);
+			active_waiters_.erase(it);
+			break;
+		}
+	}
+
+	prune_history(live_failure_history_, last_completed_live_watermark_);
+	prune_history(recovery_failure_history_, last_completed_recovery_watermark_);
+	compact_history(live_failure_history_, collect_live_cut_points());
+	compact_history(recovery_failure_history_, collect_recovery_cut_points());
+	return failures;
+}
+
+void DeliveryEngine::FlushTracker::cancel_waiter(uint64_t waiter_id) {
+	for (auto it = active_waiters_.begin(); it != active_waiters_.end(); ++it) {
+		if (it->waiter_id == waiter_id) {
+			active_waiters_.erase(it);
+			break;
+		}
+	}
+	compact_history(live_failure_history_, collect_live_cut_points());
+	compact_history(recovery_failure_history_, collect_recovery_cut_points());
+}
+
+void DeliveryEngine::FlushTracker::record_live_failure(uint64_t min_sequence,
+													   uint64_t max_sequence) {
+	if (min_sequence == 0U || max_sequence < min_sequence) {
+		return;
+	}
+
+	for (WaiterWindow &waiter : active_waiters_) {
+		if (waiter.live_upper <= waiter.live_lower) {
+			continue;
+		}
+		const uint64_t overlap_low = std::max(min_sequence, waiter.live_lower + 1U);
+		const uint64_t overlap_high = std::min(max_sequence, waiter.live_upper);
+		if (overlap_low <= overlap_high) {
+			waiter.accumulated_failures += (overlap_high - overlap_low + 1U);
+		}
+	}
+
+	const std::vector<uint64_t> cut_points = collect_live_cut_points();
+	uint64_t cursor = min_sequence;
+	for (const uint64_t cut_point : cut_points) {
+		if (cut_point < cursor) {
+			continue;
+		}
+		if (cut_point >= max_sequence) {
+			break;
+		}
+		append_live_bucket_if_unconsumed(cursor, cut_point);
+		cursor = cut_point + 1U;
+	}
+	append_live_bucket_if_unconsumed(cursor, max_sequence);
+	compact_history(live_failure_history_, cut_points);
+}
+
+void DeliveryEngine::FlushTracker::record_recovery_failure(uint64_t ordinal,
+														   uint64_t failed_records) {
+	if (ordinal == 0U || failed_records == 0U) {
+		return;
+	}
+
+	for (WaiterWindow &waiter : active_waiters_) {
+		if (ordinal > waiter.recovery_lower && ordinal <= waiter.recovery_upper) {
+			waiter.accumulated_failures += failed_records;
+		}
+	}
+
+	if (ordinal <= last_completed_recovery_watermark_) {
+		return;
+	}
+	recovery_failure_history_.push_back(FailureRange{
+		.min_sequence = ordinal,
+		.max_sequence = ordinal,
+		.count = failed_records,
+	});
+	compact_history(recovery_failure_history_, collect_recovery_cut_points());
+}
+
+void DeliveryEngine::FlushTracker::advance_completed_live_sequence(uint64_t sequence) noexcept {
+	completed_live_sequence_ = std::max(completed_live_sequence_, sequence);
+}
+
+void DeliveryEngine::FlushTracker::advance_recovered_completed() noexcept {
+	++recovered_completed_;
+}
+
+std::vector<uint64_t> DeliveryEngine::FlushTracker::collect_live_cut_points() const {
+	std::vector<uint64_t> cut_points;
+	cut_points.reserve(active_waiters_.size() + 1U);
+	cut_points.push_back(last_completed_live_watermark_);
+	for (const WaiterWindow &waiter : active_waiters_) {
+		cut_points.push_back(waiter.live_upper);
+	}
+	std::sort(cut_points.begin(), cut_points.end());
+	cut_points.erase(std::unique(cut_points.begin(), cut_points.end()), cut_points.end());
+	return cut_points;
+}
+
+std::vector<uint64_t> DeliveryEngine::FlushTracker::collect_recovery_cut_points() const {
+	std::vector<uint64_t> cut_points;
+	cut_points.reserve(active_waiters_.size() + 1U);
+	cut_points.push_back(last_completed_recovery_watermark_);
+	for (const WaiterWindow &waiter : active_waiters_) {
+		cut_points.push_back(waiter.recovery_upper);
+	}
+	std::sort(cut_points.begin(), cut_points.end());
+	cut_points.erase(std::unique(cut_points.begin(), cut_points.end()), cut_points.end());
+	return cut_points;
+}
+
+void DeliveryEngine::FlushTracker::append_live_bucket_if_unconsumed(uint64_t segment_min,
+																	uint64_t segment_max) {
+	if (segment_max <= last_completed_live_watermark_ || segment_max < segment_min) {
+		return;
+	}
+	const uint64_t effective_min = std::max(segment_min, last_completed_live_watermark_ + 1U);
+	if (effective_min > segment_max) {
+		return;
+	}
+	live_failure_history_.push_back(FailureRange{
+		.min_sequence = effective_min,
+		.max_sequence = segment_max,
+		.count = segment_max - effective_min + 1U,
+	});
+}
+
+void DeliveryEngine::FlushTracker::compact_history(std::vector<FailureRange> &history,
+												   const std::vector<uint64_t> &cut_points) {
+	if (history.size() <= 1U) {
+		return;
+	}
+	std::vector<FailureRange> compacted;
+	compacted.reserve(history.size());
+	for (const FailureRange &bucket : history) {
+		if (compacted.empty()) {
+			compacted.push_back(bucket);
+			continue;
+		}
+		FailureRange &previous = compacted.back();
+		const auto it =
+			std::lower_bound(cut_points.begin(), cut_points.end(), previous.max_sequence);
+		const bool separated = (it != cut_points.end() && *it < bucket.min_sequence);
+		if (!separated) {
+			previous.max_sequence = std::max(previous.max_sequence, bucket.max_sequence);
+			previous.count += bucket.count;
+		} else {
+			compacted.push_back(bucket);
+		}
+	}
+	history = std::move(compacted);
+}
+
+void DeliveryEngine::FlushTracker::prune_history(std::vector<FailureRange> &history,
+												 uint64_t completed_watermark) {
+	history.erase(std::remove_if(history.begin(), history.end(),
+								 [completed_watermark](const FailureRange &bucket) {
+									 return bucket.max_sequence <= completed_watermark;
+								 }),
+				  history.end());
+}
+
 DeliveryEngine::DeliveryEngine(core::ObserveConfig config,
 							   std::shared_ptr<HttpTransportAdapter> http_adapter,
 							   DeliveryEngineHooks hooks)
@@ -175,6 +396,11 @@ core::Status DeliveryEngine::start() {
 		return core::Status::success();
 	}
 
+	if (config_.spool_directory.empty()) {
+		return core::Status::failure(core::ErrorCode::InvalidConfiguration,
+									 "spool_directory must not be empty when delivery is enabled");
+	}
+
 	if (http_adapter_ == nullptr) {
 		http_adapter_ = get_default_http_adapter();
 	}
@@ -189,39 +415,46 @@ core::Status DeliveryEngine::start() {
 	auth_header_value_ = wire::build_auth_header(config_.project_key, sdk_name, sdk_version);
 	user_agent_value_ = std::string(sdk_name) + "/" + std::string(sdk_version);
 
-	if (!config_.spool_directory.empty()) {
-		spool_ = std::make_unique<SpoolStore>(SpoolConfig{
-			.directory = config_.spool_directory,
-			.max_spool_bytes = config_.max_spool_bytes,
-			.max_envelope_bytes = config_.max_envelope_bytes,
-			.max_quarantine_bytes = 0U,
+	spool_ = std::make_unique<SpoolStore>(SpoolConfig{
+		.directory = config_.spool_directory,
+		.max_spool_bytes = config_.max_spool_bytes,
+		.max_envelope_bytes = config_.max_envelope_bytes,
+		.max_quarantine_bytes = 0U,
+		.atomic_write_override = hooks_.spool_write_override,
+		.rollback_unlink_override = hooks_.spool_rollback_unlink_override,
+	});
+	const SpoolReconcileResult reconcile_result = spool_->reconcile();
+	if (!reconcile_result.status.ok()) {
+		spool_.reset();
+		return reconcile_result.status;
+	}
+	if (reconcile_result.quarantined_count > 0U) {
+		stats_.add_quarantined(reconcile_result.quarantined_count);
+	}
+	if (!reconcile_result.evicted.empty()) {
+		record_evicted_entries(reconcile_result.evicted);
+	}
+	recovered_queue_.clear();
+	uint64_t max_recovered_seq = 0U;
+	uint64_t recovery_ordinal = 0U;
+	for (const SpoolEntry &entry : reconcile_result.recovered) {
+		++recovery_ordinal;
+		recovered_queue_.push_back(RecoveredWorkItem{
+			.ordinal = recovery_ordinal,
+			.entry = entry,
 		});
-		const SpoolReconcileResult reconcile_result = spool_->reconcile();
-		if (!reconcile_result.status.ok()) {
-			spool_.reset();
-			return reconcile_result.status;
-		}
-		if (reconcile_result.quarantined_count > 0U) {
-			stats_.add_quarantined(reconcile_result.quarantined_count);
-		}
-		if (!reconcile_result.evicted.empty()) {
-			record_evicted_entries(reconcile_result.evicted);
-		}
-		uint64_t max_recovered_seq = 0U;
-		for (const SpoolEntry &entry : reconcile_result.recovered) {
-			recovered_queue_.push_back(entry);
-			max_recovered_seq = std::max(max_recovered_seq, entry.sequence);
-		}
-		recovered_total_enqueued_ = reconcile_result.recovered.size();
-		if (recovered_total_enqueued_ > 0U) {
-			stats_.add_recovered(recovered_total_enqueued_);
-		}
-		if (max_recovered_seq >= next_spool_seq_) {
-			next_spool_seq_ = max_recovered_seq + 1U;
-		}
+		max_recovered_seq = std::max(max_recovered_seq, entry.sequence);
+	}
+	flush_tracker_.reset_recovery(recovery_ordinal);
+	if (recovery_ordinal > 0U) {
+		stats_.add_recovered(recovery_ordinal);
+	}
+	if (max_recovered_seq >= next_spool_seq_) {
+		next_spool_seq_ = max_recovered_seq + 1U;
 	}
 
 	attempt_cancel_flag_.store(false, std::memory_order_release);
+	shutdown_status_ = core::Status::success();
 	shutdown_deadline_expired_ = false;
 	client_report_attempted_on_shutdown_ = false;
 	state_ = EngineState::Running;
@@ -355,8 +588,6 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 		return result;
 	}
 
-	uint64_t watermark = 0U;
-	uint64_t recovered_watermark = 0U;
 	bool wait_for_client_report = false;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
@@ -371,9 +602,10 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 			return result;
 		}
 
-		watermark = last_accepted_seq_;
-		recovered_watermark = recovered_total_enqueued_;
+		const uint64_t watermark = last_accepted_seq_;
 		result.watermark = watermark;
+		const uint64_t waiter_id = flush_tracker_.register_waiter(watermark);
+		const uint64_t recovery_watermark = flush_tracker_.recovered_total_enqueued();
 		flush_requested_watermark_ = std::max(flush_requested_watermark_, watermark);
 		if (stats_.has_pending_discards()) {
 			flush_client_report_requested_ = true;
@@ -383,21 +615,27 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 		}
 		worker_cv_.notify_all();
 
+		if (hooks_.on_flush_waiter_registered_hook) {
+			lock.unlock();
+			hooks_.on_flush_waiter_registered_hook(watermark, recovery_watermark);
+			lock.lock();
+		}
+
 		const auto deadline =
 			std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 		const auto is_done = [&]() -> bool {
 			if (state_ == EngineState::Stopped) {
 				return true;
 			}
-			const bool seq_done = completed_seq_ >= watermark;
-			const bool rec_done = recovered_completed_ >= recovered_watermark;
+			const bool window_done = flush_tracker_.is_waiter_satisfied(waiter_id);
 			const bool report_done = !wait_for_client_report ||
 									 (!flush_client_report_requested_ && !client_report_in_flight_);
-			return seq_done && rec_done && report_done;
+			return window_done && report_done;
 		};
 
 		while (!is_done()) {
 			if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+				flush_tracker_.cancel_waiter(waiter_id);
 				result.status =
 					core::Status::failure(core::ErrorCode::Cancelled, "flush cancelled");
 				result.completed = false;
@@ -405,6 +643,7 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 			}
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
+				flush_tracker_.cancel_waiter(waiter_id);
 				result.status = core::Status::failure(core::ErrorCode::TimedOut, "flush timed out");
 				result.completed = false;
 				return result;
@@ -419,13 +658,29 @@ FlushResult DeliveryEngine::flush(uint32_t timeout_ms, const std::atomic<bool> *
 			completion_cv_.wait_for(lock, wait_slice, is_done);
 		}
 
-		uint64_t failures_in_window = 0U;
-		for (const auto &[seq, count] : permanent_failure_records_) {
-			if (seq > last_flush_watermark_ && seq <= watermark) {
-				failures_in_window += count;
+		if (state_ == EngineState::Stopped) {
+			const bool window_satisfied = flush_tracker_.is_waiter_satisfied(waiter_id);
+			const uint64_t failures_in_window = flush_tracker_.waiter_failures(waiter_id);
+			flush_tracker_.cancel_waiter(waiter_id);
+			result.permanent_failures_in_watermark = failures_in_window;
+			if (failures_in_window > 0U) {
+				result.completed = window_satisfied;
+				result.status = core::Status::failure(
+					core::ErrorCode::PermanentFailure,
+					"one or more records in flush watermark permanently failed delivery");
+			} else if (window_satisfied) {
+				result.completed = true;
+				result.status = core::Status::success();
+			} else {
+				result.completed = false;
+				result.status = core::Status::failure(
+					core::ErrorCode::ShuttingDown,
+					"delivery engine stopped before flush watermark completed");
 			}
+			return result;
 		}
-		last_flush_watermark_ = std::max(last_flush_watermark_, watermark);
+
+		const uint64_t failures_in_window = flush_tracker_.complete_waiter(waiter_id);
 		result.completed = true;
 		result.permanent_failures_in_watermark = failures_in_window;
 		if (failures_in_window > 0U) {
@@ -443,17 +698,16 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 	bool owns_join = false;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
-		if (state_ == EngineState::Stopped || state_ == EngineState::Disabled) {
-			state_ = EngineState::Stopped;
-			return core::Status::success();
+		if (state_ == EngineState::Stopped) {
+			return shutdown_status_;
 		}
-		if (state_ == EngineState::NotStarted) {
+		if (state_ == EngineState::Disabled || state_ == EngineState::NotStarted) {
 			state_ = EngineState::Stopped;
 			return core::Status::success();
 		}
 		if (state_ == EngineState::ShuttingDown) {
 			shutdown_done_cv_.wait(lock, [&]() { return state_ == EngineState::Stopped; });
-			return core::Status::success();
+			return shutdown_status_;
 		}
 
 		owns_join = true;
@@ -473,9 +727,11 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 				std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 			const auto all_drained = [&]() -> bool {
 				return pending_queue_.empty() && in_flight_record_count_ == 0U &&
-					   recovered_completed_ >= recovered_total_enqueued_ &&
+					   flush_tracker_.recovered_completed() >=
+						   flush_tracker_.recovered_total_enqueued() &&
 					   !client_report_in_flight_ &&
-					   (!flush_client_report_requested_ || client_report_attempted_on_shutdown_);
+					   (!flush_client_report_requested_ || client_report_attempted_on_shutdown_) &&
+					   (!stats_.has_pending_discards() || client_report_attempted_on_shutdown_);
 			};
 			completion_cv_.wait_until(lock, deadline, all_drained);
 			if (!all_drained()) {
@@ -490,13 +746,15 @@ core::Status DeliveryEngine::shutdown(uint32_t timeout_ms) {
 		worker_thread_.join();
 	}
 
+	core::Status final_status;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		state_ = EngineState::Stopped;
+		final_status = shutdown_status_;
 	}
 	completion_cv_.notify_all();
 	shutdown_done_cv_.notify_all();
-	return core::Status::success();
+	return final_status;
 }
 
 std::vector<DeliveryOutcome> DeliveryEngine::drain_outcomes() {
@@ -524,6 +782,11 @@ std::size_t DeliveryEngine::in_flight_count() const noexcept {
 	return in_flight_record_count_;
 }
 
+std::size_t DeliveryEngine::pending_failure_history_buckets() const noexcept {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return flush_tracker_.history_bucket_count();
+}
+
 bool DeliveryEngine::is_running() const noexcept {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return state_ == EngineState::Running;
@@ -538,21 +801,12 @@ void DeliveryEngine::push_outcome(DeliveryOutcome outcome) {
 	outcomes_.push_back(std::move(outcome));
 }
 
-void DeliveryEngine::note_permanent_failure_sequence(uint64_t sequence, uint64_t count) {
-	if (sequence == 0U || count == 0U) {
-		return;
-	}
-	std::lock_guard<std::mutex> lock(mutex_);
-	permanent_failure_records_.emplace_back(sequence, count);
-	if (permanent_failure_records_.size() > 4096U) {
-		permanent_failure_records_.erase(permanent_failure_records_.begin(),
-										 permanent_failure_records_.begin() + 2048);
-	}
-}
-
 void DeliveryEngine::record_evicted_entries(const std::vector<SpoolEntry> &evicted) {
 	for (const SpoolEntry &entry : evicted) {
 		stats_.add_evicted_spool(1U);
+		if (entry.is_client_report_only) {
+			continue;
+		}
 		if (entry.categories.empty()) {
 			stats_.record_discard(core::DiscardReason::SpoolOverflow,
 								  core::TelemetryCategory::Error, 1U);
@@ -641,14 +895,16 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 			if (has_client_report || is_client_report_only) {
 				stats_.add_client_reports_sent(1U);
 			}
-			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::Acknowledged,
-				.error_code = core::ErrorCode::Ok,
-				.http_status_code = response.status_code,
-				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = "envelope acknowledged",
-			});
+			if (!is_client_report_only) {
+				push_outcome(DeliveryOutcome{
+					.kind = DeliveryOutcome::Kind::Acknowledged,
+					.error_code = core::ErrorCode::Ok,
+					.http_status_code = response.status_code,
+					.sequence = batch_max_seq,
+					.event_ids = event_ids,
+					.message = "envelope acknowledged",
+				});
+			}
 			result.acknowledged = true;
 			result.error_code = core::ErrorCode::Ok;
 			return result;
@@ -667,7 +923,6 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 			}
 			if (!is_client_report_only) {
 				stats_.add_permanent_failures(record_count);
-				note_permanent_failure_sequence(batch_max_seq, record_count);
 				const core::DiscardReason discard_reason =
 					response.tls_error ? core::DiscardReason::NetworkError
 									   : core::DiscardReason::PermanentHttpError;
@@ -681,12 +936,15 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 					: "permanent HTTP status " + std::to_string(response.status_code) +
 						  (response.diagnostic.empty() ? "" : (": " + response.diagnostic));
 			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::PermanentFailure,
+				.kind = is_client_report_only ? DeliveryOutcome::Kind::Diagnostic
+											  : DeliveryOutcome::Kind::PermanentFailure,
 				.error_code = core::ErrorCode::PermanentFailure,
 				.http_status_code = response.status_code,
 				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = detail,
+				.event_ids = is_client_report_only ? std::vector<std::string>{} : event_ids,
+				.message = is_client_report_only
+							   ? "standalone client report delivery failed: " + detail
+							   : detail,
 			});
 			result.permanent_failure = true;
 			result.error_code = core::ErrorCode::PermanentFailure;
@@ -705,7 +963,6 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 										  : core::ErrorCode::TransportError);
 			if (!is_client_report_only) {
 				stats_.add_permanent_failures(record_count);
-				note_permanent_failure_sequence(batch_max_seq, record_count);
 				const core::DiscardReason discard_reason =
 					response.status_code == 429 ? core::DiscardReason::RateLimitBackoff
 												: core::DiscardReason::NetworkError;
@@ -719,12 +976,15 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 										  : "") +
 				(response.diagnostic.empty() ? "" : (": " + response.diagnostic));
 			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::PermanentFailure,
+				.kind = is_client_report_only ? DeliveryOutcome::Kind::Diagnostic
+											  : DeliveryOutcome::Kind::PermanentFailure,
 				.error_code = terminal_code,
 				.http_status_code = response.status_code,
 				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = detail,
+				.event_ids = is_client_report_only ? std::vector<std::string>{} : event_ids,
+				.message = is_client_report_only
+							   ? "standalone client report delivery failed: " + detail
+							   : detail,
 			});
 			result.permanent_failure = true;
 			result.error_code = terminal_code;
@@ -759,10 +1019,91 @@ DeliveryEngine::EnvelopeAttemptResult DeliveryEngine::deliver_encoded_envelope(
 	return result;
 }
 
-void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool persist_only) {
+DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
+	core::PriorityClass priority, std::string_view event_id, std::span<const uint8_t> bytes,
+	const std::vector<CategoryCount> &categories, bool is_client_report) {
+	PersistEnvelopeOutcome outcome;
+	if (spool_ == nullptr) {
+		outcome.status = core::Status::failure(core::ErrorCode::InvalidConfiguration,
+											   "persistent spool is not configured");
+		return outcome;
+	}
+
+	uint64_t spool_sequence = 0U;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		spool_sequence = next_spool_seq_++;
+	}
+
+	if (hooks_.before_spool_persist_hook) {
+		const core::Status hook_status =
+			hooks_.before_spool_persist_hook(spool_sequence, is_client_report);
+		if (!hook_status.ok()) {
+			outcome.status = hook_status;
+			return outcome;
+		}
+	}
+
+	const SpoolPersistResult persist_result =
+		spool_->persist(spool_sequence, priority, event_id, bytes, categories,
+						/*allow_eviction=*/!is_client_report);
+	if (!persist_result.evicted.empty()) {
+		record_evicted_entries(persist_result.evicted);
+		for (const SpoolEntry &evicted_entry : persist_result.evicted) {
+			if (!evicted_entry.is_client_report_only) {
+				outcome.evicted_telemetry = true;
+				break;
+			}
+		}
+	}
+	outcome.committed_on_disk = persist_result.committed_on_disk;
+	if (!persist_result.status.ok()) {
+		outcome.status = persist_result.status;
+		outcome.rejected_due_to_cap = persist_result.rejected_due_to_cap;
+		if (persist_result.committed_on_disk) {
+			stats_.add_spooled(1U);
+			outcome.entry = persist_result.entry;
+		}
+		return outcome;
+	}
+
+	stats_.add_spooled(1U);
+	outcome.entry = persist_result.entry;
+	outcome.status = core::Status::success();
+	return outcome;
+}
+
+void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
+												  uint64_t completed_max_sequence,
+												  const std::optional<FailureRange> &failure_range,
+												  BatchProcessResult &result) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (leaf_record_count > 0U) {
+		in_flight_record_count_ = in_flight_record_count_ >= leaf_record_count
+									  ? in_flight_record_count_ - leaf_record_count
+									  : 0U;
+		result.released_in_flight_count += leaf_record_count;
+	}
+	if (failure_range.has_value()) {
+		flush_tracker_.record_live_failure(failure_range->min_sequence,
+										   failure_range->max_sequence);
+	}
+	if (completed_max_sequence > 0U) {
+		flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
+	}
+	if (!stats_.has_pending_discards()) {
+		flush_client_report_requested_ = false;
+	}
+	completion_cv_.notify_all();
+}
+
+void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
+								   BatchProcessResult &result) {
 	if (batch_items.empty()) {
 		return;
 	}
+
+	const bool effective_persist_only = persist_only || result.cancelled;
 
 	core::TelemetryBatch batch;
 	batch.sent_at_seconds = now_epoch_seconds();
@@ -770,10 +1111,12 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 
 	std::map<core::TelemetryCategory, uint64_t> category_totals;
 	std::vector<std::string> event_ids;
+	uint64_t batch_min_seq = std::numeric_limits<uint64_t>::max();
 	uint64_t batch_max_seq = 0U;
 
 	for (const PendingRecord &item : batch_items) {
 		batch.priority = higher_priority(batch.priority, item.priority);
+		batch_min_seq = std::min(batch_min_seq, item.sequence);
 		batch_max_seq = std::max(batch_max_seq, item.sequence);
 		category_totals[item.category] += 1U;
 		if (!item.event_id.empty()) {
@@ -815,7 +1158,7 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 	}
 
 	std::optional<core::ClientReportRecord> attached_report;
-	if (!persist_only && stats_.has_pending_discards()) {
+	if (!effective_persist_only && stats_.has_pending_discards()) {
 		attached_report = stats_.take_client_report(batch.sent_at_seconds);
 		if (attached_report.has_value()) {
 			batch.client_reports.push_back(*attached_report);
@@ -846,14 +1189,22 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			for (std::size_t idx = mid; idx < batch_items.size(); ++idx) {
 				second_half.push_back(std::move(batch_items[idx]));
 			}
-			process_batch(first_half, persist_only);
-			process_batch(second_half, persist_only);
+			process_batch(first_half, effective_persist_only, result);
+			process_batch(second_half, effective_persist_only, result);
 			return;
 		}
 
 		const uint64_t record_count = batch_items.size();
 		stats_.add_permanent_failures(record_count);
-		note_permanent_failure_sequence(batch_max_seq, record_count);
+		const FailureRange failure_range{
+			.min_sequence = batch_min_seq,
+			.max_sequence = batch_max_seq,
+			.count = record_count,
+		};
+		result.failed_ranges.push_back(failure_range);
+		if (result.persistence_failure_status.ok()) {
+			result.persistence_failure_status = encode_status;
+		}
 		const core::DiscardReason reason = encode_status.code == core::ErrorCode::SizeLimitExceeded
 											   ? core::DiscardReason::SizeLimit
 											   : core::DiscardReason::InvalidRecord;
@@ -868,6 +1219,11 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			.event_ids = event_ids,
 			.message = "wire encoding failed: " + encode_status.message,
 		});
+		const uint64_t completed_seq = effective_persist_only ? 0U : batch_max_seq;
+		if (completed_seq > 0U) {
+			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
+		}
+		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range, result);
 		return;
 	}
 
@@ -877,103 +1233,169 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 		categories.push_back(CategoryCount{.category = cat, .quantity = count});
 	}
 
-	std::string spool_filename;
-	if (spool_ != nullptr) {
-		uint64_t spool_seq = 0U;
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			spool_seq = next_spool_seq_++;
+	const PersistEnvelopeOutcome persist_outcome =
+		persist_encoded_envelope(encoded.priority, encoded.envelope_event_id, encoded.bytes,
+								 categories, /*is_client_report=*/false);
+	if (persist_outcome.evicted_telemetry) {
+		result.evicted_telemetry = true;
+	}
+	if (!persist_outcome.status.ok()) {
+		if (attached_report.has_value() && !persist_outcome.committed_on_disk) {
+			stats_.restore_discards(*attached_report);
+			attached_report.reset();
 		}
-		const SpoolPersistResult persist_result = spool_->persist(
-			spool_seq, encoded.priority, encoded.envelope_event_id, encoded.bytes, categories);
-		if (!persist_result.evicted.empty()) {
-			record_evicted_entries(persist_result.evicted);
-		}
-		if (persist_result.status.ok()) {
-			spool_filename = persist_result.entry.filename;
-			stats_.add_spooled(1U);
-			if (hooks_.after_spool_persist_hook) {
-				hooks_.after_spool_persist_hook(persist_result.entry);
-			}
-		} else if (persist_result.rejected_due_to_cap) {
-			if (attached_report.has_value()) {
-				stats_.restore_discards(*attached_report);
-			}
+		const uint64_t record_count = batch_items.size();
+		stats_.add_permanent_failures(record_count);
+		const FailureRange failure_range{
+			.min_sequence = batch_min_seq,
+			.max_sequence = batch_max_seq,
+			.count = record_count,
+		};
+		result.failed_ranges.push_back(failure_range);
+		if (persist_outcome.rejected_due_to_cap) {
 			stats_.add_evicted_spool(1U);
+		}
+		if (!persist_outcome.committed_on_disk) {
 			for (const CategoryCount &cat : categories) {
 				stats_.record_discard(core::DiscardReason::SpoolOverflow, cat.category,
 									  cat.quantity);
 			}
-			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::Dropped,
-				.error_code = core::ErrorCode::SizeLimitExceeded,
-				.http_status_code = 0,
-				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = "envelope dropped because spool cap is occupied by higher-priority work",
-			});
-			return;
-		} else {
-			push_outcome(DeliveryOutcome{
-				.kind = DeliveryOutcome::Kind::Diagnostic,
-				.error_code = persist_result.status.code,
-				.http_status_code = 0,
-				.sequence = batch_max_seq,
-				.event_ids = event_ids,
-				.message = "spool persist failed; attempting in-memory delivery: " +
-						   persist_result.status.message,
-			});
+		}
+		const core::ErrorCode failure_code = persist_outcome.rejected_due_to_cap
+												 ? core::ErrorCode::SizeLimitExceeded
+												 : persist_outcome.status.code;
+		const std::string detail =
+			persist_outcome.rejected_due_to_cap
+				? (persist_outcome.status.message.empty()
+					   ? "envelope rejected due to spool byte cap"
+					   : "spool capacity rejection: " + persist_outcome.status.message)
+				: (persist_outcome.committed_on_disk
+					   ? "spool sync failed after file commit; preserving committed spool file: " +
+							 persist_outcome.status.message
+					   : "spool persist failed: " + persist_outcome.status.message);
+		if (result.persistence_failure_status.ok()) {
+			result.persistence_failure_status = core::Status::failure(failure_code, detail);
+		}
+		push_outcome(DeliveryOutcome{
+			.kind = DeliveryOutcome::Kind::PermanentFailure,
+			.error_code = failure_code,
+			.http_status_code = 0,
+			.sequence = batch_max_seq,
+			.event_ids = event_ids,
+			.message = detail,
+		});
+		const uint64_t completed_seq = effective_persist_only ? 0U : batch_max_seq;
+		if (completed_seq > 0U) {
+			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
+		}
+		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range, result);
+		return;
+	}
+
+	if (hooks_.after_spool_persist_hook) {
+		hooks_.after_spool_persist_hook(persist_outcome.entry);
+	}
+
+	if (effective_persist_only) {
+		return;
+	}
+
+	const EnvelopeAttemptResult attempt_result = deliver_encoded_envelope(
+		encoded.bytes, persist_outcome.entry.filename, categories, event_ids, batch_max_seq,
+		batch_items.size(), attached_report.has_value(), false);
+	if (attempt_result.cancelled) {
+		result.cancelled = true;
+		return;
+	}
+	std::optional<FailureRange> failure_range;
+	if (attempt_result.permanent_failure) {
+		failure_range = FailureRange{
+			.min_sequence = batch_min_seq,
+			.max_sequence = batch_max_seq,
+			.count = batch_items.size(),
+		};
+		result.failed_ranges.push_back(*failure_range);
+	}
+	result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
+	publish_live_leaf_completion(batch_items.size(), batch_max_seq, failure_range, result);
+}
+
+DeliveryEngine::RecoveredProcessResult
+DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
+	RecoveredProcessResult result;
+	if (spool_ == nullptr) {
+		return result;
+	}
+
+	uint64_t record_count = 0U;
+	if (!entry.is_client_report_only) {
+		for (const CategoryCount &cat : entry.categories) {
+			if (cat.category == core::TelemetryCategory::Attachment) {
+				continue;
+			}
+			record_count += cat.quantity;
+		}
+		if (record_count == 0U) {
+			record_count = 1U;
 		}
 	}
 
-	if (persist_only) {
-		return;
+	std::vector<std::string> event_ids;
+	if (!entry.is_client_report_only && !entry.event_id.empty() && entry.event_id != "batch" &&
+		entry.event_id != "client_report") {
+		event_ids.push_back(entry.event_id);
 	}
 
-	(void)deliver_encoded_envelope(encoded.bytes, spool_filename, categories, event_ids,
-								   batch_max_seq, batch_items.size(), attached_report.has_value(),
-								   false);
-}
-
-void DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
-	if (spool_ == nullptr) {
-		return;
-	}
 	std::vector<uint8_t> bytes;
 	const core::Status read_status = spool_->read_entry(entry.filename, bytes);
 	if (!read_status.ok()) {
-		(void)spool_->remove(entry.filename);
+		(void)spool_->quarantine_entry(entry.filename);
 		stats_.add_quarantined(1U);
 		push_outcome(DeliveryOutcome{
 			.kind = DeliveryOutcome::Kind::Diagnostic,
 			.error_code = read_status.code,
 			.http_status_code = 0,
 			.sequence = entry.sequence,
-			.event_ids = entry.event_id.empty() ? std::vector<std::string>{}
-												: std::vector<std::string>{entry.event_id},
-			.message = "recovered spool entry unreadable and removed: " + read_status.message,
+			.event_ids = event_ids,
+			.message = "recovered spool entry unreadable and quarantined: " + read_status.message,
 		});
-		return;
+		if (!entry.is_client_report_only) {
+			stats_.add_permanent_failures(record_count);
+			for (const CategoryCount &cat : entry.categories) {
+				stats_.record_discard(core::DiscardReason::InvalidRecord, cat.category,
+									  cat.quantity);
+			}
+			push_outcome(DeliveryOutcome{
+				.kind = DeliveryOutcome::Kind::PermanentFailure,
+				.error_code = core::ErrorCode::PermanentFailure,
+				.http_status_code = 0,
+				.sequence = entry.sequence,
+				.event_ids = event_ids,
+				.message = "recovered spool entry permanently failed because it could not be "
+						   "read: " +
+						   read_status.message,
+			});
+			result.permanent_failure = true;
+			result.failed_records = record_count;
+		} else {
+			result.permanent_failure = true;
+			result.failed_records = 0U;
+		}
+		return result;
 	}
 
-	uint64_t record_count = 0U;
-	for (const CategoryCount &cat : entry.categories) {
-		record_count += cat.quantity;
-	}
-	if (record_count == 0U) {
-		record_count = 1U;
-	}
-
-	std::vector<std::string> event_ids;
-	if (!entry.event_id.empty() && entry.event_id != "batch") {
-		event_ids.push_back(entry.event_id);
-	}
-
-	(void)deliver_encoded_envelope(bytes, entry.filename, entry.categories, event_ids, 0U,
-								   record_count, false, false);
+	const EnvelopeAttemptResult attempt_result = deliver_encoded_envelope(
+		bytes, entry.filename, entry.categories, event_ids, 0U, record_count,
+		entry.has_client_report, entry.is_client_report_only);
+	result.acknowledged = attempt_result.acknowledged;
+	result.permanent_failure = attempt_result.permanent_failure;
+	result.cancelled = attempt_result.cancelled;
+	result.failed_records =
+		(attempt_result.permanent_failure && !entry.is_client_report_only) ? record_count : 0U;
+	return result;
 }
 
-void DeliveryEngine::send_standalone_client_report() {
+void DeliveryEngine::send_standalone_client_report(bool persist_only) {
 	const double now = now_epoch_seconds();
 	const std::optional<core::ClientReportRecord> report = stats_.take_client_report(now);
 	if (!report.has_value()) {
@@ -993,28 +1415,49 @@ void DeliveryEngine::send_standalone_client_report() {
 
 	auto [encode_status, encoded] = wire::encode_batch(batch, encode_options);
 	if (!encode_status.ok()) {
+		stats_.restore_discards(*report);
+		push_outcome(DeliveryOutcome{
+			.kind = DeliveryOutcome::Kind::Diagnostic,
+			.error_code = encode_status.code,
+			.http_status_code = 0,
+			.sequence = 0U,
+			.event_ids = {},
+			.message = "standalone client report encoding failed; discards restored: " +
+					   encode_status.message,
+		});
 		return;
 	}
 
-	std::string spool_filename;
-	if (spool_ != nullptr) {
-		uint64_t spool_seq = 0U;
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			spool_seq = next_spool_seq_++;
+	const PersistEnvelopeOutcome persist_outcome =
+		persist_encoded_envelope(core::PriorityClass::Standard, "client_report", encoded.bytes, {},
+								 /*is_client_report=*/true);
+	if (!persist_outcome.status.ok()) {
+		if (!persist_outcome.committed_on_disk) {
+			stats_.restore_discards(*report);
 		}
-		const SpoolPersistResult persist_result = spool_->persist(
-			spool_seq, core::PriorityClass::Standard, "client_report", encoded.bytes, {});
-		if (!persist_result.evicted.empty()) {
-			record_evicted_entries(persist_result.evicted);
-		}
-		if (persist_result.status.ok()) {
-			spool_filename = persist_result.entry.filename;
-			stats_.add_spooled(1U);
-		}
+		push_outcome(DeliveryOutcome{
+			.kind = DeliveryOutcome::Kind::Diagnostic,
+			.error_code = persist_outcome.rejected_due_to_cap ? core::ErrorCode::SizeLimitExceeded
+															  : persist_outcome.status.code,
+			.http_status_code = 0,
+			.sequence = 0U,
+			.event_ids = {},
+			.message = persist_outcome.committed_on_disk
+						   ? ("standalone client report spool sync failed after file commit; "
+							  "preserving committed spool file without restoring discards: " +
+							  persist_outcome.status.message)
+						   : ("standalone client report spool persist failed; discards restored: " +
+							  persist_outcome.status.message),
+		});
+		return;
 	}
 
-	(void)deliver_encoded_envelope(encoded.bytes, spool_filename, {}, {}, 0U, 0U, true, true);
+	if (persist_only) {
+		return;
+	}
+
+	(void)deliver_encoded_envelope(encoded.bytes, persist_outcome.entry.filename, {}, {}, 0U, 0U,
+								   true, true);
 }
 
 void DeliveryEngine::worker_main() {
@@ -1022,12 +1465,19 @@ void DeliveryEngine::worker_main() {
 	while (true) {
 		// 1. Drain startup-recovered spool entries in priority then FIFO order.
 		if (!recovered_queue_.empty() && !shutdown_deadline_expired_) {
-			SpoolEntry entry = std::move(recovered_queue_.front());
+			RecoveredWorkItem work_item = std::move(recovered_queue_.front());
 			recovered_queue_.pop_front();
 			lock.unlock();
-			process_recovered_entry(entry);
+			const RecoveredProcessResult recovered_result =
+				process_recovered_entry(work_item.entry);
 			lock.lock();
-			++recovered_completed_;
+			if (!recovered_result.cancelled) {
+				if (recovered_result.permanent_failure && recovered_result.failed_records > 0U) {
+					flush_tracker_.record_recovery_failure(work_item.ordinal,
+														   recovered_result.failed_records);
+				}
+				flush_tracker_.advance_recovered_completed();
+			}
 			completion_cv_.notify_all();
 			continue;
 		}
@@ -1036,8 +1486,8 @@ void DeliveryEngine::worker_main() {
 		bool dispatch_batch = false;
 		if (!pending_queue_.empty()) {
 			if (pending_queue_.size() >= config_.batch_size ||
-				flush_requested_watermark_ > completed_seq_ || background_flush_requested_ ||
-				state_ == EngineState::ShuttingDown) {
+				flush_requested_watermark_ > flush_tracker_.completed_live_sequence() ||
+				background_flush_requested_ || state_ == EngineState::ShuttingDown) {
 				dispatch_batch = true;
 			} else {
 				const auto due_time =
@@ -1062,7 +1512,6 @@ void DeliveryEngine::worker_main() {
 			const std::size_t take_count = std::min(pending_queue_.size(), config_.batch_size);
 			std::vector<PendingRecord> batch_items;
 			batch_items.reserve(take_count);
-			uint64_t batch_max_seq = 0U;
 			bool batch_has_attachments = false;
 			for (std::size_t idx = 0U; idx < take_count; ++idx) {
 				const bool next_has_attachments =
@@ -1070,7 +1519,6 @@ void DeliveryEngine::worker_main() {
 				if (!batch_items.empty() && (batch_has_attachments || next_has_attachments)) {
 					break;
 				}
-				batch_max_seq = std::max(batch_max_seq, pending_queue_.front().sequence);
 				batch_has_attachments = batch_has_attachments || next_has_attachments;
 				batch_items.push_back(std::move(pending_queue_.front()));
 				pending_queue_.pop_front();
@@ -1084,13 +1532,26 @@ void DeliveryEngine::worker_main() {
 			const bool persist_only = shutdown_deadline_expired_;
 			lock.unlock();
 
-			process_batch(batch_items, persist_only);
+			BatchProcessResult batch_result;
+			process_batch(batch_items, persist_only, batch_result);
 
 			lock.lock();
-			in_flight_record_count_ = in_flight_record_count_ >= batch_items.size()
-										  ? in_flight_record_count_ - batch_items.size()
+			const std::size_t remaining_in_flight =
+				batch_items.size() >= batch_result.released_in_flight_count
+					? batch_items.size() - batch_result.released_in_flight_count
+					: 0U;
+			in_flight_record_count_ = in_flight_record_count_ >= remaining_in_flight
+										  ? in_flight_record_count_ - remaining_in_flight
 										  : 0U;
-			completed_seq_ = std::max(completed_seq_, batch_max_seq);
+			if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
+				if (!batch_result.persistence_failure_status.ok()) {
+					shutdown_status_ = batch_result.persistence_failure_status;
+				} else if (batch_result.evicted_telemetry) {
+					shutdown_status_ = core::Status::failure(
+						core::ErrorCode::SizeLimitExceeded,
+						"Spool capacity exceeded during shutdown; older telemetry evicted");
+				}
+			}
 			if (!stats_.has_pending_discards()) {
 				flush_client_report_requested_ = false;
 			}
@@ -1098,21 +1559,26 @@ void DeliveryEngine::worker_main() {
 			continue;
 		}
 
-		// 3. Emit standalone client report when requested on flush/background/shutdown.
-		const bool need_standalone_report =
+		// 3. Emit or persist standalone client report when requested on flush/background/shutdown.
+		const bool need_normal_report =
 			!shutdown_deadline_expired_ && pending_queue_.empty() && recovered_queue_.empty() &&
 			stats_.has_pending_discards() &&
 			(flush_client_report_requested_ || background_flush_requested_ ||
 			 (state_ == EngineState::ShuttingDown && !client_report_attempted_on_shutdown_));
-		if (need_standalone_report) {
+		const bool need_persist_only_shutdown_report =
+			shutdown_deadline_expired_ && state_ == EngineState::ShuttingDown &&
+			pending_queue_.empty() && stats_.has_pending_discards() &&
+			!client_report_attempted_on_shutdown_;
+		if (need_normal_report || need_persist_only_shutdown_report) {
 			flush_client_report_requested_ = false;
 			background_flush_requested_ = false;
 			client_report_in_flight_ = true;
 			if (state_ == EngineState::ShuttingDown) {
 				client_report_attempted_on_shutdown_ = true;
 			}
+			const bool persist_only = shutdown_deadline_expired_;
 			lock.unlock();
-			send_standalone_client_report();
+			send_standalone_client_report(persist_only);
 			lock.lock();
 			client_report_in_flight_ = false;
 			completion_cv_.notify_all();
@@ -1121,8 +1587,13 @@ void DeliveryEngine::worker_main() {
 
 		// 4. Clean exit once shutting down and all pending work is persisted/drained.
 		if (state_ == EngineState::ShuttingDown) {
-			if (pending_queue_.empty() &&
-				(recovered_queue_.empty() || shutdown_deadline_expired_)) {
+			const bool recovery_finished_or_deferred =
+				recovered_queue_.empty() || shutdown_deadline_expired_;
+			const bool pending_shutdown_report = pending_queue_.empty() &&
+												 stats_.has_pending_discards() &&
+												 !client_report_attempted_on_shutdown_;
+			if (pending_queue_.empty() && recovery_finished_or_deferred &&
+				!pending_shutdown_report) {
 				flush_client_report_requested_ = false;
 				completion_cv_.notify_all();
 				break;

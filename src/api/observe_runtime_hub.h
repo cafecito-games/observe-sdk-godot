@@ -67,6 +67,10 @@ struct MainThreadEvent {
 using DeliveryOutcomeCallback = std::function<void(
 	const std::string &event_id, core::ErrorCode error_code, const std::string &message)>;
 
+/// Callback invoked by a TelemetryBackendSink when the backend emits an internal diagnostic.
+using BackendDiagnosticCallback =
+	std::function<void(core::SeverityLevel level, const std::string &message)>;
+
 /// Backend delivery seam consumed by ObserveRuntimeHub.
 /// Defaults to an in-memory bounded sink until the durable delivery engine is attached.
 class TelemetryBackendSink {
@@ -75,6 +79,8 @@ public:
 
 	/// Registers the callback invoked on terminal delivery acknowledgement or permanent failure.
 	virtual void set_delivery_callback(DeliveryOutcomeCallback callback) = 0;
+	/// Registers the callback invoked on backend-originated diagnostics.
+	virtual void set_diagnostic_callback(BackendDiagnosticCallback /*callback*/) {}
 	/// Starts the delivery backend with validated `config`.
 	[[nodiscard]] virtual core::Status start(const core::ObserveConfig &config) = 0;
 	/// Non-blockingly admits an immutable event record; returns QueueFull when at capacity.
@@ -220,8 +226,10 @@ private:
 	ScopeBridge scope_bridge_;
 	core::HookRegistry hook_registry_;
 
+	mutable std::mutex shutdown_mutex_;
 	mutable std::mutex sink_mutex_;
 	std::unique_ptr<TelemetryBackendSink> sink_;
+	core::Status last_shutdown_status_ = core::Status::success();
 
 	mutable std::mutex session_mutex_;
 	std::optional<core::SessionRecord> active_session_;
