@@ -283,7 +283,69 @@ func _test_spool_directory_resolution_and_validation() -> void:
 		for diag_msg in diagnostics:
 			_assert_true(not diag_msg.contains(secret_key), "Symlink init diagnostic never leaks project_key")
 
-	# 5. Re-initialization after failed init succeeds with user:// spool directory and preserves options field.
+	# 5. User data root and traversal spool paths fail closed without touching preexisting user:// files.
+	var user_data_dir := OS.get_user_data_dir()
+	_assert_true(not user_data_dir.is_empty(), "OS.get_user_data_dir() is non-empty")
+	DirAccess.make_dir_recursive_absolute(user_data_dir)
+	var save_path := "user://save.dat"
+	var save_payload := "player-save-slot-1"
+	var save_writer := FileAccess.open(save_path, FileAccess.WRITE)
+	_assert_true(save_writer != null, "Created preexisting save file in user://")
+	if save_writer != null:
+		save_writer.store_string(save_payload)
+		save_writer.close()
+
+	var rejected_user_paths: Array[String] = [
+		"user://",
+		"user:///",
+		"user://.",
+		"user://./",
+		"user://../outside",
+		user_data_dir,
+		user_data_dir + "/",
+	]
+	for bad_spool_path in rejected_user_paths:
+		diagnostics.clear()
+		var bad_user_opts := ObserveOptions.new()
+		bad_user_opts.endpoint = "https://ps.observe.invalid"
+		bad_user_opts.project_id = "ps-project"
+		bad_user_opts.project_key = secret_key
+		bad_user_opts.spool_directory = bad_spool_path
+		_assert_eq(
+			ObserveSDK.initialize(bad_user_opts),
+			ObserveSDK.ERROR_PATH_REJECTED,
+			"Rejected spool_directory fails closed with ERROR_PATH_REJECTED: " + bad_spool_path
+		)
+		_assert_true(
+			not ObserveSDK.is_initialized(),
+			"Rejected spool_directory leaves SDK uninitialized: " + bad_spool_path
+		)
+		ObserveSDK.poll_main_thread()
+		_assert_true(
+			not diagnostics.is_empty(),
+			"Rejected spool_directory emits sdk_diagnostic: " + bad_spool_path
+		)
+		for diag_msg in diagnostics:
+			_assert_true(
+				not diag_msg.contains(secret_key),
+				"Rejected spool_directory diagnostic never leaks project_key: " + bad_spool_path
+			)
+
+	_assert_true(
+		FileAccess.file_exists(save_path),
+		"Preexisting save file in user:// survives rejected spool_directory attempts"
+	)
+	_assert_eq(
+		FileAccess.get_file_as_string(save_path),
+		save_payload,
+		"Preexisting save file contents in user:// remain untouched"
+	)
+	_assert_true(
+		not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path("user://quarantine")),
+		"Rejected user:// spool_directory never creates a quarantine directory in user://"
+	)
+
+	# 6. Re-initialization after failed init succeeds with user:// spool directory and preserves options field.
 	var user_opts := ObserveOptions.new()
 	user_opts.endpoint = "https://ps.observe.invalid"
 	user_opts.project_id = "ps-project"
@@ -294,14 +356,16 @@ func _test_spool_directory_resolution_and_validation() -> void:
 	_assert_true(ObserveSDK.is_initialized(), "SDK is running after re-init with user:// path")
 	_assert_eq(user_opts.spool_directory, "user://custom_spool", "ObserveOptions.spool_directory stays untouched after user:// resolution")
 	_assert_true(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path("user://custom_spool")), "Globalized user:// custom spool directory exists")
+	_assert_eq(FileAccess.get_file_as_string(save_path), save_payload, "Dedicated user:// subdirectory leaves user:// save file untouched")
 	ObserveSDK.shutdown(0)
 
-	# 6. Empty default spool_directory resolves automatically without mutating ObserveOptions.
+	# 7. Empty default spool_directory resolves automatically without mutating ObserveOptions.
 	var default_opts := ObserveOptions.new()
 	default_opts.auto_session_tracking = false
 	_assert_eq(default_opts.spool_directory, "", "Fresh ObserveOptions has empty spool_directory")
 	_assert_eq(ObserveSDK.initialize(default_opts), ObserveSDK.ERROR_OK, "Init with empty default spool_directory succeeds")
 	_assert_eq(default_opts.spool_directory, "", "ObserveOptions.spool_directory remains empty after default resolution")
+	_assert_eq(FileAccess.get_file_as_string(save_path), save_payload, "Default spool directory leaves user:// save file untouched")
 	ObserveSDK.shutdown(0)
 
 	ObserveSDK.sdk_diagnostic.disconnect(diag_cb)

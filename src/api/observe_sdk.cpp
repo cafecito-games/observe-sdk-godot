@@ -16,6 +16,7 @@
 #include <godot_cpp/core/class_db.hpp>
 
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -37,19 +38,81 @@ std::string redact_project_key(std::string message, std::string_view project_key
 	return message;
 }
 
+std::string strip_trailing_separators(std::string text) {
+	while (text.size() > 1U && text.back() == '/') {
+		text.pop_back();
+	}
+	return text;
+}
+
+std::string normalize_lexical_path(const std::filesystem::path &path) {
+	return strip_trailing_separators(path.lexically_normal().generic_string());
+}
+
+std::optional<std::string> try_weakly_canonical_path(const std::filesystem::path &path) {
+	std::error_code ec;
+	const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+	if (ec || canonical.empty()) {
+		return std::nullopt;
+	}
+	return normalize_lexical_path(canonical);
+}
+
+bool is_strictly_within_directory(std::string_view candidate, std::string_view root) {
+	if (candidate.empty() || root.empty()) {
+		return false;
+	}
+	if (root == "/") {
+		return candidate.size() > 1U && candidate.front() == '/';
+	}
+	return candidate.size() > root.size() && candidate.starts_with(root) &&
+		   candidate[root.size()] == '/';
+}
+
+enum class UserRelativePathCheck {
+	ValidSubdirectory,
+	RootReference,
+	TraversalRejected,
+};
+
+UserRelativePathCheck inspect_user_relative_path(std::string_view relative_path) {
+	bool has_non_dot_segment = false;
+	std::size_t cursor = 0U;
+	while (cursor < relative_path.size()) {
+		const std::size_t sep = relative_path.find_first_of("/\\", cursor);
+		const std::string_view segment = (sep == std::string_view::npos)
+											 ? relative_path.substr(cursor)
+											 : relative_path.substr(cursor, sep - cursor);
+		if (segment == "..") {
+			return UserRelativePathCheck::TraversalRejected;
+		}
+		if (!segment.empty() && segment != ".") {
+			has_non_dot_segment = true;
+		}
+		if (sep == std::string_view::npos) {
+			break;
+		}
+		cursor = sep + 1U;
+	}
+	return has_non_dot_segment ? UserRelativePathCheck::ValidSubdirectory
+							   : UserRelativePathCheck::RootReference;
+}
+
 core::Status resolve_godot_spool_directory(core::ObserveConfig &config) {
 	if (!config.enabled) {
 		return core::Status::success();
 	}
 
+	godot::OS *os = godot::OS::get_singleton();
+	const std::string user_data_dir =
+		(os != nullptr) ? to_std_string(os->get_user_data_dir()) : std::string{};
+
 	if (config.spool_directory.empty()) {
-		godot::OS *os = godot::OS::get_singleton();
 		if (os == nullptr) {
 			return core::Status::failure(
 				core::ErrorCode::Unavailable,
 				"Unable to resolve default spool directory: OS singleton is unavailable.");
 		}
-		const std::string user_data_dir = to_std_string(os->get_user_data_dir());
 		if (user_data_dir.empty()) {
 			return core::Status::failure(
 				core::ErrorCode::Unavailable,
@@ -64,6 +127,11 @@ core::Status resolve_godot_spool_directory(core::ObserveConfig &config) {
 		return core::Status::success();
 	}
 
+	if (config.spool_directory.find('\0') != std::string::npos) {
+		return core::Status::failure(core::ErrorCode::PathRejected,
+									 "spool_directory must not contain embedded NUL bytes.");
+	}
+
 	if (config.spool_directory.starts_with("res://")) {
 		return core::Status::failure(
 			core::ErrorCode::PathRejected,
@@ -71,6 +139,20 @@ core::Status resolve_godot_spool_directory(core::ObserveConfig &config) {
 	}
 
 	if (config.spool_directory.starts_with("user://")) {
+		const std::string_view relative = std::string_view(config.spool_directory).substr(7U);
+		const UserRelativePathCheck relative_check = inspect_user_relative_path(relative);
+		if (relative_check == UserRelativePathCheck::TraversalRejected) {
+			return core::Status::failure(
+				core::ErrorCode::PathRejected,
+				"spool_directory under user:// must not contain '..' path traversal segments.");
+		}
+		if (relative_check == UserRelativePathCheck::RootReference) {
+			return core::Status::failure(
+				core::ErrorCode::PathRejected,
+				"spool_directory must reference a dedicated subdirectory under user://, not the "
+				"user data root.");
+		}
+
 		godot::ProjectSettings *project_settings = godot::ProjectSettings::get_singleton();
 		if (project_settings == nullptr) {
 			return core::Status::failure(
@@ -85,8 +167,62 @@ core::Status resolve_godot_spool_directory(core::ObserveConfig &config) {
 				core::ErrorCode::PathRejected,
 				"Unable to resolve user:// spool_directory to a writable filesystem path.");
 		}
+
+		if (!user_data_dir.empty()) {
+			const std::filesystem::path user_root_path(user_data_dir);
+			const std::filesystem::path globalized_path(globalized);
+			const std::string norm_user_root = normalize_lexical_path(user_root_path);
+			const std::string norm_globalized = normalize_lexical_path(globalized_path);
+			if (norm_globalized == norm_user_root) {
+				return core::Status::failure(
+					core::ErrorCode::PathRejected,
+					"spool_directory must reference a dedicated subdirectory under user://, not "
+					"the user data root.");
+			}
+
+			const std::optional<std::string> canon_user_root =
+				try_weakly_canonical_path(user_root_path);
+			const std::optional<std::string> canon_globalized =
+				try_weakly_canonical_path(globalized_path);
+			if (canon_user_root.has_value() && canon_globalized.has_value()) {
+				if (!is_strictly_within_directory(*canon_globalized, *canon_user_root)) {
+					return core::Status::failure(
+						core::ErrorCode::PathRejected,
+						"spool_directory must reference a dedicated subdirectory under user://, "
+						"not the user data root.");
+				}
+			} else if (!is_strictly_within_directory(norm_globalized, norm_user_root)) {
+				return core::Status::failure(
+					core::ErrorCode::PathRejected,
+					"spool_directory must reference a dedicated subdirectory under user://, not "
+					"the user data root.");
+			}
+		}
+
 		config.spool_directory = globalized;
 		return core::Status::success();
+	}
+
+	if (!user_data_dir.empty()) {
+		const std::filesystem::path user_root_path(user_data_dir);
+		const std::filesystem::path spool_path(config.spool_directory);
+		const std::string norm_user_root = normalize_lexical_path(user_root_path);
+		const std::string norm_spool = normalize_lexical_path(spool_path);
+		if (norm_spool == norm_user_root) {
+			return core::Status::failure(
+				core::ErrorCode::PathRejected,
+				"spool_directory must reference a dedicated subdirectory, not the user data root.");
+		}
+
+		const std::optional<std::string> canon_user_root =
+			try_weakly_canonical_path(user_root_path);
+		const std::optional<std::string> canon_spool = try_weakly_canonical_path(spool_path);
+		if (canon_user_root.has_value() && canon_spool.has_value() &&
+			*canon_spool == *canon_user_root) {
+			return core::Status::failure(
+				core::ErrorCode::PathRejected,
+				"spool_directory must reference a dedicated subdirectory, not the user data root.");
+		}
 	}
 
 	return core::Status::success();

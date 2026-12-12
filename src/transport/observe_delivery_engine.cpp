@@ -1038,6 +1038,12 @@ DeliveryEngine::PersistEnvelopeOutcome DeliveryEngine::persist_encoded_envelope(
 						/*allow_eviction=*/!is_client_report);
 	if (!persist_result.evicted.empty()) {
 		record_evicted_entries(persist_result.evicted);
+		for (const SpoolEntry &evicted_entry : persist_result.evicted) {
+			if (!evicted_entry.is_client_report_only) {
+				outcome.evicted_telemetry = true;
+				break;
+			}
+		}
 	}
 	outcome.committed_on_disk = persist_result.committed_on_disk;
 	if (!persist_result.status.ok()) {
@@ -1192,6 +1198,9 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 	const PersistEnvelopeOutcome persist_outcome =
 		persist_encoded_envelope(encoded.priority, encoded.envelope_event_id, encoded.bytes,
 								 categories, /*is_client_report=*/false);
+	if (persist_outcome.evicted_telemetry) {
+		result.evicted_telemetry = true;
+	}
 	if (!persist_outcome.status.ok()) {
 		if (attached_report.has_value() && !persist_outcome.committed_on_disk) {
 			stats_.restore_discards(*attached_report);
@@ -1490,9 +1499,14 @@ void DeliveryEngine::worker_main() {
 			if (batch_result.completed_max_sequence > 0U) {
 				flush_tracker_.advance_completed_live_sequence(batch_result.completed_max_sequence);
 			}
-			if (state_ == EngineState::ShuttingDown &&
-				!batch_result.persistence_failure_status.ok() && shutdown_status_.ok()) {
-				shutdown_status_ = batch_result.persistence_failure_status;
+			if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
+				if (!batch_result.persistence_failure_status.ok()) {
+					shutdown_status_ = batch_result.persistence_failure_status;
+				} else if (batch_result.evicted_telemetry) {
+					shutdown_status_ = core::Status::failure(
+						core::ErrorCode::SizeLimitExceeded,
+						"Spool capacity exceeded during shutdown; older telemetry evicted");
+				}
 			}
 			if (!stats_.has_pending_discards()) {
 				flush_client_report_requested_ = false;

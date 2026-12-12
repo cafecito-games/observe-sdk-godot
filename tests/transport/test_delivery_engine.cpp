@@ -6,6 +6,7 @@
 
 #include "core/observe_config.h"
 #include "core/observe_ids.h"
+#include "core/observe_version.h"
 #include "platform/observe_fs.h"
 #include "platform/observe_random.h"
 #include "transport/observe_transport.h"
@@ -2959,6 +2960,156 @@ TEST_CASE("recovered events with attachments count accepted records without atta
 		CHECK(report_body.find("\"category\":\"error\",\"quantity\":1") != std::string::npos);
 		CHECK(report_body.find("\"category\":\"attachment\",\"quantity\":2") != std::string::npos);
 		REQUIRE(engine.shutdown(2000U).ok());
+	}
+}
+
+TEST_CASE("shutdown reports SizeLimitExceeded when persisting pending work evicts accepted "
+		  "telemetry") {
+	const auto make_standard_attached_event = [](const std::string &event_id,
+												 const std::string &message) {
+		EventRecord event = make_event(event_id, message, SeverityLevel::Info, false);
+		AttachmentRecord attachment;
+		attachment.filename = "payload.bin";
+		attachment.content_type = "application/octet-stream";
+		attachment.bytes.assign(256U, static_cast<uint8_t>(0x42U));
+		event.attachments.push_back(std::move(attachment));
+		return event;
+	};
+
+	const EventRecord first_event =
+		make_standard_attached_event("91000000000000000000000000000001", "attached std one");
+	const EventRecord second_event =
+		make_standard_attached_event("91000000000000000000000000000002", "attached std two");
+
+	auto measure_encoded_size = [](const EventRecord &event) -> std::size_t {
+		TelemetryBatch batch;
+		batch.sent_at_seconds = 1767225600.0;
+		batch.priority = PriorityClass::Standard;
+		batch.events.push_back(event);
+		EncodeOptions opts;
+		opts.sdk_name = std::string(observe::core::get_sdk_name());
+		opts.sdk_version = std::string(observe::core::get_sdk_version());
+		auto [status, encoded] = encode_batch(batch, opts);
+		REQUIRE(status.ok());
+		return encoded.bytes.size();
+	};
+
+	const std::size_t first_size = measure_encoded_size(first_event);
+	const std::size_t second_size = measure_encoded_size(second_event);
+	REQUIRE(first_size == second_size);
+	const std::size_t spool_cap = first_size + 32U;
+	REQUIRE(spool_cap < first_size * 2U);
+
+	// 1. Two equally sized Standard-priority attached events persisted on shutdown(0) where the
+	//    spool fits one but not both: second evicts first and shutdown(0) MUST fail with
+	//    SizeLimitExceeded while preserving the surviving event for recovery on restart.
+	{
+		ScopedTempDir tmp("observe_shutdown_evict_telemetry");
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			config.max_spool_bytes = spool_cap;
+
+			DeliveryEngine engine1(config, fake_http, make_fast_hooks());
+			REQUIRE(engine1.start().ok());
+			REQUIRE(engine1.enqueue_event(first_event).accepted());
+			REQUIRE(engine1.enqueue_event(second_event).accepted());
+
+			const Status shutdown_status = engine1.shutdown(0U);
+			CHECK(!shutdown_status.ok());
+			CHECK(shutdown_status.code == ErrorCode::SizeLimitExceeded);
+			CHECK(engine1.shutdown(0U).code == ErrorCode::SizeLimitExceeded);
+			CHECK(engine1.stats().evicted_spool >= 1U);
+			CHECK(fake_http->requests().empty());
+		}
+
+		{
+			auto replay_http = std::make_shared<FakeHttpTransportAdapter>();
+			ObserveConfig config = make_test_config(tmp.path);
+			config.max_spool_bytes = spool_cap;
+
+			DeliveryEngine engine2(config, replay_http, make_fast_hooks());
+			REQUIRE(engine2.start().ok());
+
+			const FlushResult flush = engine2.flush(5000U);
+			CHECK(flush.completed);
+			CHECK(flush.status.ok());
+			REQUIRE(replay_http->requests().size() == 1U);
+			const std::string body = body_as_string(replay_http->requests()[0].body);
+			CHECK(body.find("91000000000000000000000000000002") != std::string::npos);
+			CHECK(body.find("91000000000000000000000000000001") == std::string::npos);
+			CHECK(engine2.stats().recovered == 1U);
+			CHECK(engine2.stats().acknowledged == 1U);
+			REQUIRE(engine2.shutdown(2000U).ok());
+		}
+	}
+
+	// 2. Evicting only a standalone client-report-only spool entry during shutdown does not fail
+	//    shutdown because no accepted user telemetry was lost.
+	{
+		ScopedTempDir tmp("observe_shutdown_evict_report_only");
+		TelemetryBatch report_batch;
+		report_batch.sent_at_seconds = 1767225600.0;
+		report_batch.priority = PriorityClass::Standard;
+		ClientReportRecord report;
+		report.timestamp_seconds = 1767225600.0;
+		report.discarded_events.push_back(DiscardedEventCount{
+			.reason = DiscardReason::QueueOverflow,
+			.category = TelemetryCategory::Error,
+			.quantity = 2U,
+		});
+		report_batch.client_reports.push_back(report);
+		EncodeOptions opts;
+		opts.sdk_name = std::string(observe::core::get_sdk_name());
+		opts.sdk_version = std::string(observe::core::get_sdk_version());
+		auto [report_status, encoded_report] = encode_batch(report_batch, opts);
+		REQUIRE(report_status.ok());
+		REQUIRE(encoded_report.bytes.size() < spool_cap);
+		REQUIRE(encoded_report.bytes.size() + first_size > spool_cap);
+
+		const std::string report_filename =
+			format_spool_filename(PriorityClass::Standard, 1U, "client_report");
+		REQUIRE(atomic_write_file(tmp.path / report_filename, encoded_report.bytes).ok());
+
+		{
+			auto fake_http = std::make_shared<FakeHttpTransportAdapter>();
+			std::mutex gate_mutex;
+			std::condition_variable gate_cv;
+			bool gate_entered = false;
+			fake_http->set_handler([&](const HttpRequest &, const std::atomic<bool> &cancel,
+									   std::size_t) -> HttpResponse {
+				{
+					std::lock_guard<std::mutex> lock(gate_mutex);
+					gate_entered = true;
+				}
+				gate_cv.notify_all();
+				while (!cancel.load(std::memory_order_acquire)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				return make_http_cancelled();
+			});
+
+			ObserveConfig config = make_test_config(tmp.path);
+			config.batch_size = 10U;
+			config.flush_interval_ms = 60000U;
+			config.max_spool_bytes = spool_cap;
+
+			DeliveryEngine engine1(config, fake_http, make_fast_hooks());
+			REQUIRE(engine1.start().ok());
+			{
+				std::unique_lock<std::mutex> lock(gate_mutex);
+				REQUIRE(gate_cv.wait_for(lock, std::chrono::seconds(2),
+										 [&]() { return gate_entered; }));
+			}
+
+			REQUIRE(engine1.enqueue_event(first_event).accepted());
+
+			const Status shutdown_status = engine1.shutdown(0U);
+			CHECK(shutdown_status.ok());
+			CHECK(engine1.stats().evicted_spool >= 1U);
+		}
 	}
 }
 

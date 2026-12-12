@@ -198,6 +198,7 @@ private:
 	struct BatchProcessResult {
 		uint64_t completed_max_sequence = 0U;
 		bool cancelled = false;
+		bool evicted_telemetry = false;
 		std::vector<FailureRange> failed_ranges;
 		core::Status persistence_failure_status;
 	};
@@ -207,6 +208,7 @@ private:
 		SpoolEntry entry;
 		bool rejected_due_to_cap = false;
 		bool committed_on_disk = false;
+		bool evicted_telemetry = false;
 	};
 
 	// Caller-locked (DeliveryEngine::mutex_) two-axis flush watermark and failure tracker.
