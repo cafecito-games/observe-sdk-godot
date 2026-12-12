@@ -424,8 +424,15 @@ assert metric_resp is not None and metric_resp.get("series"), (
 )
 assert metric_resp["series"][0]["summary"]["sum"] == 3, metric_resp
 
-# 1. Server stats sanity
+# 1. Wait for Observe server's async ingest worker to drain all accepted envelopes, then verify stats
+drain_deadline = time.time() + 10.0
 stats = fetch_json("/v1/stats")
+while (
+    (stats.get("ingest_queued_bytes", 0) > 0 or stats.get("ingest_inflight_bytes", 0) > 0)
+    and time.time() < drain_deadline
+):
+    time.sleep(0.1)
+    stats = fetch_json("/v1/stats")
 assert stats["envelopes_rejected"] == 0, stats
 assert stats["unknown_items"] == 0, stats
 assert stats["events_ingested"] >= 1, stats

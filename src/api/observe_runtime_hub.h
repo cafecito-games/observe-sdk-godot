@@ -236,8 +236,9 @@ public:
 	void record_invalid_rejection(core::TelemetryCategory category);
 	/// Aggregates omitted completed child spans for a sampled root in `expected_generation` and
 	/// publishes one bounded Warning diagnostic outside locks via the main-thread dispatcher.
-	/// Returns true if accepted for the active generation; returns false when `dropped_count == 0`,
-	/// `expected_generation == 0`, the runtime is stopped, or `expected_generation` is stale.
+	/// Returns true if accepted for the current runtime generation (including across concurrent
+	/// shutdown before a newer generation initializes); returns false when `dropped_count == 0`,
+	/// `expected_generation == 0`, or `expected_generation` does not match the current generation.
 	/// Thread-safe.
 	bool record_dropped_child_spans(uint64_t expected_generation, uint64_t dropped_count);
 
@@ -301,7 +302,6 @@ private:
 	mutable std::mutex child_span_stats_mutex_;
 	uint64_t child_span_stats_generation_ = 0U;
 	uint64_t dropped_child_spans_ = 0U;
-	bool child_span_stats_active_ = false;
 
 	std::atomic<uint64_t> next_operation_id_{1U};
 	std::atomic<uint64_t> runtime_generation_{0U};

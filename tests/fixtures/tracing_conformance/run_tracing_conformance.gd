@@ -502,11 +502,14 @@ func _shutdown_and_reinitialize() -> void:
 	)
 	_assert_dropped_child_spans(509, "dropped_child_spans persists across shutdown")
 	if _stopped_gen1_root != null:
+		# Same-generation root finalized across shutdown still accounts into gen-1 stats without
+		# silent loss; leave its warning undrained to verify fresh reinit discards stale gen-1
+		# warnings instead of leaking them into gen 2.
 		_stopped_gen1_root.finish()
 		_stopped_gen1_root = null
-	ObserveSDK.poll_main_thread()
-	_assert_dropped_child_spans(509, "post-shutdown root finish does not mutate dropped_child_spans")
-	_assert_eq(_truncation_warnings.size(), 4, "post-shutdown root finish emits no warning")
+	_assert_dropped_child_spans(
+		519, "same-generation root finalized after shutdown still accounts into gen-1 stats"
+	)
 
 	var reinit_code := ObserveSDK.initialize(_make_options())
 	_assert_eq(reinit_code, ObserveSDK.ERROR_OK, "ObserveSDK reinitialization succeeds")

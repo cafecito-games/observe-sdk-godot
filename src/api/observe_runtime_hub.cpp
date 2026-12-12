@@ -329,16 +329,11 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
 		child_span_stats_generation_ = next_generation;
 		dropped_child_spans_ = 0U;
-		child_span_stats_active_ = true;
 	}
 	dispatcher_.reset_for_generation(next_generation);
 
 	if (const core::Status complete_status = lifecycle_.complete_initialize();
 		!complete_status.ok()) {
-		{
-			std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
-			child_span_stats_active_ = false;
-		}
 		if (sink_copy) {
 			(void)sink_copy->shutdown(0U);
 		}
@@ -483,10 +478,6 @@ void ObserveRuntimeHub::run_shutdown_preamble(core::LifecycleState previous_stat
 }
 
 void ObserveRuntimeHub::finalize_shutdown_teardown(const core::Status &sink_status) {
-	{
-		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
-		child_span_stats_active_ = false;
-	}
 	std::vector<std::shared_ptr<OperationState>> waiters;
 	{
 		std::lock_guard<std::mutex> lock(shutdown_mutex_);
@@ -750,7 +741,7 @@ bool ObserveRuntimeHub::record_dropped_child_spans(uint64_t expected_generation,
 	}
 	{
 		std::lock_guard<std::mutex> lock(child_span_stats_mutex_);
-		if (!child_span_stats_active_ || expected_generation != child_span_stats_generation_) {
+		if (expected_generation != child_span_stats_generation_) {
 			return false;
 		}
 		dropped_child_spans_ += dropped_count;

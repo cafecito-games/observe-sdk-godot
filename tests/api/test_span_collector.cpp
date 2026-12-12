@@ -633,21 +633,24 @@ TEST_CASE("Child span overflow enforces shutdown persistence, failed reinit pres
 		(void)stale_collector.record_completed_child(make_child_span(trace_id, root_id, i));
 	}
 
-	// Shutdown preserves totals and rejects post-shutdown mutation.
+	// Simulate a root finalized right before shutdown whose accounting resumes after shutdown
+	// completes (same generation 1, before any newer generation initializes): no silent loss!
+	const SpanCollectorSnapshot concurrent_shutdown_snapshot = stopped_collector.finalize_root();
+	CHECK(concurrent_shutdown_snapshot.dropped_child_spans == 75U);
+
+	// Shutdown preserves totals and retains gen-1 accounting until a newer generation initializes.
 	REQUIRE(hub.shutdown(1000U).ok());
 	CHECK(hub.delivery_stats().dropped_child_spans == 525U);
 	CHECK(hub.active_trace_sampling_context().runtime_generation == 0U);
 
-	const SpanCollectorSnapshot stopped_snapshot = stopped_collector.finalize_root();
-	CHECK(stopped_snapshot.dropped_child_spans == 75U);
-	CHECK_FALSE(hub.record_dropped_child_spans(stopped_snapshot.runtime_generation,
-											   stopped_snapshot.dropped_child_spans));
-	CHECK(hub.delivery_stats().dropped_child_spans == 525U);
+	CHECK(hub.record_dropped_child_spans(concurrent_shutdown_snapshot.runtime_generation,
+										 concurrent_shutdown_snapshot.dropped_child_spans));
+	CHECK(hub.delivery_stats().dropped_child_spans == 600U);
 
 	// Failed re-initialize does NOT reset dropped_child_spans.
 	sink->set_start_status(core::Status::failure(core::ErrorCode::IoError, "boom"));
 	CHECK_FALSE(hub.initialize(make_valid_config()).ok());
-	CHECK(hub.delivery_stats().dropped_child_spans == 525U);
+	CHECK(hub.delivery_stats().dropped_child_spans == 600U);
 
 	// Fresh successful re-initialize resets dropped_child_spans and discards undrained gen-1
 	// generation-scoped truncation warnings.
@@ -673,4 +676,49 @@ TEST_CASE("Child span overflow enforces shutdown persistence, failed reinit pres
 		filter_warning_diagnostics(hub.drain_main_thread_events());
 	REQUIRE(gen2_warnings.size() == 1U);
 	CHECK(gen2_warnings[0].message.find("omitted 7 completed") != std::string::npos);
+}
+
+TEST_CASE("Root snapshot accounting racing with concurrent shutdown never loses omissions") {
+	ObserveRuntimeHub hub;
+	auto sink = std::make_shared<FakeSpanBackendSink>();
+	hub.set_backend_sink(sink);
+	REQUIRE(hub.initialize(make_valid_config()).ok());
+	const uint64_t generation = hub.runtime_generation();
+
+	const std::string trace_id = make_hex_trace_id(500U);
+	const std::string root_id = make_hex_span_id(800000U);
+	SpanCollector collector(/*sampled=*/true, generation);
+	for (uint64_t i = 0U; i < 1001U; ++i) {
+		(void)collector.record_completed_child(make_child_span(trace_id, root_id, i));
+	}
+
+	std::atomic<bool> go{false};
+	bool recorded = false;
+	std::thread finish_thread([&]() {
+		while (!go.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		const SpanCollectorSnapshot snapshot = collector.finalize_root();
+		REQUIRE(snapshot.finalized_now);
+		REQUIRE(snapshot.dropped_child_spans == 1U);
+		recorded = hub.record_dropped_child_spans(snapshot.runtime_generation,
+												  snapshot.dropped_child_spans);
+	});
+	std::thread shutdown_thread([&]() {
+		while (!go.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		CHECK(hub.shutdown(1000U).ok());
+	});
+
+	go.store(true, std::memory_order_release);
+	finish_thread.join();
+	shutdown_thread.join();
+
+	CHECK(recorded);
+	CHECK(hub.delivery_stats().dropped_child_spans == 1U);
+	const std::vector<MainThreadEvent> warnings =
+		filter_warning_diagnostics(hub.drain_main_thread_events());
+	REQUIRE(warnings.size() == 1U);
+	CHECK(warnings[0].message.find("omitted 1 completed") != std::string::npos);
 }
