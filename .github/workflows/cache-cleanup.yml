@@ -33,14 +33,18 @@ jobs:
           fi
 
           pr_ref="refs/pull/${PR_NUMBER}/merge"
-          mapfile -t cache_ids < <(
+          cache_ids_output="$(
             gh api --method GET \
               "repos/${GH_REPO}/actions/caches" \
               -f ref="${pr_ref}" \
               -f per_page=100 \
               --paginate \
               --jq '.actions_caches[].id'
-          )
+          )"
+          cache_ids=()
+          if [ -n "${cache_ids_output}" ]; then
+            mapfile -t cache_ids <<< "${cache_ids_output}"
+          fi
 
           if [ "${#cache_ids[@]}" -eq 0 ]; then
             echo "[ok] no caches found for ${pr_ref}"
