@@ -864,7 +864,50 @@ SpoolDirectoryResult derive_default_spool_directory(const std::filesystem::path 
 	const std::array<uint8_t, 32> digest = compute_sha256(hash_input);
 	const std::string destination_hash = to_hex_lower(std::span<const uint8_t>(digest.data(), 16U));
 
-	result.path = base_root / "observe" / "spool" / destination_hash;
+	// Reject symlinks or non-directories along the managed default path beneath base_root so
+	// initialization cannot redirect writes outside the user-data root.
+	std::string normalized_base;
+	const core::Status base_status = normalize_spool_root_path(base_root, normalized_base);
+	if (!base_status.ok()) {
+		result.status = base_status;
+		return result;
+	}
+	const std::filesystem::path base_path(normalized_base);
+	const std::array<std::filesystem::path, 4> managed_chain = {
+		base_path,
+		base_path / "observe",
+		base_path / "observe" / "spool",
+		base_path / "observe" / "spool" / destination_hash,
+	};
+	for (const std::filesystem::path &candidate : managed_chain) {
+		struct stat candidate_stat {};
+		if (::lstat(candidate.c_str(), &candidate_stat) == 0) {
+			if (S_ISLNK(candidate_stat.st_mode)) {
+				result.status =
+					core::Status::failure(core::ErrorCode::PathRejected,
+										  "default spool path must not traverse a symlink");
+				return result;
+			}
+			if (!S_ISDIR(candidate_stat.st_mode)) {
+				result.status =
+					core::Status::failure(core::ErrorCode::PathRejected,
+										  "default spool path component is not a directory");
+				return result;
+			}
+		} else if (errno == ENOENT) {
+			break;
+		} else if (errno == ENOTDIR || errno == ELOOP) {
+			result.status = core::Status::failure(core::ErrorCode::PathRejected,
+												  "default spool path parent is invalid");
+			return result;
+		} else {
+			result.status = core::Status::failure(core::ErrorCode::IoError,
+												  "failed to inspect default spool path");
+			return result;
+		}
+	}
+
+	result.path = base_path / "observe" / "spool" / destination_hash;
 	result.status = core::Status::success();
 	return result;
 }
@@ -1106,13 +1149,24 @@ void SpoolStore::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
 	const std::size_t cap = effective_quarantine_cap();
 	const std::filesystem::path qdir = quarantine_directory();
 
-	DIR *dir = ::opendir(qdir.c_str());
+	const int qdir_fd = ::open(qdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (qdir_fd < 0) {
+		return;
+	}
+	const int scan_fd = ::dup(qdir_fd);
+	if (scan_fd < 0) {
+		::close(qdir_fd);
+		return;
+	}
+	DIR *dir = ::fdopendir(scan_fd);
 	if (dir == nullptr) {
+		::close(scan_fd);
+		::close(qdir_fd);
 		return;
 	}
 
 	struct QuarantineFile {
-		std::filesystem::path path;
+		std::string name;
 		std::size_t size = 0U;
 		time_t mtime = 0;
 	};
@@ -1120,26 +1174,26 @@ void SpoolStore::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
 	std::size_t total_size = 0U;
 
 	while (struct dirent *ent = ::readdir(dir)) {
-		const std::string_view name(ent->d_name);
+		const std::string name(ent->d_name);
 		if (name == "." || name == "..") {
 			continue;
 		}
-		const std::filesystem::path full = qdir / std::string(name);
 		struct stat st {};
-		if (::lstat(full.c_str(), &st) != 0) {
+		if (::fstatat(qdir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
 			continue;
 		}
 		if (!S_ISREG(st.st_mode)) {
-			::unlink(full.c_str());
+			(void)::unlinkat(qdir_fd, name.c_str(), 0);
 			continue;
 		}
 		const auto sz = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0U;
 		total_size += sz;
-		files.push_back(QuarantineFile{.path = full, .size = sz, .mtime = st.st_mtime});
+		files.push_back(QuarantineFile{.name = name, .size = sz, .mtime = st.st_mtime});
 	}
 	::closedir(dir);
 
 	if (total_size + incoming_bytes <= cap) {
+		::close(qdir_fd);
 		return;
 	}
 
@@ -1147,16 +1201,17 @@ void SpoolStore::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
 		if (a.mtime != b.mtime) {
 			return a.mtime < b.mtime;
 		}
-		return a.path < b.path;
+		return a.name < b.name;
 	});
 
 	for (const QuarantineFile &file : files) {
 		if (total_size + incoming_bytes <= cap) {
 			break;
 		}
-		::unlink(file.path.c_str());
+		(void)::unlinkat(qdir_fd, file.name.c_str(), 0);
 		total_size = total_size >= file.size ? total_size - file.size : 0U;
 	}
+	::close(qdir_fd);
 }
 
 void SpoolStore::quarantine_regular_file_locked(const std::filesystem::path &source_path,
@@ -1169,13 +1224,30 @@ void SpoolStore::quarantine_regular_file_locked(const std::filesystem::path &sou
 	}
 
 	const std::filesystem::path qdir = quarantine_directory();
-	std::error_code ec;
-	std::filesystem::create_directories(qdir, ec);
-	if (ec) {
+	struct stat qstat {};
+	if (::lstat(qdir.c_str(), &qstat) == 0) {
+		if (S_ISLNK(qstat.st_mode) || !S_ISDIR(qstat.st_mode)) {
+			// Refuse to follow a symlinked or non-directory quarantine path; remove corrupt entry
+			// locally without touching any external target.
+			::unlink(source_path.c_str());
+			return;
+		}
+	} else if (errno == ENOENT) {
+		if (::mkdir(qdir.c_str(), 0700) != 0 && errno != EEXIST) {
+			::unlink(source_path.c_str());
+			return;
+		}
+	} else {
 		::unlink(source_path.c_str());
 		return;
 	}
-	::chmod(qdir.c_str(), 0700);
+
+	const int qdir_fd = ::open(qdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (qdir_fd < 0) {
+		::unlink(source_path.c_str());
+		return;
+	}
+	(void)::fchmod(qdir_fd, 0700);
 
 	enforce_quarantine_cap_locked(file_size);
 
@@ -1186,12 +1258,14 @@ void SpoolStore::quarantine_regular_file_locked(const std::filesystem::path &sou
 	} else {
 		suffix = std::to_string(file_size);
 	}
-	const std::filesystem::path dest = qdir / ("q-" + suffix + ".bad");
-	if (::rename(source_path.c_str(), dest.c_str()) != 0) {
+	const std::string dest_name = "q-" + suffix + ".bad";
+	if (::renameat(AT_FDCWD, source_path.c_str(), qdir_fd, dest_name.c_str()) != 0) {
+		::close(qdir_fd);
 		::unlink(source_path.c_str());
 		return;
 	}
-	(void)sync_directory(qdir);
+	(void)sync_descriptor(qdir_fd);
+	::close(qdir_fd);
 	(void)sync_directory(config_.directory);
 }
 
@@ -1231,6 +1305,22 @@ SpoolReconcileResult SpoolStore::reconcile() {
 										 ? core::ErrorCode::PathRejected
 										 : core::ErrorCode::IoError;
 		result.status = core::Status::failure(code, "failed to open spool directory");
+		return result;
+	}
+
+	struct stat quarantine_stat {};
+	if (::fstatat(dir_fd, "quarantine", &quarantine_stat, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (S_ISLNK(quarantine_stat.st_mode) || !S_ISDIR(quarantine_stat.st_mode)) {
+			::close(dir_fd);
+			result.status = core::Status::failure(
+				core::ErrorCode::PathRejected,
+				"spool quarantine entry must be a regular directory, not a symlink");
+			return result;
+		}
+	} else if (errno != ENOENT) {
+		::close(dir_fd);
+		result.status = core::Status::failure(core::ErrorCode::IoError,
+											  "failed to inspect spool quarantine directory");
 		return result;
 	}
 	DIR *dir = ::fdopendir(dir_fd);

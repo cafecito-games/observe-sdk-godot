@@ -263,6 +263,57 @@ TEST_CASE(
 	REQUIRE(sibling_result.status.ok());
 	CHECK(sibling_result.quarantined_count == 1U);
 	CHECK(std::filesystem::exists(sibling_b / "keep.txt"));
+
+	// 7. Default spool derivation rejects symlinked intermediate parent directories under user
+	// data.
+	const std::filesystem::path fake_user_data = sandbox.path / "user_data";
+	const std::filesystem::path external_shared = sandbox.path / "external_shared";
+	std::filesystem::create_directories(fake_user_data / "observe");
+	std::filesystem::create_directories(external_shared);
+	std::filesystem::create_symlink(external_shared, fake_user_data / "observe" / "spool");
+	const SpoolDirectoryResult symlink_parent_result =
+		derive_default_spool_directory(fake_user_data, "https://observe.example.com", "project-1");
+	CHECK(!symlink_parent_result.ok());
+	CHECK(symlink_parent_result.status.code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::is_empty(external_shared));
+
+	// 8. Quarantine directory symlink inside destination A is rejected on reconcile AND cannot
+	//    delete destination B's committed telemetry if swapped in before quarantine_entry().
+	const std::filesystem::path dest_a = sandbox.path / "dest_a";
+	const std::filesystem::path dest_b = sandbox.path / "dest_b";
+	std::filesystem::create_directories(dest_a);
+	std::filesystem::create_directories(dest_b);
+	const std::filesystem::path dest_b_envelope =
+		dest_b / format_spool_filename(PriorityClass::Error, 1U, "keep_dest_b");
+	{
+		std::ofstream b_file(dest_b_envelope, std::ios::binary);
+		b_file << std::string(1024U, 'B');
+	}
+	std::filesystem::create_symlink(dest_b, dest_a / "quarantine");
+	SpoolStore dest_a_reconcile_spool(SpoolConfig{
+		.directory = dest_a,
+		.max_spool_bytes = 4096U,
+		.max_quarantine_bytes = 1024U,
+	});
+	const SpoolReconcileResult dest_a_reconcile = dest_a_reconcile_spool.reconcile();
+	CHECK(!dest_a_reconcile.status.ok());
+	CHECK(dest_a_reconcile.status.code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::exists(dest_b_envelope));
+
+	// Even if a symlink appears after reconciliation before quarantine_entry() runs, it must
+	// never follow the symlink or unlink files in destination B.
+	std::filesystem::remove(dest_a / "quarantine");
+	REQUIRE(dest_a_reconcile_spool.reconcile().status.ok());
+	const std::string corrupt_a_name =
+		format_spool_filename(PriorityClass::Error, 2U, "corrupt_dest_a");
+	{
+		std::ofstream a_file(dest_a / corrupt_a_name, std::ios::binary);
+		a_file << "corrupt-after-reconcile";
+	}
+	std::filesystem::create_symlink(dest_b, dest_a / "quarantine");
+	REQUIRE(dest_a_reconcile_spool.quarantine_entry(corrupt_a_name).ok());
+	CHECK(!std::filesystem::exists(dest_a / corrupt_a_name));
+	CHECK(std::filesystem::exists(dest_b_envelope));
 }
 
 TEST_CASE(
