@@ -213,6 +213,18 @@ cleanup() {
         wait "${SERVER_PID}" >/dev/null 2>&1 || true
     fi
     if [[ "${exit_code}" -ne 0 ]]; then
+        echo "--- host uname ---" >&2
+        uname -srm >&2 || true
+        for summary in "${TMP_DIR}"/obsraw_*.summary.txt; do
+            if [[ -f "${summary}" ]]; then
+                echo "--- $(basename "${summary}") ---" >&2
+                cat "${summary}" >&2 || true
+            fi
+        done
+        if [[ -f "${TMP_DIR}/symbolication_diagnostics.txt" ]]; then
+            echo "--- symbolication diagnostics ---" >&2
+            cat "${TMP_DIR}/symbolication_diagnostics.txt" >&2 || true
+        fi
         for log in "${TMP_DIR}"/godot_*.log; do
             if [[ -f "${log}" ]]; then
                 echo "--- $(basename "${log}") ---" >&2
@@ -246,6 +258,78 @@ SERVER_LOG="${TMP_DIR}/observe-server.log"
 PROXY_LOG="${TMP_DIR}/proxy.log"
 PROXY_MODE_FILE="${TMP_DIR}/proxy_mode.txt"
 PROXY_STATS_FILE="${TMP_DIR}/proxy_stats.jsonl"
+SYMBOLICATION_DIAG_FILE="${TMP_DIR}/symbolication_diagnostics.txt"
+
+save_obsraw_summary() {
+    local label="$1"
+    local raw_file="$2"
+    local out_file="${TMP_DIR}/obsraw_${label}.summary.txt"
+
+    python3 - "${label}" "${raw_file}" "${out_file}" <<'PY'
+import pathlib
+import struct
+import sys
+
+label, raw_path, out_path = sys.argv[1:4]
+data = pathlib.Path(raw_path).read_bytes()
+
+HEADER_FMT = "<IIIIiiqQQQ"
+REGS_FMT = "<QQQ"
+REGS_OFFSET = 56
+FRAME_COUNT_OFFSET = 2136
+FRAMES_OFFSET = 2144
+MAX_FRAMES = 64
+IMAGE_COUNT_OFFSET = 2656
+
+lines = [f"label={label} file={pathlib.Path(raw_path).name} size={len(data)}"]
+if len(data) < IMAGE_COUNT_OFFSET + 4:
+    lines.append(f"error=truncated_obsraw (expected at least {IMAGE_COUNT_OFFSET + 4} bytes)")
+else:
+    (
+        magic,
+        version,
+        stage,
+        flags,
+        signal_number,
+        signal_code,
+        _ts_ns,
+        fault_addr,
+        pid,
+        tid,
+    ) = struct.unpack_from(HEADER_FMT, data, 0)
+    reg_ip, reg_sp, reg_fp = struct.unpack_from(REGS_FMT, data, REGS_OFFSET)
+    (frame_count,) = struct.unpack_from("<I", data, FRAME_COUNT_OFFSET)
+    (image_count,) = struct.unpack_from("<I", data, IMAGE_COUNT_OFFSET)
+    clamped_count = min(frame_count, MAX_FRAMES)
+    frames = (
+        list(struct.unpack_from(f"<{clamped_count}Q", data, FRAMES_OFFSET))
+        if clamped_count
+        else []
+    )
+
+    flag_names = []
+    if flags & (1 << 0):
+        flag_names.append("libunwind")
+    if flags & (1 << 1):
+        flag_names.append("frame_pointer")
+    flags_desc = ",".join(flag_names) if flag_names else "none"
+
+    lines.append(
+        f"magic=0x{magic:08x} version={version} stage={stage} "
+        f"flags=0x{flags:x}({flags_desc}) signal_number={signal_number} "
+        f"signal_code={signal_code} fault_address=0x{fault_addr:x} pid={pid} tid={tid}"
+    )
+    lines.append(
+        f"frame_count={frame_count} image_count={image_count} "
+        f"registers.ip=0x{reg_ip:x} registers.sp=0x{reg_sp:x} registers.fp=0x{reg_fp:x}"
+    )
+    display_frames = frames[:24]
+    hex_frames = " ".join(f"[{idx}]=0x{addr:x}" for idx, addr in enumerate(display_frames))
+    lines.append(f"frames({len(display_frames)}/{frame_count}): {hex_frames}")
+
+pathlib.Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+}
 
 mkdir -p \
     "${DATA_DIR}" \
@@ -835,6 +919,7 @@ if [[ -z "${TRACKED_RAW_FILE}" || ! -s "${TRACKED_RAW_FILE}" ]]; then
 fi
 TRACKED_RAW_NAME="$(basename "${TRACKED_RAW_FILE}")"
 TRACKED_RAW_SHA256="$(sha256sum "${TRACKED_RAW_FILE}" | awk '{print $1}')"
+save_obsraw_summary "scenario_a_tracked" "${TRACKED_RAW_FILE}"
 echo "[scenario-a] captured raw crash artifact ${TRACKED_RAW_NAME} sha256=${TRACKED_RAW_SHA256}"
 
 echo "[scenario-a] launch 2: offline relaunch (endpoint unreachable) preserves raw artifact, ledger, and spool"
@@ -929,6 +1014,7 @@ if [[ -z "${NOSESSION_RAW_FILE}" || ! -s "${NOSESSION_RAW_FILE}" ]]; then
 fi
 NOSESSION_RAW_NAME="$(basename "${NOSESSION_RAW_FILE}")"
 NOSESSION_RAW_SHA256="$(sha256sum "${NOSESSION_RAW_FILE}" | awk '{print $1}')"
+save_obsraw_summary "scenario_b_nosession" "${NOSESSION_RAW_FILE}"
 
 echo "[scenario-b] launch 2: healthy relaunch recovers crash without inventing any session"
 run_godot_phase "nosession_online" "recover" "${SPOOL_NOSESSION}" "godot-crash-nosession@1.0.0" "0" "8000" "2000"
@@ -969,9 +1055,11 @@ python3 - \
     "${TRACKED_RAW_SHA256}" \
     "${NOSESSION_EVENT_ID}" \
     "${NOSESSION_RAW_NAME}" \
-    "${NOSESSION_RAW_SHA256}" <<'PY'
+    "${NOSESSION_RAW_SHA256}" \
+    "${SYMBOLICATION_DIAG_FILE}" <<'PY'
 import hashlib
 import json
+import pathlib
 import sys
 import time
 import urllib.request
@@ -989,10 +1077,29 @@ import urllib.request
     nosession_event_id,
     nosession_raw_name,
     nosession_raw_sha256,
-) = sys.argv[1:13]
+    symbolication_diag_file,
+) = sys.argv[1:14]
 expected_physics_line = int(expected_physics_line)
 expected_outer_line = int(expected_outer_line)
 base_url = f"http://127.0.0.1:{query_port}"
+diag_path = pathlib.Path(symbolication_diag_file)
+
+
+def append_symbolication_diag(label: str, event_id: str, event_resp) -> None:
+    if not isinstance(event_resp, dict):
+        line = f"label={label} event_id={event_id} symbolication_status=<unavailable>"
+    else:
+        status = event_resp.get("symbolication_status", "<missing>")
+        release = event_resp.get("release", "")
+        resolved_exceptions = event_resp.get("resolved_exceptions") or []
+        frames = resolved_exceptions[0].get("frames") or [] if resolved_exceptions else []
+        resolved_count = sum(1 for f in frames if f.get("resolved") is True)
+        line = (
+            f"label={label} event_id={event_id} release={release} "
+            f"symbolication_status={status} resolved_frames={resolved_count}/{len(frames)}"
+        )
+    with diag_path.open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
 
 
 def fetch(path: str):
@@ -1010,7 +1117,7 @@ def fetch_json(path: str):
     return json.loads(body.decode("utf-8"))
 
 
-def wait_symbolicated_event(event_id: str) -> dict:
+def wait_symbolicated_event(label: str, event_id: str) -> dict:
     deadline = time.time() + 15.0
     last = None
     while time.time() < deadline:
@@ -1018,10 +1125,12 @@ def wait_symbolicated_event(event_id: str) -> dict:
             ev = fetch_json(f"/v1/events/{event_id}?project={project_slug}")
             last = ev
             if ev.get("symbolication_status") in ("symbolicated", "partial"):
+                append_symbolication_diag(label, event_id, ev)
                 return ev
         except Exception:
             pass
         time.sleep(0.25)
+    append_symbolication_diag(label, event_id, last)
     raise AssertionError(f"event {event_id} did not reach symbolicated status: {last}")
 
 
@@ -1072,14 +1181,14 @@ matching_difs = [
 assert matching_difs, f"fixture debug_id {fixture_debug_id} not found in {difs}"
 
 # 2. Verify Scenario A (tracked session, offline + lost-ack + online + post-ack).
-tracked_event = wait_symbolicated_event(tracked_event_id)
+tracked_event = wait_symbolicated_event("scenario_a_tracked", tracked_event_id)
 assert tracked_event["event_id"] == tracked_event_id, tracked_event
 assert tracked_event["release"] == "godot-crash-e2e@1.0.0", tracked_event
 assert_symbolicated_frames(tracked_event)
 assert_attachment(tracked_event_id, tracked_raw_name, tracked_raw_sha256)
 
 # 3. Verify Scenario B (no active session -> symbolicated crash + 0 sessions).
-nosession_event = wait_symbolicated_event(nosession_event_id)
+nosession_event = wait_symbolicated_event("scenario_b_nosession", nosession_event_id)
 assert nosession_event["event_id"] == nosession_event_id, nosession_event
 assert nosession_event["release"] == "godot-crash-nosession@1.0.0", nosession_event
 assert_symbolicated_frames(nosession_event)

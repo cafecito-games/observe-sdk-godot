@@ -275,4 +275,10 @@ cleanup_linux_crash_artifact_file(const std::filesystem::path &crash_directory,
 /// chain for subprocess crash-recovery verification. Excluded from public Godot bindings and docs.
 [[noreturn]] void trigger_test_segfault_for_testing();
 
+/// Test-only toggle that skips the primary `unw_init_local2(raw_ucontext)` pass inside the Linux
+/// fatal signal handler so unit tests can deterministically exercise the `unw_getcontext` +
+/// signal-trampoline fallback path. Production callers must never enable this. Excluded from
+/// public Godot bindings and docs.
+void set_skip_primary_ucontext_unwind_for_testing(bool skip) noexcept;
+
 } // namespace observe::platform

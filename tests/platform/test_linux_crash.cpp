@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -21,7 +22,10 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
+#include <link.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -154,6 +158,17 @@ void write_bytes_file(const std::filesystem::path &file_path, std::span<const ui
 #endif
 #endif
 
+static_assert(std::is_standard_layout_v<LinuxCrashRawArtifact>,
+			  "LinuxCrashRawArtifact must remain standard-layout for diagnostic readers");
+static_assert(offsetof(LinuxCrashRawArtifact, registers) == 56U,
+			  "LinuxCrashRawArtifact::registers offset changed");
+static_assert(offsetof(LinuxCrashRawArtifact, frame_count) == 2136U,
+			  "LinuxCrashRawArtifact::frame_count offset changed");
+static_assert(offsetof(LinuxCrashRawArtifact, frames) == 2144U,
+			  "LinuxCrashRawArtifact::frames offset changed");
+static_assert(offsetof(LinuxCrashRawArtifact, image_count) == 2656U,
+			  "LinuxCrashRawArtifact::image_count offset changed");
+
 #if defined(OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS)
 char g_chain_marker_path[256] = {};
 
@@ -167,6 +182,126 @@ void test_previous_segv_handler(int) {
 	}
 	::_exit(77);
 }
+
+#if defined(OBSERVE_HAS_LIBUNWIND)
+struct ElfFunctionSymbol {
+	uint64_t start = 0U;
+	uint64_t end = 0U;
+	std::string name;
+};
+
+int capture_main_load_bias_callback(struct dl_phdr_info *info, std::size_t, void *data) {
+	if (info != nullptr && info->dlpi_name != nullptr && info->dlpi_name[0] == '\0') {
+		*static_cast<uint64_t *>(data) = static_cast<uint64_t>(info->dlpi_addr);
+		return 1;
+	}
+	return 0;
+}
+
+std::vector<ElfFunctionSymbol> load_self_elf_function_symbols() {
+	std::vector<ElfFunctionSymbol> symbols;
+	std::ifstream input("/proc/self/exe", std::ios::binary | std::ios::ate);
+	if (!input.is_open()) {
+		return symbols;
+	}
+	const std::streamoff size_off = input.tellg();
+	if (size_off <= static_cast<std::streamoff>(sizeof(Elf64_Ehdr))) {
+		return symbols;
+	}
+	std::vector<uint8_t> bytes(static_cast<std::size_t>(size_off));
+	input.seekg(0, std::ios::beg);
+	if (!input.read(reinterpret_cast<char *>(bytes.data()), size_off)) {
+		return symbols;
+	}
+
+	Elf64_Ehdr ehdr = {};
+	std::memcpy(&ehdr, bytes.data(), sizeof(ehdr));
+	if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 || ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+		ehdr.e_shoff == 0U || ehdr.e_shnum == 0U || ehdr.e_shentsize < sizeof(Elf64_Shdr)) {
+		return symbols;
+	}
+
+	const uint64_t sh_table_bytes =
+		static_cast<uint64_t>(ehdr.e_shnum) * static_cast<uint64_t>(ehdr.e_shentsize);
+	if (ehdr.e_shoff > bytes.size() || sh_table_bytes > bytes.size() - ehdr.e_shoff) {
+		return symbols;
+	}
+
+	auto read_shdr = [&](uint16_t index) {
+		Elf64_Shdr shdr = {};
+		const std::size_t offset = static_cast<std::size_t>(ehdr.e_shoff) +
+								   static_cast<std::size_t>(index) * ehdr.e_shentsize;
+		std::memcpy(&shdr, bytes.data() + offset, sizeof(shdr));
+		return shdr;
+	};
+
+	uint64_t load_bias = 0U;
+	::dl_iterate_phdr(capture_main_load_bias_callback, &load_bias);
+
+	for (uint16_t index = 0U; index < ehdr.e_shnum; ++index) {
+		const Elf64_Shdr sym_shdr = read_shdr(index);
+		if (sym_shdr.sh_type != SHT_SYMTAB || sym_shdr.sh_entsize < sizeof(Elf64_Sym) ||
+			sym_shdr.sh_link >= ehdr.e_shnum) {
+			continue;
+		}
+		if (sym_shdr.sh_offset > bytes.size() ||
+			sym_shdr.sh_size > bytes.size() - sym_shdr.sh_offset) {
+			continue;
+		}
+		const Elf64_Shdr str_shdr = read_shdr(static_cast<uint16_t>(sym_shdr.sh_link));
+		if (str_shdr.sh_offset > bytes.size() ||
+			str_shdr.sh_size > bytes.size() - str_shdr.sh_offset) {
+			continue;
+		}
+		const char *strtab = reinterpret_cast<const char *>(bytes.data() + str_shdr.sh_offset);
+		const std::size_t strtab_size = static_cast<std::size_t>(str_shdr.sh_size);
+		const std::size_t sym_count =
+			static_cast<std::size_t>(sym_shdr.sh_size / sym_shdr.sh_entsize);
+		for (std::size_t sym_index = 0U; sym_index < sym_count; ++sym_index) {
+			Elf64_Sym sym = {};
+			const std::size_t sym_offset =
+				static_cast<std::size_t>(sym_shdr.sh_offset) + sym_index * sym_shdr.sh_entsize;
+			std::memcpy(&sym, bytes.data() + sym_offset, sizeof(sym));
+			if (ELF64_ST_TYPE(sym.st_info) != STT_FUNC || sym.st_size == 0U ||
+				sym.st_name >= strtab_size) {
+				continue;
+			}
+			const char *raw_name = strtab + sym.st_name;
+			const void *nul_pos = std::memchr(raw_name, '\0', strtab_size - sym.st_name);
+			if (nul_pos == nullptr) {
+				continue;
+			}
+			ElfFunctionSymbol entry = {};
+			entry.start = load_bias + static_cast<uint64_t>(sym.st_value);
+			entry.end = entry.start + static_cast<uint64_t>(sym.st_size);
+			entry.name.assign(
+				raw_name, static_cast<std::size_t>(static_cast<const char *>(nul_pos) - raw_name));
+			symbols.push_back(std::move(entry));
+		}
+	}
+	return symbols;
+}
+
+std::string resolve_test_frame_symbol(uint64_t frame_address, bool is_leaf_frame,
+									  const std::vector<ElfFunctionSymbol> &self_symbols) {
+	if (frame_address == 0U) {
+		return {};
+	}
+	const uint64_t lookup_address = is_leaf_frame ? frame_address : (frame_address - 1U);
+	for (const ElfFunctionSymbol &sym : self_symbols) {
+		if (lookup_address >= sym.start && lookup_address < sym.end) {
+			return sym.name;
+		}
+	}
+	Dl_info info = {};
+	if (::dladdr(reinterpret_cast<const void *>(static_cast<uintptr_t>(lookup_address)), &info) !=
+			0 &&
+		info.dli_sname != nullptr) {
+		return std::string(info.dli_sname);
+	}
+	return {};
+}
+#endif // defined(OBSERVE_HAS_LIBUNWIND)
 #endif
 
 } // namespace
@@ -741,6 +876,98 @@ TEST_CASE("Linux crash handler chains cleanly to a previously installed SIGSEGV 
 	CHECK(recovered[0].signal_or_exception_type == "SIGSEGV");
 	CHECK(recovered[0].frozen_metadata.common.release == "chain-test");
 }
+
+#if defined(OBSERVE_HAS_LIBUNWIND)
+TEST_CASE(
+	"Linux libunwind handler-context fallback skips signal trampoline and recovers call chain") {
+	TempDirGuard dir("segv-handler-context-fallback");
+
+	const std::vector<ElfFunctionSymbol> self_symbols = load_self_elf_function_symbols();
+	REQUIRE_FALSE(self_symbols.empty());
+
+	std::fflush(nullptr);
+	const pid_t child_pid = ::fork();
+	REQUIRE(child_pid >= 0);
+
+	if (child_pid == 0) {
+		std::signal(SIGSEGV, SIG_DFL);
+		set_skip_primary_ucontext_unwind_for_testing(true);
+
+		LinuxCrashHandlerConfig config{};
+		config.crash_directory = dir.path;
+		config.running_in_editor = false;
+		config.crash_capture_in_editor = false;
+		config.allow_when_debugger_attached = true;
+		config.frozen_metadata.common.service = "observe-linux-fallback-test";
+		config.frozen_metadata.common.environment = "ci";
+		config.frozen_metadata.common.release = "0.1.0-handler-fallback";
+
+		if (!install_linux_crash_handler(config).ok()) {
+			::_exit(93);
+		}
+		trigger_test_segfault_for_testing();
+	}
+
+	int wait_status = 0;
+	REQUIRE(::waitpid(child_pid, &wait_status, 0) == child_pid);
+	REQUIRE(WIFSIGNALED(wait_status));
+	CHECK(WTERMSIG(wait_status) == SIGSEGV);
+
+	const std::vector<CrashArtifactRecord> recovered =
+		discover_and_parse_linux_crash_artifacts(dir.path);
+	REQUIRE(recovered.size() == 1U);
+	REQUIRE(recovered[0].raw_attachment_bytes.size() == sizeof(LinuxCrashRawArtifact));
+
+	LinuxCrashRawArtifact raw_copy = {};
+	std::memcpy(static_cast<void *>(&raw_copy), recovered[0].raw_attachment_bytes.data(),
+				sizeof(raw_copy));
+
+	CHECK(raw_copy.stage == kLinuxCrashStageUnwound);
+	CHECK((raw_copy.flags & kLinuxCrashFlagUnwoundLibunwind) != 0U);
+	CHECK((raw_copy.flags & kLinuxCrashFlagUnwoundFramePointer) == 0U);
+	REQUIRE(raw_copy.frame_count >= 3U);
+	CHECK(raw_copy.frames[0] == raw_copy.registers.instruction_pointer);
+	CHECK(raw_copy.frames[1] != raw_copy.frames[0]);
+
+	bool found_inner = false;
+	bool found_middle = false;
+	bool found_outer = false;
+	for (uint32_t index = 0U; index < raw_copy.frame_count; ++index) {
+		const uint64_t frame_ip = raw_copy.frames[index];
+		const std::string sym_name = resolve_test_frame_symbol(frame_ip, index == 0U, self_symbols);
+
+		if (sym_name.find("observe_linux_crash_test_frame_inner") != std::string::npos) {
+			found_inner = true;
+			CHECK(index == 0U);
+		}
+		if (sym_name.find("observe_linux_crash_test_frame_middle") != std::string::npos) {
+			found_middle = true;
+			CHECK(index == 1U);
+		}
+		if (sym_name.find("observe_linux_crash_test_frame_outer") != std::string::npos) {
+			found_outer = true;
+			CHECK(index == 2U);
+		}
+
+		// Neither crash_signal_handler nor libc/vDSO signal trampolines may leak into frames[].
+		CHECK(sym_name.find("crash_signal_handler") == std::string::npos);
+		CHECK(sym_name.find("restore_rt") == std::string::npos);
+		CHECK(sym_name.find("sigreturn") == std::string::npos);
+
+		for (uint32_t img_index = 0U; img_index < raw_copy.image_count; ++img_index) {
+			const LinuxCrashElfImageRaw &img = raw_copy.images[img_index];
+			if (frame_ip >= img.image_address && (frame_ip - img.image_address) < img.image_size) {
+				const std::string img_path(img.path, strnlen(img.path, sizeof(img.path)));
+				CHECK(img_path.find("vdso") == std::string::npos);
+			}
+		}
+	}
+
+	CHECK(found_inner);
+	CHECK(found_middle);
+	CHECK(found_outer);
+}
+#endif // defined(OBSERVE_HAS_LIBUNWIND)
 
 #endif // defined(OBSERVE_RUN_LINUX_SIGNAL_SUBPROCESS_TESTS)
 #endif // defined(__linux__)
