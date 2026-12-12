@@ -1255,12 +1255,12 @@ parse_linux_crash_artifact_bytes(std::span<const uint8_t> raw_bytes,
 	return {core::Status::success(), std::move(record)};
 }
 
+namespace {
+
 // A minimal-stage artifact is the snapshot the handler persists before unwinding, so a process
 // that is still alive may be about to rewrite it with the full stack. Adopting it inside that
 // window permanently stages a single-frame stack, and the crashing process can discover its own
 // artifact this way while its startup recovery worker is still scanning.
-namespace {
-
 [[nodiscard]] bool recording_process_is_alive(uint64_t process_id) noexcept {
 	if (process_id == 0U || process_id > static_cast<uint64_t>(std::numeric_limits<pid_t>::max())) {
 		return false;
@@ -1401,8 +1401,8 @@ discover_linux_crash_artifacts_bounded(const std::filesystem::path &crash_direct
 			continue;
 		}
 
-		// Read the two header fields directly: the artifact is far too large to copy onto the
-		// stack, and parsing already validated that the buffer covers the fixed header.
+		// Parsing above succeeded, which requires `bytes.size() == sizeof(LinuxCrashRawArtifact)`,
+		// so these two header reads are in bounds without copying the whole record again.
 		uint32_t capture_stage = 0U;
 		uint64_t recording_process_id = 0U;
 		std::memcpy(&capture_stage, bytes.data() + offsetof(LinuxCrashRawArtifact, stage),

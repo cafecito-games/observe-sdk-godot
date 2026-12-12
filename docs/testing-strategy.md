@@ -134,6 +134,11 @@ the delivery failure instead and cannot stand in for recovery completion: await
 a fixed millisecond flush budget is a race, and it fails on loaded or sanitizer-instrumented CI
 runners long before it fails on a developer machine.
 
+Where a test deliberately puts teardown and recovery in contention, both resolutions are correct:
+discovery is either cancelled with the evidence preserved, or completes and stages the artifact.
+Assert only the invariant that holds either way - nothing is acknowledged and no raw artifact is
+deleted - rather than pinning one resolution.
+
 ## 5. Concurrency and race testing
 
 Stress concurrent producers, scope mutations, span activation, queue pressure, backgrounding,
