@@ -163,6 +163,16 @@ public:
 	/// Overrides the bounded capacity of the main-thread signal queue (for C++ unit tests only).
 	void set_max_pending_main_thread_events_for_testing(std::size_t max_events);
 
+	/// Waits up to `timeout_ms` for off-game-thread startup crash recovery to finish staging and
+	/// enqueueing discovered artifacts, returning true when it is complete or was never active
+	/// (for C++ unit tests only).
+	///
+	/// `flush()` already waits on the same signal, but its result also depends on delivery
+	/// succeeding. A test that exercises an offline or failing transport must await this directly
+	/// before asserting staged recovery state, because `shutdown()` deliberately cancels startup
+	/// discovery that is still in progress.
+	[[nodiscard]] bool wait_for_startup_recovery_for_testing(uint32_t timeout_ms);
+
 	/// Overrides platform crash/recovery hooks (for C++ unit and fault-injection tests).
 	void set_crash_platform_hooks(CrashPlatformHooks hooks);
 

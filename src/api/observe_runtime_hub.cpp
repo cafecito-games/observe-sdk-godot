@@ -356,6 +356,13 @@ void ObserveRuntimeHub::set_max_pending_main_thread_events_for_testing(std::size
 	dispatcher_.set_max_pending_events(max_events);
 }
 
+bool ObserveRuntimeHub::wait_for_startup_recovery_for_testing(uint32_t timeout_ms) {
+	if (!crash_coordinator_) {
+		return true;
+	}
+	return crash_coordinator_->wait_for_startup_recovery(timeout_ms);
+}
+
 void ObserveRuntimeHub::set_crash_platform_hooks(CrashPlatformHooks hooks) {
 	if (crash_coordinator_) {
 		crash_coordinator_->set_platform_hooks(std::move(hooks));

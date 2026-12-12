@@ -15,9 +15,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -418,6 +420,9 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
 		hub.set_crash_platform_hooks(make_hooks());
 		REQUIRE(hub.initialize(cfg).ok());
+		// Offline delivery always fails, so the flush result cannot stand in for startup recovery
+		// completion. Await it explicitly before shutdown, which cancels discovery still in flight.
+		REQUIRE(hub.wait_for_startup_recovery_for_testing(10000U));
 		(void)hub.flush(400U);
 		REQUIRE(hub.shutdown(2000U).ok());
 
@@ -494,6 +499,141 @@ TEST_CASE("CrashRecoveryCoordinator handles offline relaunch, spool reconciliati
 		REQUIRE(hub.shutdown(2000U).ok());
 
 		CHECK(http->snapshot_requests().empty());
+	}
+}
+
+TEST_CASE("Startup recovery staging completes under slow discovery when awaited rather than "
+		  "raced against a fixed flush budget") {
+	TempDirGuard tmp("slow-discovery");
+	const std::filesystem::path spool_dir = tmp.path / "spool";
+	ObserveConfig cfg = make_config(spool_dir);
+	const std::string project_id_hash = compute_project_identity(cfg.endpoint, cfg.project_id);
+	const std::string tracked_session_id = "aaaaaaaa-1111-4222-8333-cccccccccccc";
+
+	// Discovery slower than any short flush budget, reproducing a loaded or sanitizer-instrumented
+	// CI runner where the startup recovery worker has not finished when shutdown is requested.
+	constexpr auto kDiscoveryDelay = std::chrono::milliseconds(300);
+	constexpr uint32_t kTooShortFlushMs = 50U;
+	constexpr uint32_t kRecoveryWaitMs = 10000U;
+
+	CrashPlatformHooks hooks{};
+	hooks.install_handler = [](const CrashPlatformInstallRequest &) { return Status::success(); };
+	hooks.uninstall_handler = []() { return Status::success(); };
+	hooks.discover_artifacts = [&](const std::filesystem::path &, const std::filesystem::path &) {
+		std::this_thread::sleep_for(kDiscoveryDelay);
+		PlatformArtifactDiscoveryResult res{};
+		res.artifacts.push_back(DiscoveredPlatformArtifact{
+			.artifact = make_crash_artifact("slow-disc-1", project_id_hash, tracked_session_id),
+			.source_token = "slow-disc-1.obsraw",
+		});
+		return res;
+	};
+
+	auto http = std::make_shared<ScriptedHttpAdapter>();
+	http->mode.store(0, std::memory_order_release);
+
+	ObserveRuntimeHub hub;
+	hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+	hub.set_crash_platform_hooks(hooks);
+	REQUIRE(hub.initialize(cfg).ok());
+
+	// A flush shorter than discovery cannot report completion, and its failure is the only signal
+	// that staging is still in flight. Offline delivery makes the result unusable for that purpose.
+	const Status early_flush = hub.flush(kTooShortFlushMs);
+	CHECK_FALSE(early_flush.ok());
+
+	// Awaiting the startup recovery signal itself is what makes staging deterministic.
+	REQUIRE(hub.wait_for_startup_recovery_for_testing(kRecoveryWaitMs));
+	REQUIRE(hub.shutdown(2000U).ok());
+
+	CHECK(count_env_files(spool_dir) == 1U);
+
+	RecoveryLedger verify_ledger(spool_dir / "recovery");
+	REQUIRE(verify_ledger.initialize().status.ok());
+	const auto entry = verify_ledger.find_entry("slow-disc-1");
+	REQUIRE(entry.has_value());
+	CHECK(entry->state == RecoveryLedgerState::Accepted);
+	CHECK(entry->crashed_session_emitted);
+	REQUIRE(entry->active_intent.has_value());
+	CHECK(entry->active_intent->spool_committed);
+}
+
+TEST_CASE("Shutdown during startup discovery preserves crash evidence however the race resolves") {
+	TempDirGuard tmp("slow-discovery-cancel");
+	const std::filesystem::path spool_dir = tmp.path / "spool";
+	ObserveConfig cfg = make_config(spool_dir);
+	const std::string project_id_hash = compute_project_identity(cfg.endpoint, cfg.project_id);
+
+	// A handshake puts shutdown and the discovery worker in contention deterministically: the hook
+	// reports that it is inside discovery and the test starts shutdown only after seeing that.
+	//
+	// Which side wins from there is legitimately scheduler-dependent, and both resolutions are
+	// correct: either discovery is cancelled and nothing is staged, or it completes and the
+	// artifact is staged for the offline spool. What must hold either way is at-least-once -
+	// nothing is acknowledged and the raw artifact is never deleted - so that is what is asserted.
+	// Pinning one resolution here would reintroduce exactly the flake this suite is fixing.
+	std::mutex handshake_mutex;
+	std::condition_variable handshake_cv;
+	bool entered_discovery = false;
+	bool shutdown_started = false;
+	std::atomic<int> cleanup_calls{0};
+	std::atomic<int> discovery_calls{0};
+
+	CrashPlatformHooks hooks{};
+	hooks.install_handler = [](const CrashPlatformInstallRequest &) { return Status::success(); };
+	hooks.uninstall_handler = []() { return Status::success(); };
+	hooks.discover_artifacts = [&](const std::filesystem::path &, const std::filesystem::path &) {
+		discovery_calls.fetch_add(1, std::memory_order_relaxed);
+		{
+			std::unique_lock<std::mutex> lock(handshake_mutex);
+			entered_discovery = true;
+			handshake_cv.notify_all();
+			// Bounded so a failed expectation in the test can never hang the suite.
+			(void)handshake_cv.wait_for(lock, std::chrono::seconds(10),
+										[&]() { return shutdown_started; });
+		}
+		PlatformArtifactDiscoveryResult res{};
+		res.artifacts.push_back(DiscoveredPlatformArtifact{
+			.artifact = make_crash_artifact("slow-disc-cancel-1", project_id_hash, std::string()),
+			.source_token = "slow-disc-cancel-1.obsraw",
+		});
+		return res;
+	};
+	hooks.cleanup_source_artifact = [&](const std::filesystem::path &, std::string_view) -> Status {
+		cleanup_calls.fetch_add(1, std::memory_order_relaxed);
+		return Status::success();
+	};
+
+	auto http = std::make_shared<ScriptedHttpAdapter>();
+	http->mode.store(0, std::memory_order_release);
+
+	ObserveRuntimeHub hub;
+	hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+	hub.set_crash_platform_hooks(hooks);
+	REQUIRE(hub.initialize(cfg).ok());
+
+	{
+		std::unique_lock<std::mutex> lock(handshake_mutex);
+		REQUIRE(handshake_cv.wait_for(lock, std::chrono::seconds(10),
+									  [&]() { return entered_discovery; }));
+		// Released before shutdown blocks on joining the worker, so the two cannot deadlock.
+		shutdown_started = true;
+		handshake_cv.notify_all();
+	}
+
+	// Shutting down without awaiting requests cancellation of discovery that is still in flight.
+	// The offline transport cannot acknowledge anything either way, so the artifact survives for a
+	// later healthy launch whichever side wins.
+	REQUIRE(hub.shutdown(2000U).ok());
+	CHECK(discovery_calls.load() == 1);
+	CHECK(cleanup_calls.load() == 0);
+
+	RecoveryLedger verify_ledger(spool_dir / "recovery");
+	REQUIRE(verify_ledger.initialize().status.ok());
+	const auto entry = verify_ledger.find_entry("slow-disc-cancel-1");
+	if (entry.has_value()) {
+		// Discovery won the race: staged for a later launch, never acknowledged.
+		CHECK(entry->state != RecoveryLedgerState::Acknowledged);
 	}
 }
 
@@ -676,6 +816,9 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
 		hub.set_crash_platform_hooks(make_hooks());
 		REQUIRE(hub.initialize(cfg).ok());
+		// Delivery is intentionally failing here, so the flush result cannot stand in for
+		// startup recovery completion. Await it before shutdown cancels discovery.
+		REQUIRE(hub.wait_for_startup_recovery_for_testing(10000U));
 		(void)hub.flush(5000U);
 		REQUIRE(hub.shutdown(2000U).ok());
 
@@ -692,6 +835,9 @@ TEST_CASE("Ambiguous lost-ack strips crashed session from retried and spooled re
 		hub.set_backend_sink(create_delivery_engine_backend_sink(http));
 		hub.set_crash_platform_hooks(make_hooks());
 		REQUIRE(hub.initialize(cfg).ok());
+		// Delivery is intentionally failing here, so the flush result cannot stand in for
+		// startup recovery completion. Await it before shutdown cancels discovery.
+		REQUIRE(hub.wait_for_startup_recovery_for_testing(10000U));
 		(void)hub.flush(5000U);
 		REQUIRE(hub.shutdown(2000U).ok());
 
@@ -853,6 +999,9 @@ TEST_CASE("HTTP 429 retains crashed session across retry while failed spool stri
 			hub.set_backend_sink(create_delivery_engine_backend_sink(http, &engine_hooks));
 			hub.set_crash_platform_hooks(make_hooks());
 			REQUIRE(hub.initialize(cfg).ok());
+			// Delivery is intentionally failing here, so the flush result cannot stand in for
+			// startup recovery completion. Await it before shutdown cancels discovery.
+			REQUIRE(hub.wait_for_startup_recovery_for_testing(10000U));
 			(void)hub.flush(5000U);
 			REQUIRE(hub.shutdown(2000U).ok());
 
@@ -962,6 +1111,9 @@ TEST_CASE("HTTP 429 retains crashed session across retry while failed spool stri
 		hub.set_backend_sink(create_delivery_engine_backend_sink(http, &engine_hooks));
 		hub.set_crash_platform_hooks(hooks);
 		REQUIRE(hub.initialize(cfg).ok());
+		// Delivery is intentionally failing here, so the flush result cannot stand in for
+		// startup recovery completion. Await it before shutdown cancels discovery.
+		REQUIRE(hub.wait_for_startup_recovery_for_testing(10000U));
 		(void)hub.flush(5000U);
 		for (const MainThreadEvent &event : hub.drain_main_thread_events()) {
 			if (event.kind == MainThreadEvent::Kind::SdkDiagnostic &&
