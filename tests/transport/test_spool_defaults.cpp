@@ -582,3 +582,144 @@ TEST_CASE("SpoolStore reconciles in ascending sequence order while retaining pri
 		CHECK(rec.recovered[2].priority == PriorityClass::Standard);
 	}
 }
+
+TEST_CASE("SpoolStore preserves recovery identity, session flags, replacement bytes, and "
+		  "committed-on-disk rollback boundaries") {
+	auto make_recovery_bytes = [](std::string_view event_id, std::string_view recovery_id,
+								  bool include_session) {
+		TelemetryBatch batch;
+		batch.sent_at_seconds = 1767225600.0;
+		batch.priority = PriorityClass::Crash;
+		batch.envelope_event_id = std::string(event_id);
+
+		EventRecord event;
+		event.event_id = std::string(event_id);
+		event.timestamp_seconds = 1767225600.0;
+		event.level = SeverityLevel::Fatal;
+		event.is_crash = true;
+		event.message = "native crash recovery";
+		event.contexts["recovery"]["recovery_id"] = JsonValue(std::string(recovery_id));
+		batch.events.push_back(std::move(event));
+
+		if (include_session) {
+			SessionRecord session;
+			session.session_id = "sess-crashed-001";
+			session.status = SessionStatus::Crashed;
+			session.started_timestamp_seconds = 1767225500.0;
+			session.timestamp_seconds = 1767225600.0;
+			batch.sessions.push_back(std::move(session));
+		}
+		return encode_test_batch(batch);
+	};
+
+	// 1. Persist -> reconcile preserves recovery_id and has_session; replace_envelope_bytes updates
+	//    on-disk bytes, size accounting, and has_session cleanly while quarantining corrupt peers.
+	{
+		ScopedTempDirectory spool_dir("observe_spool_recovery_identity");
+		const std::vector<uint8_t> crash_with_session =
+			make_recovery_bytes("61000000000000000000000000000001", "rec-id-alpha", true);
+
+		SpoolStore writer(SpoolConfig{.directory = spool_dir.path});
+		REQUIRE(writer.reconcile().status.ok());
+
+		const SpoolPersistResult persisted = writer.persist(
+			7U, PriorityClass::Crash, "61000000000000000000000000000001", crash_with_session,
+			{CategoryCount{.category = TelemetryCategory::Error, .quantity = 1U},
+			 CategoryCount{.category = TelemetryCategory::Session, .quantity = 1U}},
+			/*allow_eviction=*/true, "rec-id-alpha", /*has_session=*/true);
+		REQUIRE(persisted.status.ok());
+		CHECK(persisted.committed_on_disk);
+		CHECK(persisted.entry.recovery_id == "rec-id-alpha");
+		CHECK(persisted.entry.has_session);
+		CHECK(writer.current_bytes() == crash_with_session.size());
+
+		// Corrupt sibling file in the same spool must be quarantined without disturbing recovery.
+		{
+			std::ofstream corrupt(
+				spool_dir.path / format_spool_filename(PriorityClass::Standard, 8U,
+													   "61000000000000000000000000000002"),
+				std::ios::binary);
+			corrupt << "truncated-corrupt-envelope";
+		}
+
+		SpoolStore reader(SpoolConfig{.directory = spool_dir.path});
+		const SpoolReconcileResult rec = reader.reconcile();
+		REQUIRE(rec.status.ok());
+		CHECK(rec.quarantined_count == 1U);
+		REQUIRE(rec.recovered.size() == 1U);
+		CHECK(rec.recovered[0].sequence == 7U);
+		CHECK(rec.recovered[0].recovery_id == "rec-id-alpha");
+		CHECK(rec.recovered[0].has_session);
+
+		const std::optional<std::vector<uint8_t>> stripped =
+			strip_session_items_from_envelope(crash_with_session);
+		REQUIRE(stripped.has_value());
+		CHECK(stripped->size() < crash_with_session.size());
+
+		REQUIRE(reader
+					.replace_envelope_bytes(rec.recovered[0].filename, *stripped,
+											/*has_session=*/false)
+					.ok());
+		CHECK(reader.current_bytes() == stripped->size());
+
+		SpoolStore after_replace(SpoolConfig{.directory = spool_dir.path});
+		const SpoolReconcileResult rec2 = after_replace.reconcile();
+		REQUIRE(rec2.status.ok());
+		REQUIRE(rec2.recovered.size() == 1U);
+		CHECK(rec2.recovered[0].recovery_id == "rec-id-alpha");
+		CHECK_FALSE(rec2.recovered[0].has_session);
+		std::vector<uint8_t> on_disk;
+		REQUIRE(after_replace.read_entry(rec2.recovered[0].filename, on_disk).ok());
+		CHECK(on_disk == *stripped);
+	}
+
+	// 2. Uncommitted write failure vs committed-on-disk sync failure (when rollback unlink fails).
+	{
+		ScopedTempDirectory spool_dir("observe_spool_commit_boundary");
+		const std::vector<uint8_t> payload =
+			make_recovery_bytes("62000000000000000000000000000001", "rec-id-beta", false);
+
+		// Uncommitted write failure: file never lands on disk, committed_on_disk == false.
+		{
+			SpoolStore failing_write(SpoolConfig{
+				.directory = spool_dir.path,
+				.atomic_write_override =
+					[](const std::filesystem::path &, std::span<const uint8_t>) {
+						return Status::failure(ErrorCode::IoError, "simulated write failure");
+					},
+			});
+			REQUIRE(failing_write.reconcile().status.ok());
+			const SpoolPersistResult res = failing_write.persist(
+				1U, PriorityClass::Crash, "62000000000000000000000000000001", payload,
+				{CategoryCount{.category = TelemetryCategory::Error, .quantity = 1U}}, true,
+				"rec-id-beta", false);
+			CHECK_FALSE(res.status.ok());
+			CHECK_FALSE(res.committed_on_disk);
+			CHECK(failing_write.entry_count() == 0U);
+		}
+
+		// File lands on disk, atomic_write_override reports post-rename sync failure, and rollback
+		// unlink fails: SpoolStore must report committed_on_disk == true and keep the file tracked.
+		{
+			SpoolStore post_commit_fail(SpoolConfig{
+				.directory = spool_dir.path,
+				.atomic_write_override =
+					[](const std::filesystem::path &target, std::span<const uint8_t> bytes) {
+						REQUIRE(atomic_write_file(target, bytes).ok());
+						return Status::failure(ErrorCode::IoError, "simulated post-rename fsync");
+					},
+				.rollback_unlink_override = [](const std::filesystem::path &) { return false; },
+			});
+			REQUIRE(post_commit_fail.reconcile().status.ok());
+			const SpoolPersistResult res = post_commit_fail.persist(
+				2U, PriorityClass::Crash, "62000000000000000000000000000001", payload,
+				{CategoryCount{.category = TelemetryCategory::Error, .quantity = 1U}}, true,
+				"rec-id-beta", false);
+			CHECK_FALSE(res.status.ok());
+			CHECK(res.committed_on_disk);
+			CHECK(res.entry.recovery_id == "rec-id-beta");
+			CHECK(post_commit_fail.entry_count() == 1U);
+			CHECK(std::filesystem::exists(spool_dir.path / res.entry.filename));
+		}
+	}
+}
