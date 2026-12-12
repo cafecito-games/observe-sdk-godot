@@ -27,6 +27,7 @@ func _initialize() -> void:
 
 
 func _run_all_async() -> void:
+	Engine.max_fps = 30
 	var endpoint: String = OS.get_environment("OBSERVE_TEST_ENDPOINT")
 	var project_id: String = OS.get_environment("OBSERVE_TEST_PROJECT_ID")
 	var project_key: String = OS.get_environment("OBSERVE_TEST_PROJECT_KEY")
@@ -134,10 +135,16 @@ func _run_all_async() -> void:
 
 	# Flush and shutdown cleanly
 	var flush_op: ObserveOperation = ObserveSDK.flush(10000)
+	if not flush_op.is_done():
+		await flush_op.completed
+	_assert_true(flush_op.is_done(), "flush completed")
 	_assert_eq(flush_op.get_error_code(), ObserveSDK.ERROR_OK, "flush succeeded against live Observe server")
 	ObserveSDK.poll_main_thread()
 
 	var shutdown_op: ObserveOperation = ObserveSDK.shutdown(5000)
+	if not shutdown_op.is_done():
+		await shutdown_op.completed
+	_assert_true(shutdown_op.is_done(), "shutdown completed")
 	_assert_eq(shutdown_op.get_error_code(), ObserveSDK.ERROR_OK, "shutdown succeeded cleanly")
 
 	# Write captured IDs and expected binary hex for external live Query API verification

@@ -22,14 +22,25 @@ func _assert_eq(actual: Variant, expected: Variant, label: String) -> void:
 		printerr("[FAIL] " + msg)
 
 
+func _await_op(op: ObserveOperation) -> ObserveOperation:
+	if op != null and not op.is_done():
+		await op.completed
+	return op
+
+
 func _initialize() -> void:
+	Engine.max_fps = 30
+	call_deferred("_run_all")
+
+
+func _run_all() -> void:
 	var phase := OS.get_environment("OBSERVE_TWO_LAUNCH_PHASE")
 	if phase == "launch1":
-		_run_launch1()
+		await _run_launch1()
 	elif phase == "other_dest":
-		_run_other_dest()
+		await _run_other_dest()
 	elif phase == "launch2":
-		_run_launch2()
+		await _run_launch2()
 	else:
 		_assert_true(false, "Unknown OBSERVE_TWO_LAUNCH_PHASE: " + phase)
 
@@ -87,7 +98,7 @@ func _run_launch1() -> void:
 	_assert_eq(event_id.length(), 32, "launch1 capture_event returns 32-char event_id")
 
 	# Persist to default spool without attempting HTTP delivery.
-	var shutdown_op := ObserveSDK.shutdown(0)
+	var shutdown_op: ObserveOperation = await _await_op(ObserveSDK.shutdown(0))
 	_assert_true(shutdown_op.is_done(), "launch1 shutdown(0) completes")
 	_assert_eq(shutdown_op.get_error_code(), ObserveSDK.ERROR_OK, "launch1 shutdown(0) returns ERROR_OK")
 
@@ -117,7 +128,7 @@ func _run_other_dest() -> void:
 	_assert_eq(opts.spool_directory, "", "other_dest leaves ObserveOptions.spool_directory empty")
 	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "other_dest initialize succeeds with distinct default spool")
 
-	var flush_op := ObserveSDK.flush(5000)
+	var flush_op: ObserveOperation = await _await_op(ObserveSDK.flush(5000))
 	_assert_true(flush_op.is_done(), "other_dest flush completes")
 	_assert_eq(flush_op.get_error_code(), ObserveSDK.ERROR_OK, "other_dest flush returns ERROR_OK")
 
@@ -125,7 +136,7 @@ func _run_other_dest() -> void:
 	_assert_eq(stats.get_recovered(), 0, "other_dest does not recover destination A backlog")
 	_assert_eq(stats.get_acknowledged(), 0, "other_dest does not acknowledge destination A backlog")
 
-	var shutdown_op := ObserveSDK.shutdown(2000)
+	var shutdown_op: ObserveOperation = await _await_op(ObserveSDK.shutdown(2000))
 	_assert_eq(shutdown_op.get_error_code(), ObserveSDK.ERROR_OK, "other_dest shutdown returns ERROR_OK")
 
 
@@ -139,7 +150,7 @@ func _run_launch2() -> void:
 	_assert_eq(ObserveSDK.initialize(opts), ObserveSDK.ERROR_OK, "launch2 initialize succeeds with default spool")
 	_assert_true(ObserveSDK.is_initialized(), "launch2 SDK is initialized")
 
-	var flush_op := ObserveSDK.flush(5000)
+	var flush_op: ObserveOperation = await _await_op(ObserveSDK.flush(5000))
 	_assert_true(flush_op.is_done(), "launch2 flush completes")
 	_assert_eq(flush_op.get_error_code(), ObserveSDK.ERROR_OK, "launch2 flush returns ERROR_OK")
 
@@ -147,6 +158,6 @@ func _run_launch2() -> void:
 	_assert_true(stats.get_recovered() >= 1, "launch2 recovered persisted event from default spool")
 	_assert_true(stats.get_acknowledged() >= 1, "launch2 acknowledged recovered event against live Observe server")
 
-	var shutdown_op := ObserveSDK.shutdown(2000)
+	var shutdown_op: ObserveOperation = await _await_op(ObserveSDK.shutdown(2000))
 	_assert_true(shutdown_op.is_done(), "launch2 shutdown completes")
 	_assert_eq(shutdown_op.get_error_code(), ObserveSDK.ERROR_OK, "launch2 shutdown returns ERROR_OK")

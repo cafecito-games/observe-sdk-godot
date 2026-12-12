@@ -9,13 +9,36 @@
 
 #include <cctype>
 #include <chrono>
+#include <set>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
 namespace observe::api {
 
 namespace {
+
+thread_local const ObserveRuntimeHub *tl_draining_hub = nullptr;
+
+class ScopedDrainWakeupGuard {
+public:
+	explicit ScopedDrainWakeupGuard(const ObserveRuntimeHub *hub) noexcept
+		: previous_(tl_draining_hub) {
+		tl_draining_hub = hub;
+	}
+
+	ScopedDrainWakeupGuard(const ScopedDrainWakeupGuard &) = delete;
+	ScopedDrainWakeupGuard &operator=(const ScopedDrainWakeupGuard &) = delete;
+
+	~ScopedDrainWakeupGuard() noexcept {
+		tl_draining_hub = previous_;
+	}
+
+private:
+	const ObserveRuntimeHub *previous_ = nullptr;
+};
 
 std::string redact_project_key(std::string message, std::string_view project_key) {
 	if (project_key.empty()) {
@@ -51,92 +74,114 @@ public:
 		callback_ = std::move(callback);
 	}
 
+	void set_drop_callback(BackendDropCallback callback) override {
+		std::lock_guard<std::mutex> lock(mutex_);
+		drop_callback_ = std::move(callback);
+	}
+
 	void set_diagnostic_callback(BackendDiagnosticCallback callback) override {
 		std::lock_guard<std::mutex> lock(mutex_);
 		diagnostic_callback_ = std::move(callback);
 	}
 
+	void set_outcomes_available_callback(std::function<void()> callback) override {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			outcomes_available_callback_ = callback;
+			engine_copy = engine_;
+		}
+		if (engine_copy) {
+			engine_copy->set_outcomes_available_callback(std::move(callback));
+		}
+	}
+
 	core::Status start(const core::ObserveConfig &config) override {
 		std::shared_ptr<transport::DeliveryEngine> old_engine;
+		std::function<void()> outcomes_wakeup_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			old_engine = std::move(engine_);
+			outcomes_wakeup_copy = outcomes_available_callback_;
 		}
 		if (old_engine) {
 			(void)old_engine->shutdown(0U);
 		}
 
 		auto new_engine = std::make_shared<transport::DeliveryEngine>(config);
+		if (outcomes_wakeup_copy) {
+			new_engine->set_outcomes_available_callback(outcomes_wakeup_copy);
+		}
 		const core::Status start_status = new_engine->start();
 		if (!start_status.ok()) {
+			new_engine->set_outcomes_available_callback({});
 			return start_status;
 		}
-		std::lock_guard<std::mutex> lock(mutex_);
-		engine_ = std::move(new_engine);
-		last_shutdown_status_ = core::Status::success();
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			engine_ = std::move(new_engine);
+			last_shutdown_status_ = core::Status::success();
+		}
+		pending_stage1_overflow_.store(0U, std::memory_order_relaxed);
 		return core::Status::success();
 	}
 
 	core::Status enqueue_event(core::EventRecord record) override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!engine_) {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::ShuttingDown,
 										 "Delivery engine is not running.");
 		}
-		return engine_->enqueue_event(std::move(record)).status;
+		return engine_copy->enqueue_event(std::move(record)).status;
 	}
 
 	core::Status enqueue_log(core::LogRecord record) override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!engine_) {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::ShuttingDown,
 										 "Delivery engine is not running.");
 		}
-		return engine_->enqueue_log(std::move(record)).status;
+		return engine_copy->enqueue_log(std::move(record)).status;
 	}
 
 	core::Status enqueue_metric(core::MetricRecord record) override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!engine_) {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::ShuttingDown,
 										 "Delivery engine is not running.");
 		}
-		return engine_->enqueue_metric(std::move(record)).status;
+		return engine_copy->enqueue_metric(std::move(record)).status;
 	}
 
 	core::Status enqueue_transaction(core::TransactionRecord record) override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!engine_) {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::ShuttingDown,
 										 "Delivery engine is not running.");
 		}
-		return engine_->enqueue_transaction(std::move(record)).status;
+		return engine_copy->enqueue_transaction(std::move(record)).status;
 	}
 
 	core::Status enqueue_feedback(core::FeedbackRecord record) override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!engine_) {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::ShuttingDown,
 										 "Delivery engine is not running.");
 		}
-		return engine_->enqueue_feedback(std::move(record)).status;
+		return engine_copy->enqueue_feedback(std::move(record)).status;
 	}
 
 	core::Status enqueue_session(core::SessionRecord record) override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (!engine_) {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::ShuttingDown,
 										 "Delivery engine is not running.");
 		}
-		return engine_->enqueue_session(std::move(record)).status;
+		return engine_copy->enqueue_session(std::move(record)).status;
 	}
 
 	core::Status flush(uint32_t timeout_ms) override {
-		std::shared_ptr<transport::DeliveryEngine> engine_copy;
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			engine_copy = engine_;
-		}
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
 		if (!engine_copy) {
 			return core::Status::failure(core::ErrorCode::NotInitialized,
 										 "Delivery engine is not initialized.");
@@ -146,22 +191,66 @@ public:
 		return result.status;
 	}
 
+	SinkAsyncFlushHandle register_async_flush(AsyncFlushCompletionCallback callback) override {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
+			return SinkAsyncFlushHandle{
+				.waiter_id = 0U,
+				.completed_immediately = true,
+				.immediate_status = core::Status::failure(core::ErrorCode::NotInitialized,
+														  "Delivery engine is not initialized."),
+			};
+		}
+		const transport::AsyncFlushHandle handle = engine_copy->register_async_flush(
+			[cb = std::move(callback)](transport::FlushResult result) {
+				if (cb) {
+					cb(std::move(result.status));
+				}
+			});
+		return SinkAsyncFlushHandle{
+			.waiter_id = handle.waiter_id,
+			.completed_immediately = handle.completed_immediately,
+			.immediate_status = handle.immediate_result.status,
+		};
+	}
+
+	bool cancel_async_flush(uint64_t waiter_id) override {
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (!engine_copy) {
+			return false;
+		}
+		return engine_copy->cancel_async_flush(waiter_id);
+	}
+
 	core::Status shutdown(uint32_t timeout_ms) override {
 		std::shared_ptr<transport::DeliveryEngine> old_engine;
 		DeliveryOutcomeCallback callback_copy;
+		BackendDropCallback drop_callback_copy;
 		BackendDiagnosticCallback diagnostic_callback_copy;
+		std::function<void()> wakeup_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			old_engine = std::move(engine_);
 			callback_copy = callback_;
+			drop_callback_copy = drop_callback_;
 			diagnostic_callback_copy = diagnostic_callback_;
+			wakeup_copy = outcomes_available_callback_;
 		}
 		if (!old_engine) {
 			std::lock_guard<std::mutex> lock(mutex_);
 			return last_shutdown_status_;
 		}
 		const core::Status shutdown_status = old_engine->shutdown(timeout_ms);
-		dispatch_outcomes(old_engine->drain_outcomes(), callback_copy, diagnostic_callback_copy);
+		const transport::DrainedOutcomes drained = old_engine->drain_outcomes_with_overflow();
+		if (drained.dropped_since_last_drain > 0U) {
+			pending_stage1_overflow_.fetch_add(drained.dropped_since_last_drain,
+											   std::memory_order_relaxed);
+		}
+		dispatch_outcomes(drained.outcomes, callback_copy, drop_callback_copy,
+						  diagnostic_callback_copy);
+		if (drained.dropped_since_last_drain > 0U && drained.outcomes.empty() && wakeup_copy) {
+			wakeup_copy();
+		}
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			last_stats_ = to_snapshot(old_engine->stats());
@@ -171,37 +260,61 @@ public:
 	}
 
 	void notify_background() override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (engine_) {
-			engine_->notify_background();
+		std::shared_ptr<transport::DeliveryEngine> engine_copy = current_engine();
+		if (engine_copy) {
+			engine_copy->notify_background();
 		}
 	}
 
 	void poll_outcomes() override {
-		std::vector<transport::DeliveryOutcome> outcomes;
+		std::shared_ptr<transport::DeliveryEngine> engine_copy;
 		DeliveryOutcomeCallback callback_copy;
+		BackendDropCallback drop_callback_copy;
 		BackendDiagnosticCallback diagnostic_callback_copy;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			if (!engine_) {
-				return;
-			}
-			outcomes = engine_->drain_outcomes();
+			engine_copy = engine_;
 			callback_copy = callback_;
+			drop_callback_copy = drop_callback_;
 			diagnostic_callback_copy = diagnostic_callback_;
 		}
-		dispatch_outcomes(outcomes, callback_copy, diagnostic_callback_copy);
+		if (!engine_copy) {
+			return;
+		}
+		const transport::DrainedOutcomes drained = engine_copy->drain_outcomes_with_overflow();
+		if (drained.dropped_since_last_drain > 0U) {
+			pending_stage1_overflow_.fetch_add(drained.dropped_since_last_drain,
+											   std::memory_order_relaxed);
+		}
+		dispatch_outcomes(drained.outcomes, callback_copy, drop_callback_copy,
+						  diagnostic_callback_copy);
+	}
+
+	uint64_t poll_outcomes_with_overflow() override {
+		poll_outcomes();
+		return pending_stage1_overflow_.exchange(0U, std::memory_order_acq_rel);
 	}
 
 	DeliveryStatsSnapshot stats() const override {
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (engine_) {
-			return to_snapshot(engine_->stats());
+		std::shared_ptr<transport::DeliveryEngine> engine_copy;
+		DeliveryStatsSnapshot fallback;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			engine_copy = engine_;
+			fallback = last_stats_;
 		}
-		return last_stats_;
+		if (engine_copy) {
+			return to_snapshot(engine_copy->stats());
+		}
+		return fallback;
 	}
 
 private:
+	[[nodiscard]] std::shared_ptr<transport::DeliveryEngine> current_engine() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return engine_;
+	}
+
 	static DeliveryStatsSnapshot to_snapshot(const transport::DeliveryStats &source) noexcept {
 		DeliveryStatsSnapshot out;
 		out.accepted = source.accepted;
@@ -220,11 +333,13 @@ private:
 		out.recovered = source.recovered;
 		out.permanent_failures = source.permanent_failures;
 		out.client_reports_sent = source.client_reports_sent;
+		out.dropped_delivery_outcomes = source.dropped_delivery_outcomes;
 		return out;
 	}
 
 	static void dispatch_outcomes(const std::vector<transport::DeliveryOutcome> &outcomes,
 								  const DeliveryOutcomeCallback &callback,
+								  const BackendDropCallback &drop_callback,
 								  const BackendDiagnosticCallback &diagnostic_callback) {
 		for (const transport::DeliveryOutcome &outcome : outcomes) {
 			if (outcome.kind == transport::DeliveryOutcome::Kind::Acknowledged) {
@@ -245,9 +360,18 @@ private:
 						callback(event_id, outcome.error_code, outcome.message);
 					}
 				}
+			} else if (outcome.kind == transport::DeliveryOutcome::Kind::Dropped) {
+				if (outcome.synchronous_rejection || !drop_callback) {
+					continue;
+				}
+				for (const transport::CategoryCount &cat : outcome.dropped_categories) {
+					if (cat.quantity > 0U) {
+						drop_callback(outcome.discard_reason, cat.category, cat.quantity);
+					}
+				}
 			} else if (outcome.kind == transport::DeliveryOutcome::Kind::Diagnostic) {
 				if (diagnostic_callback && !outcome.message.empty()) {
-					diagnostic_callback(core::SeverityLevel::Warning, outcome.message);
+					diagnostic_callback(outcome.diagnostic_level, outcome.message);
 				}
 			}
 		}
@@ -258,19 +382,52 @@ private:
 	DeliveryStatsSnapshot last_stats_;
 	core::Status last_shutdown_status_ = core::Status::success();
 	DeliveryOutcomeCallback callback_;
+	BackendDropCallback drop_callback_;
 	BackendDiagnosticCallback diagnostic_callback_;
+	std::function<void()> outcomes_available_callback_;
+	std::atomic<uint64_t> pending_stage1_overflow_{0U};
 };
 
 } // namespace
 
-ObserveRuntimeHub::ObserveRuntimeHub() : sink_(std::make_unique<DeliveryEngineBackendSink>()) {
-	sink_->set_delivery_callback(
-		[this](const std::string &event_id, core::ErrorCode code, const std::string &message) {
-			on_delivery_outcome(event_id, code, message);
-		});
-	sink_->set_diagnostic_callback([this](core::SeverityLevel level, const std::string &message) {
-		record_diagnostic(level, message);
-	});
+struct ObserveRuntimeHub::CallbackBridge {
+	mutable std::mutex mutex;
+	ObserveRuntimeHub *hub = nullptr;
+};
+
+struct ObserveRuntimeHub::AsyncCoordinator {
+	struct FlushTimerEntry {
+		std::chrono::steady_clock::time_point deadline;
+		uint64_t operation_id = 0U;
+		uint64_t waiter_id = 0U;
+		std::shared_ptr<OperationState> state;
+		std::shared_ptr<TelemetryBackendSink> sink;
+	};
+
+	struct ShutdownTask {
+		std::shared_ptr<TelemetryBackendSink> sink;
+		uint32_t timeout_ms = 0U;
+	};
+
+	mutable std::mutex mutex;
+	std::condition_variable cv;
+	bool started = false;
+	bool stopping = false;
+	std::unordered_map<uint64_t, FlushTimerEntry> timers_by_id;
+	std::set<std::pair<std::chrono::steady_clock::time_point, uint64_t>> timers_by_deadline;
+	std::optional<ShutdownTask> pending_shutdown;
+	std::thread worker;
+};
+
+ObserveRuntimeHub::ObserveRuntimeHub()
+	: callback_bridge_(std::make_shared<CallbackBridge>()),
+	  coordinator_(std::make_shared<AsyncCoordinator>()),
+	  sink_(std::make_shared<DeliveryEngineBackendSink>()) {
+	{
+		std::lock_guard<std::mutex> lock(callback_bridge_->mutex);
+		callback_bridge_->hub = this;
+	}
+	wire_sink_callbacks(sink_);
 	hook_registry_.set_diagnostic_callback(
 		[this](core::ErrorCode /*code*/, std::string_view message) {
 			record_diagnostic(core::SeverityLevel::Error, std::string(message));
@@ -281,10 +438,19 @@ ObserveRuntimeHub::~ObserveRuntimeHub() {
 	{
 		std::lock_guard<std::mutex> lock(events_mutex_);
 		main_thread_wakeup_ = nullptr;
-		pending_events_.clear();
 	}
 	hook_registry_.clear_all();
 	(void)shutdown(0U);
+	stop_coordinator();
+	{
+		std::lock_guard<std::mutex> lock(callback_bridge_->mutex);
+		callback_bridge_->hub = nullptr;
+	}
+	{
+		std::lock_guard<std::mutex> lock(events_mutex_);
+		pending_events_.clear();
+		pending_operation_completions_.clear();
+	}
 	scope_bridge_.detach_global();
 }
 
@@ -293,24 +459,68 @@ ObserveRuntimeHub &ObserveRuntimeHub::instance() {
 	return hub;
 }
 
+void ObserveRuntimeHub::wire_sink_callbacks(const std::shared_ptr<TelemetryBackendSink> &sink) {
+	if (!sink) {
+		return;
+	}
+	std::shared_ptr<CallbackBridge> bridge = callback_bridge_;
+	sink->set_delivery_callback(
+		[bridge](const std::string &event_id, core::ErrorCode code, const std::string &message) {
+			std::lock_guard<std::mutex> lock(bridge->mutex);
+			if (bridge->hub != nullptr) {
+				bridge->hub->on_delivery_outcome(event_id, code, message);
+			}
+		});
+	sink->set_drop_callback(
+		[bridge](core::DiscardReason reason, core::TelemetryCategory category, uint64_t count) {
+			std::lock_guard<std::mutex> lock(bridge->mutex);
+			if (bridge->hub != nullptr) {
+				bridge->hub->record_drop(reason, category, count);
+			}
+		});
+	sink->set_diagnostic_callback([bridge](core::SeverityLevel level, const std::string &message) {
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		if (bridge->hub != nullptr) {
+			bridge->hub->record_diagnostic(level, message);
+		}
+	});
+	sink->set_outcomes_available_callback([bridge]() {
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		if (bridge->hub != nullptr) {
+			bridge->hub->notify_backend_outcomes_available();
+		}
+	});
+}
+
+std::shared_ptr<TelemetryBackendSink> ObserveRuntimeHub::current_sink() const {
+	std::lock_guard<std::mutex> lock(sink_mutex_);
+	return sink_;
+}
+
 void ObserveRuntimeHub::set_backend_sink(std::unique_ptr<TelemetryBackendSink> sink) {
 	if (!sink) {
 		return;
 	}
+	set_backend_sink(std::shared_ptr<TelemetryBackendSink>(std::move(sink)));
+}
+
+void ObserveRuntimeHub::set_backend_sink(std::shared_ptr<TelemetryBackendSink> sink) {
+	if (!sink) {
+		return;
+	}
+	wire_sink_callbacks(sink);
 	std::lock_guard<std::mutex> lock(sink_mutex_);
 	sink_ = std::move(sink);
-	sink_->set_delivery_callback(
-		[this](const std::string &event_id, core::ErrorCode code, const std::string &message) {
-			on_delivery_outcome(event_id, code, message);
-		});
-	sink_->set_diagnostic_callback([this](core::SeverityLevel level, const std::string &message) {
-		record_diagnostic(level, message);
-	});
 }
 
 void ObserveRuntimeHub::set_main_thread_wakeup(std::function<void()> wakeup) {
 	std::lock_guard<std::mutex> lock(events_mutex_);
 	main_thread_wakeup_ = std::move(wakeup);
+}
+
+void ObserveRuntimeHub::set_max_pending_main_thread_events_for_testing(std::size_t max_events) {
+	std::lock_guard<std::mutex> lock(events_mutex_);
+	max_pending_events_ = (max_events == 0U) ? 1U : max_events;
 }
 
 void ObserveRuntimeHub::add_lifecycle_observer(LifecycleObserver observer) {
@@ -335,6 +545,10 @@ void ObserveRuntimeHub::clear_integration_hooks() {
 	event_enrichers_.clear();
 }
 
+uint64_t ObserveRuntimeHub::runtime_generation() const noexcept {
+	return runtime_generation_.load(std::memory_order_acquire);
+}
+
 core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 	const core::Status begin_status = lifecycle_.begin_initialize(config);
 	if (!begin_status.ok()) {
@@ -349,14 +563,11 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 
 	scope_bridge_.set_global_max_breadcrumbs(config.max_breadcrumbs);
 
-	core::Status sink_status = core::Status::success();
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		sink_status = sink_->start(config);
-		if (sink_status.ok()) {
-			last_shutdown_status_ = core::Status::success();
-		}
-	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	core::Status sink_status = sink_copy
+								   ? sink_copy->start(config)
+								   : core::Status::failure(core::ErrorCode::InternalError,
+														   "Delivery backend sink is unavailable.");
 	if (!sink_status.ok()) {
 		(void)lifecycle_.fail_initialize();
 		record_diagnostic(core::SeverityLevel::Error,
@@ -364,13 +575,21 @@ core::Status ObserveRuntimeHub::initialize(const core::ObserveConfig &config) {
 		return sink_status;
 	}
 
+	{
+		std::lock_guard<std::mutex> lock(shutdown_mutex_);
+		last_shutdown_status_ = core::Status::success();
+	}
+	dropped_main_thread_events_.store(0U, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lock(events_mutex_);
+		pending_main_thread_overflow_ = 0U;
+	}
+	runtime_generation_.fetch_add(1U, std::memory_order_acq_rel);
+
 	if (const core::Status complete_status = lifecycle_.complete_initialize();
 		!complete_status.ok()) {
-		{
-			std::lock_guard<std::mutex> lock(sink_mutex_);
-			if (sink_) {
-				(void)sink_->shutdown(0U);
-			}
+		if (sink_copy) {
+			(void)sink_copy->shutdown(0U);
 		}
 		record_diagnostic(core::SeverityLevel::Error,
 						  redact_project_key(complete_status.message, config.project_key));
@@ -411,24 +630,86 @@ core::Status ObserveRuntimeHub::flush(uint32_t timeout_ms) {
 	if (state == core::LifecycleState::Disabled) {
 		return core::Status::failure(core::ErrorCode::Disabled, "Observe SDK is disabled.");
 	}
-	std::lock_guard<std::mutex> lock(sink_mutex_);
-	return sink_->flush(timeout_ms);
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	if (!sink_copy) {
+		return core::Status::failure(core::ErrorCode::NotInitialized,
+									 "Delivery backend sink is unavailable.");
+	}
+	return sink_copy->flush(timeout_ms);
 }
 
-core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
-	std::lock_guard<std::mutex> shutdown_lock(shutdown_mutex_);
+std::shared_ptr<OperationState> ObserveRuntimeHub::flush_async(uint32_t timeout_ms) {
 	const core::LifecycleState state = lifecycle_.state();
-	if (state == core::LifecycleState::Uninitialized || state == core::LifecycleState::Disabled) {
-		return core::Status::success();
+	if (state == core::LifecycleState::Uninitialized || state == core::LifecycleState::Stopped) {
+		return make_completed_operation(core::Status::failure(core::ErrorCode::NotInitialized,
+															  "Observe SDK is not initialized."));
 	}
-	if (state == core::LifecycleState::Stopped) {
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		return last_shutdown_status_;
+	if (state == core::LifecycleState::Disabled) {
+		return make_completed_operation(
+			core::Status::failure(core::ErrorCode::Disabled, "Observe SDK is disabled."));
+	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	if (!sink_copy) {
+		return make_completed_operation(core::Status::failure(
+			core::ErrorCode::NotInitialized, "Delivery backend sink is unavailable."));
 	}
 
-	const core::ObserveConfig previous_config =
-		lifecycle_.active_config().value_or(core::ObserveConfig{});
+	std::shared_ptr<OperationState> op_state = create_pending_operation_state();
+	std::shared_ptr<CallbackBridge> bridge = callback_bridge_;
+	std::weak_ptr<AsyncCoordinator> weak_coord = coordinator_;
+	const uint64_t op_id = op_state->operation_id;
 
+	const SinkAsyncFlushHandle handle =
+		sink_copy->register_async_flush([bridge, weak_coord, op_state, op_id](core::Status status) {
+			if (std::shared_ptr<CallbackBridge> b = bridge) {
+				std::lock_guard<std::mutex> lock(b->mutex);
+				if (b->hub != nullptr) {
+					b->hub->complete_async_operation(op_state, status);
+				} else {
+					(void)op_state->try_complete(status.code, status.message);
+				}
+			}
+			remove_flush_timer(weak_coord, op_id);
+		});
+
+	if (handle.completed_immediately) {
+		op_state->operation_id = 0U;
+		(void)op_state->try_complete(handle.immediate_status.code, handle.immediate_status.message);
+		op_state->completed_emitted.store(true, std::memory_order_release);
+		return op_state;
+	}
+
+	if (timeout_ms == 0U) {
+		if (sink_copy->cancel_async_flush(handle.waiter_id)) {
+			op_state->operation_id = 0U;
+			(void)op_state->try_complete(core::ErrorCode::TimedOut, "Observe flush timed out.");
+			op_state->completed_emitted.store(true, std::memory_order_release);
+		}
+		return op_state;
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	bool still_pending = false;
+	{
+		std::lock_guard<std::mutex> lock(op_state->mutex);
+		if (!op_state->done) {
+			const uint64_t waiter_id = handle.waiter_id;
+			op_state->on_cancel = [sink_copy, weak_coord, waiter_id, op_id]() {
+				(void)sink_copy->cancel_async_flush(waiter_id);
+				remove_flush_timer(weak_coord, op_id);
+			};
+			still_pending = true;
+		}
+	}
+
+	if (still_pending) {
+		schedule_flush_timer(deadline, op_state, std::move(sink_copy), handle.waiter_id);
+	}
+	return op_state;
+}
+
+void ObserveRuntimeHub::run_shutdown_preamble(core::LifecycleState previous_state,
+											  const core::ObserveConfig &previous_config) {
 	{
 		std::vector<LifecycleObserver> observers_copy;
 		{
@@ -443,29 +724,138 @@ core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
 		}
 	}
 
-	if (state == core::LifecycleState::Running) {
+	if (previous_state == core::LifecycleState::Running) {
 		(void)end_session();
 	}
 
 	(void)lifecycle_.begin_shutdown();
+}
 
-	core::Status sink_status = core::Status::success();
+void ObserveRuntimeHub::finalize_shutdown_teardown(const core::Status &sink_status) {
+	std::vector<std::shared_ptr<OperationState>> waiters;
 	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		if (sink_) {
-			sink_status = sink_->shutdown(timeout_ms);
-		}
+		std::lock_guard<std::mutex> lock(shutdown_mutex_);
 		last_shutdown_status_ = sink_status;
+		waiters = std::move(active_shutdown_waiters_);
+		active_shutdown_waiters_.clear();
+		(void)lifecycle_.complete_shutdown();
+		shutdown_in_progress_ = false;
+	}
+	shutdown_done_cv_.notify_all();
+	for (const std::shared_ptr<OperationState> &waiter : waiters) {
+		if (waiter) {
+			complete_async_operation(waiter, sink_status);
+		}
+	}
+}
+
+core::Status ObserveRuntimeHub::shutdown(uint32_t timeout_ms) {
+	core::LifecycleState previous_state = core::LifecycleState::Uninitialized;
+	core::ObserveConfig previous_config;
+	{
+		std::unique_lock<std::mutex> lock(shutdown_mutex_);
+		if (shutdown_in_progress_) {
+			shutdown_done_cv_.wait(lock, [this]() { return !shutdown_in_progress_; });
+			return last_shutdown_status_;
+		}
+		const core::LifecycleState state = lifecycle_.state();
+		if (state == core::LifecycleState::Uninitialized ||
+			state == core::LifecycleState::Disabled) {
+			return core::Status::success();
+		}
+		if (state == core::LifecycleState::Stopped) {
+			return last_shutdown_status_;
+		}
+		previous_state = state;
+		previous_config = lifecycle_.active_config().value_or(core::ObserveConfig{});
+		shutdown_in_progress_ = true;
 	}
 
-	(void)lifecycle_.complete_shutdown();
+	run_shutdown_preamble(previous_state, previous_config);
+
+	core::Status sink_status = core::Status::success();
+	if (std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink(); sink_copy) {
+		sink_status = sink_copy->shutdown(timeout_ms);
+	}
+	finalize_shutdown_teardown(sink_status);
 	return sink_status;
 }
 
+std::shared_ptr<OperationState> ObserveRuntimeHub::shutdown_async(uint32_t timeout_ms) {
+	core::LifecycleState previous_state = core::LifecycleState::Uninitialized;
+	core::ObserveConfig previous_config;
+	std::shared_ptr<OperationState> op_state;
+	{
+		std::lock_guard<std::mutex> lock(shutdown_mutex_);
+		const core::LifecycleState current = lifecycle_.state();
+		if (!shutdown_in_progress_) {
+			if (current == core::LifecycleState::Uninitialized ||
+				current == core::LifecycleState::Disabled) {
+				return make_completed_operation(core::Status::success());
+			}
+			if (current == core::LifecycleState::Stopped) {
+				return make_completed_operation(last_shutdown_status_);
+			}
+		}
+
+		op_state = create_pending_operation_state();
+		std::shared_ptr<CallbackBridge> bridge = callback_bridge_;
+		const uint64_t op_id = op_state->operation_id;
+		op_state->on_cancel = [bridge = std::move(bridge), op_id]() {
+			if (!bridge) {
+				return;
+			}
+			std::lock_guard<std::mutex> bridge_lock(bridge->mutex);
+			if (bridge->hub == nullptr) {
+				return;
+			}
+			std::lock_guard<std::mutex> shutdown_lock(bridge->hub->shutdown_mutex_);
+			auto &waiters = bridge->hub->active_shutdown_waiters_;
+			std::erase_if(waiters, [op_id](const std::shared_ptr<OperationState> &entry) {
+				return !entry || entry->operation_id == op_id;
+			});
+		};
+		active_shutdown_waiters_.push_back(op_state);
+
+		if (shutdown_in_progress_ || current == core::LifecycleState::ShuttingDown) {
+			return op_state;
+		}
+
+		previous_state = current;
+		previous_config = lifecycle_.active_config().value_or(core::ObserveConfig{});
+		shutdown_in_progress_ = true;
+	}
+
+	run_shutdown_preamble(previous_state, previous_config);
+
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	bool submitted = false;
+	{
+		std::lock_guard<std::mutex> coord_lock(coordinator_->mutex);
+		if (!coordinator_->stopping) {
+			ensure_coordinator_started_locked();
+			coordinator_->pending_shutdown = AsyncCoordinator::ShutdownTask{
+				.sink = std::move(sink_copy),
+				.timeout_ms = timeout_ms,
+			};
+			submitted = true;
+		}
+	}
+	if (submitted) {
+		coordinator_->cv.notify_one();
+	} else {
+		core::Status sink_status = core::Status::success();
+		if (sink_copy) {
+			sink_status = sink_copy->shutdown(timeout_ms);
+		}
+		finalize_shutdown_teardown(sink_status);
+	}
+	return op_state;
+}
+
 void ObserveRuntimeHub::notify_background() {
-	std::lock_guard<std::mutex> lock(sink_mutex_);
-	if (sink_) {
-		sink_->notify_background();
+	if (std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink(); sink_copy) {
+		sink_copy->notify_background();
 	}
 }
 
@@ -503,11 +893,8 @@ core::PlatformCapabilities ObserveRuntimeHub::platform_capabilities() const {
 
 DeliveryStatsSnapshot ObserveRuntimeHub::delivery_stats() const {
 	DeliveryStatsSnapshot snapshot;
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		if (sink_) {
-			snapshot = sink_->stats();
-		}
+	if (std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink(); sink_copy) {
+		snapshot = sink_copy->stats();
 	}
 	snapshot.accepted = accepted_count_.load(std::memory_order_relaxed);
 	snapshot.rejected_invalid = rejected_invalid_count_.load(std::memory_order_relaxed);
@@ -516,6 +903,8 @@ DeliveryStatsSnapshot ObserveRuntimeHub::delivery_stats() const {
 	snapshot.rejected_shutting_down = rejected_shutting_down_count_.load(std::memory_order_relaxed);
 	snapshot.filtered_out = filtered_out_count_.load(std::memory_order_relaxed);
 	snapshot.sampled_out = sampled_out_count_.load(std::memory_order_relaxed);
+	snapshot.dropped_main_thread_events =
+		dropped_main_thread_events_.load(std::memory_order_relaxed);
 	return snapshot;
 }
 
@@ -656,11 +1045,11 @@ core::CaptureResult ObserveRuntimeHub::capture_event(core::EventRecord record) {
 								final_record.level == core::SeverityLevel::Fatal;
 	const std::string accepted_id = final_record.event_id;
 
-	core::Status enqueue_status = core::Status::success();
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		enqueue_status = sink_->enqueue_event(std::move(final_record));
-	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_event(std::move(final_record))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (!enqueue_status.ok()) {
 		if (enqueue_status.code == core::ErrorCode::QueueFull) {
 			rejected_queue_full_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -724,11 +1113,11 @@ core::CaptureResult ObserveRuntimeHub::capture_log(core::LogRecord record) {
 		return core::CaptureResult::reject(final_validation.code, final_validation.message);
 	}
 
-	core::Status enqueue_status = core::Status::success();
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		enqueue_status = sink_->enqueue_log(std::move(*hook_result.record));
-	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_log(std::move(*hook_result.record))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (!enqueue_status.ok()) {
 		if (enqueue_status.code == core::ErrorCode::QueueFull) {
 			rejected_queue_full_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -793,11 +1182,11 @@ core::CaptureResult ObserveRuntimeHub::capture_metric(core::MetricRecord record)
 		return core::CaptureResult::reject(final_validation.code, final_validation.message);
 	}
 
-	core::Status enqueue_status = core::Status::success();
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		enqueue_status = sink_->enqueue_metric(std::move(*hook_result.record));
-	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_metric(std::move(*hook_result.record))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (!enqueue_status.ok()) {
 		if (enqueue_status.code == core::ErrorCode::QueueFull) {
 			rejected_queue_full_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -864,11 +1253,11 @@ core::CaptureResult ObserveRuntimeHub::capture_transaction(core::TransactionReco
 	}
 
 	const std::string accepted_id = final_record.event_id;
-	core::Status enqueue_status = core::Status::success();
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		enqueue_status = sink_->enqueue_transaction(std::move(final_record));
-	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_transaction(std::move(final_record))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (!enqueue_status.ok()) {
 		if (enqueue_status.code == core::ErrorCode::QueueFull) {
 			rejected_queue_full_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -937,11 +1326,11 @@ core::CaptureResult ObserveRuntimeHub::capture_feedback(core::FeedbackRecord rec
 	}
 
 	const std::string accepted_id = final_record.event_id;
-	core::Status enqueue_status = core::Status::success();
-	{
-		std::lock_guard<std::mutex> lock(sink_mutex_);
-		enqueue_status = sink_->enqueue_feedback(std::move(final_record));
-	}
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_feedback(std::move(final_record))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (!enqueue_status.ok()) {
 		if (enqueue_status.code == core::ErrorCode::QueueFull) {
 			rejected_queue_full_count_.fetch_add(1U, std::memory_order_relaxed);
@@ -1023,8 +1412,11 @@ core::Status ObserveRuntimeHub::start_session() {
 		active_session_ = session;
 	}
 
-	std::lock_guard<std::mutex> sink_lock(sink_mutex_);
-	const core::Status enqueue_status = sink_->enqueue_session(std::move(session));
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_session(std::move(session))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (enqueue_status.ok()) {
 		accepted_count_.fetch_add(1U, std::memory_order_relaxed);
 	} else if (enqueue_status.code == core::ErrorCode::QueueFull) {
@@ -1055,8 +1447,11 @@ core::Status ObserveRuntimeHub::end_session() {
 		return core::Status::success();
 	}
 
-	std::lock_guard<std::mutex> sink_lock(sink_mutex_);
-	const core::Status enqueue_status = sink_->enqueue_session(std::move(*ending));
+	std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink();
+	const core::Status enqueue_status =
+		sink_copy ? sink_copy->enqueue_session(std::move(*ending))
+				  : core::Status::failure(core::ErrorCode::ShuttingDown,
+										  "Delivery backend sink is unavailable.");
 	if (enqueue_status.ok()) {
 		accepted_count_.fetch_add(1U, std::memory_order_relaxed);
 	} else if (enqueue_status.code == core::ErrorCode::QueueFull) {
@@ -1090,19 +1485,51 @@ void ObserveRuntimeHub::record_invalid_rejection(core::TelemetryCategory categor
 }
 
 std::vector<MainThreadEvent> ObserveRuntimeHub::drain_main_thread_events() {
-	{
-		std::lock_guard<std::mutex> sink_lock(sink_mutex_);
-		if (sink_) {
-			sink_->poll_outcomes();
-		}
+	uint64_t stage1_dropped = 0U;
+	if (std::shared_ptr<TelemetryBackendSink> sink_copy = current_sink(); sink_copy) {
+		ScopedDrainWakeupGuard guard(this);
+		stage1_dropped = sink_copy->poll_outcomes_with_overflow();
 	}
+
 	std::vector<MainThreadEvent> drained;
-	std::lock_guard<std::mutex> lock(events_mutex_);
-	drained.reserve(pending_events_.size());
-	while (!pending_events_.empty()) {
-		drained.push_back(std::move(pending_events_.front()));
-		pending_events_.pop_front();
+	std::vector<MainThreadEvent> operation_completions;
+	uint64_t stage2_dropped = 0U;
+	{
+		std::lock_guard<std::mutex> lock(events_mutex_);
+		stage2_dropped = std::exchange(pending_main_thread_overflow_, 0U);
+		drained.reserve(pending_events_.size() + pending_operation_completions_.size() +
+						(stage1_dropped > 0U ? 1U : 0U) + (stage2_dropped > 0U ? 1U : 0U));
+		while (!pending_events_.empty()) {
+			drained.push_back(std::move(pending_events_.front()));
+			pending_events_.pop_front();
+		}
+		operation_completions.swap(pending_operation_completions_);
 	}
+
+	if (stage1_dropped > 0U) {
+		MainThreadEvent diag;
+		diag.kind = MainThreadEvent::Kind::SdkDiagnostic;
+		diag.diagnostic_level = core::SeverityLevel::Warning;
+		diag.message = "Delivery engine notification queue overflowed; dropped " +
+					   std::to_string(stage1_dropped) +
+					   " oldest outcome notification(s) (telemetry delivery unaffected).";
+		drained.push_back(std::move(diag));
+	}
+
+	if (stage2_dropped > 0U) {
+		MainThreadEvent diag;
+		diag.kind = MainThreadEvent::Kind::SdkDiagnostic;
+		diag.diagnostic_level = core::SeverityLevel::Warning;
+		diag.message = "Main-thread signal queue overflowed; dropped " +
+					   std::to_string(stage2_dropped) +
+					   " oldest pending signal notification(s) (telemetry delivery unaffected).";
+		drained.push_back(std::move(diag));
+	}
+
+	for (MainThreadEvent &completion : operation_completions) {
+		drained.push_back(std::move(completion));
+	}
+
 	return drained;
 }
 
@@ -1115,13 +1542,35 @@ double ObserveRuntimeHub::current_unix_timestamp_seconds() noexcept {
 
 void ObserveRuntimeHub::enqueue_main_thread_event(MainThreadEvent event) {
 	std::function<void()> wakeup_copy;
+	const bool suppress_wakeup = (tl_draining_hub == this);
 	{
 		std::lock_guard<std::mutex> lock(events_mutex_);
-		constexpr std::size_t kMaxPendingMainThreadEvents = 4096U;
-		if (pending_events_.size() >= kMaxPendingMainThreadEvents) {
-			pending_events_.pop_front();
+		if (event.kind == MainThreadEvent::Kind::OperationCompleted) {
+			pending_operation_completions_.push_back(std::move(event));
+		} else {
+			if (pending_events_.size() >= max_pending_events_) {
+				pending_events_.pop_front();
+				dropped_main_thread_events_.fetch_add(1U, std::memory_order_relaxed);
+				++pending_main_thread_overflow_;
+			}
+			pending_events_.push_back(std::move(event));
 		}
-		pending_events_.push_back(std::move(event));
+		if (!suppress_wakeup) {
+			wakeup_copy = main_thread_wakeup_;
+		}
+	}
+	if (wakeup_copy) {
+		wakeup_copy();
+	}
+}
+
+void ObserveRuntimeHub::notify_backend_outcomes_available() {
+	if (tl_draining_hub == this) {
+		return;
+	}
+	std::function<void()> wakeup_copy;
+	{
+		std::lock_guard<std::mutex> lock(events_mutex_);
 		wakeup_copy = main_thread_wakeup_;
 	}
 	if (wakeup_copy) {
@@ -1145,6 +1594,165 @@ void ObserveRuntimeHub::increment_active_session_errors() {
 	if (active_session_.has_value()) {
 		++active_session_->error_count;
 		active_session_->timestamp_seconds = current_unix_timestamp_seconds();
+	}
+}
+
+std::shared_ptr<OperationState>
+ObserveRuntimeHub::make_completed_operation(const core::Status &status) const {
+	auto op_state = std::make_shared<OperationState>();
+	op_state->operation_id = 0U;
+	op_state->runtime_generation = runtime_generation_.load(std::memory_order_acquire);
+	(void)op_state->try_complete(status.code, status.message);
+	op_state->completed_emitted.store(true, std::memory_order_release);
+	return op_state;
+}
+
+std::shared_ptr<OperationState> ObserveRuntimeHub::create_pending_operation_state() {
+	auto op_state = std::make_shared<OperationState>();
+	op_state->operation_id = next_operation_id_.fetch_add(1U, std::memory_order_relaxed);
+	op_state->runtime_generation = runtime_generation_.load(std::memory_order_acquire);
+	return op_state;
+}
+
+void ObserveRuntimeHub::complete_async_operation(const std::shared_ptr<OperationState> &state,
+												 const core::Status &status) {
+	if (!state) {
+		return;
+	}
+	if (!state->try_complete(status.code, status.message)) {
+		return;
+	}
+	if (state->operation_id == 0U) {
+		return;
+	}
+	MainThreadEvent completion;
+	completion.kind = MainThreadEvent::Kind::OperationCompleted;
+	completion.operation_id = state->operation_id;
+	completion.runtime_generation = state->runtime_generation;
+	completion.error_code = status.code;
+	completion.message = status.message;
+	enqueue_main_thread_event(std::move(completion));
+}
+
+void ObserveRuntimeHub::ensure_coordinator_started_locked() {
+	if (coordinator_->started) {
+		return;
+	}
+	coordinator_->started = true;
+	coordinator_->worker = std::thread([this]() { coordinator_loop(); });
+}
+
+void ObserveRuntimeHub::schedule_flush_timer(std::chrono::steady_clock::time_point deadline,
+											 std::shared_ptr<OperationState> state,
+											 std::shared_ptr<TelemetryBackendSink> sink,
+											 uint64_t waiter_id) {
+	bool notify = false;
+	{
+		std::lock_guard<std::mutex> lock(coordinator_->mutex);
+		if (coordinator_->stopping || !state || state->is_done()) {
+			return;
+		}
+		ensure_coordinator_started_locked();
+		const uint64_t op_id = state->operation_id;
+		coordinator_->timers_by_id[op_id] = AsyncCoordinator::FlushTimerEntry{
+			.deadline = deadline,
+			.operation_id = op_id,
+			.waiter_id = waiter_id,
+			.state = std::move(state),
+			.sink = std::move(sink),
+		};
+		coordinator_->timers_by_deadline.emplace(deadline, op_id);
+		notify = true;
+	}
+	if (notify) {
+		coordinator_->cv.notify_one();
+	}
+}
+
+void ObserveRuntimeHub::remove_flush_timer(const std::weak_ptr<AsyncCoordinator> &weak_coordinator,
+										   uint64_t operation_id) {
+	if (std::shared_ptr<AsyncCoordinator> coord = weak_coordinator.lock()) {
+		std::lock_guard<std::mutex> lock(coord->mutex);
+		auto it = coord->timers_by_id.find(operation_id);
+		if (it != coord->timers_by_id.end()) {
+			coord->timers_by_deadline.erase({it->second.deadline, operation_id});
+			coord->timers_by_id.erase(it);
+		}
+	}
+}
+
+void ObserveRuntimeHub::coordinator_loop() {
+	while (true) {
+		std::optional<AsyncCoordinator::ShutdownTask> shutdown_task;
+		std::vector<AsyncCoordinator::FlushTimerEntry> expired_timers;
+		{
+			std::unique_lock<std::mutex> lock(coordinator_->mutex);
+			while (true) {
+				if (coordinator_->pending_shutdown.has_value()) {
+					shutdown_task = std::move(coordinator_->pending_shutdown);
+					coordinator_->pending_shutdown.reset();
+					break;
+				}
+
+				const auto now = std::chrono::steady_clock::now();
+				while (!coordinator_->timers_by_deadline.empty() &&
+					   coordinator_->timers_by_deadline.begin()->first <= now) {
+					const uint64_t op_id = coordinator_->timers_by_deadline.begin()->second;
+					coordinator_->timers_by_deadline.erase(
+						coordinator_->timers_by_deadline.begin());
+					auto it = coordinator_->timers_by_id.find(op_id);
+					if (it != coordinator_->timers_by_id.end()) {
+						expired_timers.push_back(std::move(it->second));
+						coordinator_->timers_by_id.erase(it);
+					}
+				}
+				if (!expired_timers.empty()) {
+					break;
+				}
+
+				if (coordinator_->stopping) {
+					return;
+				}
+
+				if (coordinator_->timers_by_deadline.empty()) {
+					coordinator_->cv.wait(lock);
+				} else {
+					const auto next_deadline = coordinator_->timers_by_deadline.begin()->first;
+					coordinator_->cv.wait_until(lock, next_deadline);
+				}
+			}
+		}
+
+		for (AsyncCoordinator::FlushTimerEntry &timer : expired_timers) {
+			if (timer.sink && timer.sink->cancel_async_flush(timer.waiter_id)) {
+				complete_async_operation(
+					timer.state,
+					core::Status::failure(core::ErrorCode::TimedOut, "Observe flush timed out."));
+			}
+		}
+
+		if (shutdown_task.has_value()) {
+			core::Status sink_status = core::Status::success();
+			if (shutdown_task->sink) {
+				sink_status = shutdown_task->sink->shutdown(shutdown_task->timeout_ms);
+			}
+			finalize_shutdown_teardown(sink_status);
+		}
+	}
+}
+
+void ObserveRuntimeHub::stop_coordinator() {
+	std::thread worker_to_join;
+	{
+		std::lock_guard<std::mutex> lock(coordinator_->mutex);
+		coordinator_->stopping = true;
+		coordinator_->timers_by_id.clear();
+		coordinator_->timers_by_deadline.clear();
+		worker_to_join = std::move(coordinator_->worker);
+	}
+	coordinator_->cv.notify_all();
+	if (worker_to_join.joinable()) {
+		worker_to_join.join();
 	}
 }
 

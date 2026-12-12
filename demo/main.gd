@@ -141,6 +141,7 @@ func _configure_demo_scope(mode_label: String) -> void:
 
 ## Runs the full automated telemetry scenario and exits with status 0 on success or 1 on failure.
 func _run_smoke_mode() -> void:
+	Engine.max_fps = 30
 	var options: ObserveOptions = _build_demo_options(true)
 	_connect_sdk_signals()
 
@@ -163,8 +164,10 @@ func _run_smoke_mode() -> void:
 	_smoke_assert(message_event_id.length() == 32, "message_event_id is 32 hex chars")
 
 	var startup_flush: ObserveOperation = ObserveSDK.flush(5000)
+	if not startup_flush.is_done():
+		await startup_flush.completed
 	_smoke_assert(
-		startup_flush.get_error_code() == ObserveSDK.ERROR_OK,
+		startup_flush.is_done() and startup_flush.get_error_code() == ObserveSDK.ERROR_OK,
 		"startup ObserveSDK.flush succeeded"
 	)
 
@@ -187,8 +190,10 @@ func _run_smoke_mode() -> void:
 
 	# Deterministically flush and shut down before exiting.
 	var flush_op: ObserveOperation = ObserveSDK.flush(10000)
+	if not flush_op.is_done():
+		await flush_op.completed
 	_smoke_assert(
-		flush_op.get_error_code() == ObserveSDK.ERROR_OK,
+		flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.flush succeeded (got=%s)" % flush_op.get_error_name()
 	)
 	ObserveSDK.poll_main_thread()
@@ -199,8 +204,10 @@ func _run_smoke_mode() -> void:
 	_smoke_assert(stats.get_permanent_failures() == 0, "zero permanent delivery failures")
 
 	var shutdown_op: ObserveOperation = ObserveSDK.shutdown(5000)
+	if not shutdown_op.is_done():
+		await shutdown_op.completed
 	_smoke_assert(
-		shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
+		shutdown_op.is_done() and shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.shutdown succeeded (got=%s)" % shutdown_op.get_error_name()
 	)
 
@@ -457,6 +464,8 @@ func _on_cycle_session_pressed() -> void:
 
 func _on_flush_pressed() -> void:
 	var op: ObserveOperation = ObserveSDK.flush(5000)
+	if not op.is_done():
+		await op.completed
 	ObserveSDK.poll_main_thread()
 	_append_log("Flush completed: %s" % op.get_error_name())
 	_refresh_status()

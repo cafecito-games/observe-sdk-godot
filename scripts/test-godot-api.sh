@@ -264,6 +264,8 @@ symlink_target_dir="${tmp_dir}/symlink_spool_target"
 unusable_symlink="${tmp_dir}/unusable_spool_symlink"
 server_port_file="${tmp_dir}/receiver.port"
 server_log_file="${tmp_dir}/receiver.log"
+gate_release_file="${tmp_dir}/gate.release"
+gate_arrived_file="${tmp_dir}/gate.arrived"
 
 mkdir -p \
     "${stage_project}/addons" \
@@ -277,14 +279,17 @@ mkdir -p \
 printf '%s\n' "not a directory" > "${unusable_file}"
 ln -s "${symlink_target_dir}" "${unusable_symlink}"
 
-python3 - "${server_port_file}" "${server_log_file}" <<'PY' &
+python3 - "${server_port_file}" "${server_log_file}" "${gate_release_file}" "${gate_arrived_file}" <<'PY' &
 import http.server
+import os
 import socketserver
 import sys
 import time
 
 port_file = sys.argv[1]
 log_file = sys.argv[2]
+gate_release_file = sys.argv[3]
+gate_arrived_file = sys.argv[4]
 
 class EnvelopeHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
@@ -293,13 +298,25 @@ class EnvelopeHandler(http.server.BaseHTTPRequestHandler):
         auth = self.headers.get("X-Sentry-Auth", "")
         if "/slow-queue-proj/" in self.path:
             time.sleep(0.5)
+        elif "/gated-proj/" in self.path:
+            with open(gate_arrived_file, "a", encoding="utf-8") as handle:
+                handle.write("arrived\n")
+            deadline = time.time() + 5.0
+            while not os.path.exists(gate_release_file) and time.time() < deadline:
+                time.sleep(0.01)
         with open(log_file, "a", encoding="utf-8") as handle:
             handle.write(f"POST {self.path} len={len(body)} auth={bool(auth)}\n")
         try:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"id":"ok"}')
+            if "/fail400-proj/" in self.path:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"bad request"}')
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"id":"ok"}')
         except (BrokenPipeError, ConnectionResetError):
             return
 
@@ -308,6 +325,7 @@ class EnvelopeHandler(http.server.BaseHTTPRequestHandler):
 
 class ReusableTCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 with ReusableTCPServer(("127.0.0.1", 0), EnvelopeHandler) as httpd:
     port = httpd.server_address[1]
@@ -365,11 +383,13 @@ env \
     OBSERVE_TEST_SPOOL_DIR="${spool_dir}" \
     OBSERVE_TEST_UNUSABLE_FILE="${unusable_file}" \
     OBSERVE_TEST_UNUSABLE_SYMLINK="${unusable_symlink}" \
+    OBSERVE_TEST_GATE_RELEASE_FILE="${gate_release_file}" \
+    OBSERVE_TEST_GATE_ARRIVED_FILE="${gate_arrived_file}" \
     "${resolved_godot}" \
     --headless \
     --path "${stage_project}" \
     --script "res://run_conformance.gd" \
-    --quit-after 120 \
+    --quit-after 2000 \
     >"${log_file}" 2>&1
 godot_status=$?
 set -e
@@ -514,7 +534,7 @@ run_two_launch_phase() {
         --headless \
         --path "${stage_project}" \
         --script "res://run_default_spool_two_launch.gd" \
-        --quit-after 120 \
+        --quit-after 600 \
         >"${phase_log}" 2>&1
     phase_status=$?
     set -e

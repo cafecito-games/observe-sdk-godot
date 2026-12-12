@@ -6,6 +6,7 @@ extends SceneTree
 var _failures: Array[String] = []
 var _checks: int = 0
 var _step: int = 0
+var _busy: bool = false
 var _scene_alpha: Node = null
 var _scene_beta: Node = null
 var _scene_gamma: Node = null
@@ -69,6 +70,7 @@ func _make_options() -> ObserveOptions:
 
 
 func _initialize() -> void:
+	Engine.max_fps = 30
 	_endpoint = OS.get_environment("OBSERVE_TEST_ENDPOINT")
 	_project_id = OS.get_environment("OBSERVE_TEST_PROJECT_ID")
 	_project_key = OS.get_environment("OBSERVE_TEST_PROJECT_KEY")
@@ -98,6 +100,8 @@ func _initialize() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _busy:
+		return false
 	_step += 1
 	if _step == 1:
 		# Wait one full frame so lifecycle tracer finishes app.launch and observes SceneAlpha.
@@ -116,17 +120,20 @@ func _process(_delta: float) -> bool:
 		# Wait one full frame so lifecycle tracer observes SceneBeta.
 		return false
 	if _step == 4:
+		_busy = true
 		_run_tracing_and_session_scenario()
 		return false
 	if _step == 5:
+		_busy = true
 		_shutdown_and_reinitialize()
 		return false
 	if _step == 6:
 		# Wait one full frame so reinitialized lifecycle tracer observes SceneGamma.
 		return false
 	if _step == 7:
+		_busy = true
 		_exercise_reinitialized_lifecycle_and_quit()
-		return true
+		return false
 	return false
 
 
@@ -252,6 +259,8 @@ func _run_tracing_and_session_scenario() -> void:
 	_assert_eq(ObserveSDK.end_session(), ObserveSDK.ERROR_OK, "manual end_session succeeds")
 
 	var flush_op := ObserveSDK.flush(10000)
+	if flush_op != null and not flush_op.is_done():
+		await flush_op.completed
 	_assert_true(
 		flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.flush succeeds"
@@ -266,11 +275,14 @@ func _run_tracing_and_session_scenario() -> void:
 		"event_id": captured["event_id"],
 		"feedback_id": captured["feedback_id"],
 	}
+	_busy = false
 
 
 func _shutdown_and_reinitialize() -> void:
 	ObserveSDK.poll_main_thread()
 	var shutdown_op := ObserveSDK.shutdown(10000)
+	if shutdown_op != null and not shutdown_op.is_done():
+		await shutdown_op.completed
 	_assert_true(
 		shutdown_op != null and shutdown_op.is_done() and shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.shutdown succeeds before reinitialization"
@@ -304,6 +316,7 @@ func _shutdown_and_reinitialize() -> void:
 	if _scene_beta != null:
 		_scene_beta.queue_free()
 		_scene_beta = null
+	_busy = false
 
 
 func _exercise_reinitialized_lifecycle_and_quit() -> void:
@@ -312,12 +325,16 @@ func _exercise_reinitialized_lifecycle_and_quit() -> void:
 	get_root().propagate_notification(Node.NOTIFICATION_APPLICATION_RESUMED)
 
 	var flush_op := ObserveSDK.flush(10000)
+	if flush_op != null and not flush_op.is_done():
+		await flush_op.completed
 	_assert_true(
 		flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.flush succeeds after reinitialization"
 	)
 
 	var final_shutdown_op := ObserveSDK.shutdown(10000)
+	if final_shutdown_op != null and not final_shutdown_op.is_done():
+		await final_shutdown_op.completed
 	_assert_true(
 		final_shutdown_op != null and final_shutdown_op.is_done() and final_shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
 		"ObserveSDK.shutdown succeeds after reinitialization"

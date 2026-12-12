@@ -13,7 +13,9 @@
 #include <godot_cpp/variant/string.hpp>
 
 #include <cstdint>
-#include <mutex>
+#include <functional>
+#include <memory>
+#include <string>
 
 namespace observe::api {
 
@@ -124,7 +126,11 @@ public:
 	[[nodiscard]] int64_t get_permanent_failures() const;
 	/// Returns client-report discard summaries sent to Observe.
 	[[nodiscard]] int64_t get_client_reports_sent() const;
-	/// Returns a fresh Dictionary mapping all sixteen counter names to their values.
+	/// Returns outcome notifications dropped when the delivery engine outcome queue overflowed.
+	[[nodiscard]] int64_t get_dropped_delivery_outcomes() const;
+	/// Returns pending signal notifications dropped when the main-thread event queue overflowed.
+	[[nodiscard]] int64_t get_dropped_main_thread_events() const;
+	/// Returns a fresh Dictionary mapping all eighteen counter names to their values.
 	[[nodiscard]] godot::Dictionary to_dictionary() const;
 
 private:
@@ -140,11 +146,16 @@ protected:
 	static void _bind_methods();
 
 public:
-	ObserveOperation() = default;
+	ObserveOperation();
 	~ObserveOperation() override = default;
 
 	/// Creates an already-completed operation handle carrying `status`.
 	[[nodiscard]] static godot::Ref<ObserveOperation> create_completed(const core::Status &status);
+
+	/// Wraps a pure-C++ OperationState with an optional main-thread pending-table unregister hook.
+	[[nodiscard]] static godot::Ref<ObserveOperation>
+	from_state(std::shared_ptr<OperationState> state,
+			   std::function<void(uint64_t)> on_cancel_unregister = {});
 
 	/// Returns true once the operation has completed, failed, timed out, or been cancelled.
 	[[nodiscard]] bool is_done() const;
@@ -160,11 +171,14 @@ public:
 	/// Marks the operation terminal and optionally emits `completed` on the main thread.
 	void complete(core::ErrorCode code, std::string message, bool emit_immediately = true);
 
+	/// Finalizes an asynchronous operation on the main thread and emits `completed` once.
+	void complete_from_main_thread(core::ErrorCode code, std::string message);
+
 private:
-	mutable std::mutex mutex_;
-	bool done_ = false;
-	core::ErrorCode error_code_ = core::ErrorCode::Ok;
-	std::string error_message_;
+	void emit_completed_once(core::ErrorCode code, const std::string &message);
+
+	std::shared_ptr<OperationState> state_;
+	std::function<void(uint64_t)> on_cancel_unregister_;
 };
 
 } // namespace observe::api

@@ -137,7 +137,14 @@ def make_variant_objs(env, sources, obj_root, shared=False):
     return objs
 
 
-def build_core_libraries(base_env, build_root, include_integrations=False, is_apple=False, is_linux=False):
+def build_core_libraries(
+    base_env,
+    build_root,
+    include_integrations=False,
+    include_runtime=False,
+    is_apple=False,
+    is_linux=False,
+):
     lib_env = base_env.Clone()
     lib_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
     lib_env.AppendUnique(CCFLAGS=["-fvisibility=hidden", "-fvisibility-inlines-hidden"])
@@ -175,9 +182,20 @@ def build_core_libraries(base_env, build_root, include_integrations=False, is_ap
         "wire": wire_lib,
         "transport": transport_lib,
         "platform": platform_lib,
+        "runtime": None,
         "integrations": None,
         "lib_env": lib_env,
     }
+
+    if include_runtime:
+        runtime_sources = [
+            File(os.path.join(REPO_ROOT, "src", "api", "observe_runtime_hub.cpp")),
+            File(os.path.join(REPO_ROOT, "src", "api", "observe_scope_bridge.cpp")),
+        ]
+        result["runtime"] = lib_env.StaticLibrary(
+            target=os.path.join(lib_dir, "observe_runtime"),
+            source=make_variant_objs(lib_env, runtime_sources, obj_root),
+        )
 
     if include_integrations:
         result["integrations"] = lib_env.StaticLibrary(
@@ -214,7 +232,7 @@ def build_doctest_suites(base_env, libs, build_root):
     bin_dir = os.path.join(build_root, "bin")
 
     test_files = []
-    for test_subdir in ("tests/core", "tests/wire", "tests/transport", "tests/platform"):
+    for test_subdir in ("tests/core", "tests/wire", "tests/transport", "tests/platform", "tests/api"):
         if os.path.isdir(os.path.join(REPO_ROOT, test_subdir)):
             test_files.extend(
                 sorted(Glob(os.path.join(test_subdir, "test_*.cpp")), key=lambda node: str(node))
@@ -224,7 +242,10 @@ def build_doctest_suites(base_env, libs, build_root):
     # Core and platform intentionally call across their boundary (for example, recovery uses
     # atomic filesystem helpers while platform crash code validates core IDs). Repeat the archive
     # set so one-pass static linkers can resolve both directions without platform-specific flags.
-    link_libs = [libs["transport"], libs["wire"], libs["platform"], libs["core"]] * 2
+    base_link_libs = [libs["transport"], libs["wire"], libs["platform"], libs["core"]]
+    if libs["runtime"] is not None:
+        base_link_libs = [libs["runtime"]] + base_link_libs
+    link_libs = base_link_libs * 2
     for test_src in test_files:
         name = os.path.splitext(os.path.basename(test_src.abspath))[0]
         target_name = f"observe_{name}"
@@ -269,10 +290,11 @@ if tests_only:
         host_env,
         build_root,
         include_integrations=False,
+        include_runtime=True,
         is_apple=(sys.platform == "darwin"),
         is_linux=sys.platform.startswith("linux"),
     )
-    targets = [libs["core"], libs["wire"], libs["transport"], libs["platform"]]
+    targets = [libs["core"], libs["wire"], libs["transport"], libs["platform"], libs["runtime"]]
     if build_tests:
         targets.extend(build_doctest_suites(host_env, libs, build_root))
 

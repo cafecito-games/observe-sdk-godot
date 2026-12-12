@@ -6,6 +6,7 @@ extends SceneTree
 const ErrorHelper := preload("res://error_helper.gd")
 
 var _phase: int = 0
+var _finishing: bool = false
 var _delivered_ids: Array[String] = []
 var _captured_event_ids: Dictionary = {}
 var _throttled_drop_count: int = 0
@@ -50,6 +51,7 @@ func _on_before_send_event(event: ObserveEvent) -> Variant:
 
 
 func _initialize() -> void:
+	Engine.max_fps = 30
 	var endpoint := OS.get_environment("OBSERVE_TEST_ENDPOINT")
 	var project_id := OS.get_environment("OBSERVE_TEST_PROJECT_ID")
 	var project_key := OS.get_environment("OBSERVE_TEST_PROJECT_KEY")
@@ -89,6 +91,8 @@ func _initialize() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _finishing:
+		return false
 	_phase += 1
 
 	if _phase == 1:
@@ -108,54 +112,63 @@ func _process(_delta: float) -> bool:
 		return false
 
 	if _phase == 4:
-		ObserveSDK.poll_main_thread()
-		var flush_op := ObserveSDK.flush(5000)
-		_assert_true(
-			flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
-			"Flush completed cleanly",
-		)
-		ObserveSDK.poll_main_thread()
-
-		var shutdown_op := ObserveSDK.shutdown(5000)
-		_assert_true(
-			shutdown_op != null and shutdown_op.is_done() and shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
-			"Shutdown completed cleanly",
-		)
-		ObserveSDK.poll_main_thread()
-
-		# Verify post-shutdown errors do not crash or re-enter.
-		push_error("logger-conformance post-shutdown ignored")
-
-		_assert_true(_captured_event_ids.has("push_error"), "push_error event captured")
-		_assert_true(_captured_event_ids.has("script_error"), "script runtime error captured")
-		_assert_true(_reentrant_hook_invoked, "before_send_event reentrancy probe executed")
-		_assert_true(not _saw_reentrant_event, "reentrant push_error was blocked by guard")
-		_assert_true(not _saw_internal_sdk_event, "internal [observe] error was filtered")
-		_assert_true(_throttled_drop_count == 10, "exact throttled drop count == 10 (actual=%d)" % _throttled_drop_count)
-
-		var results := {
-			"push_error_event_id": _captured_event_ids.get("push_error", ""),
-			"script_error_event_id": _captured_event_ids.get("script_error", ""),
-			"delivered_event_ids": _delivered_ids,
-			"throttled_drop_count": _throttled_drop_count,
-			"reentrant_hook_invoked": _reentrant_hook_invoked,
-			"saw_reentrant_event": _saw_reentrant_event,
-			"saw_internal_sdk_event": _saw_internal_sdk_event,
-			"failures": _failures,
-		}
-		var file := FileAccess.open(_results_file, FileAccess.WRITE)
-		if file != null:
-			file.store_string(JSON.stringify(results))
-			file.close()
-		else:
-			_failures.append("failed to write results file")
-
-		if _failures.is_empty():
-			print("[PASS] Observe Godot logger conformance suite passed")
-			quit(0)
-		else:
-			printerr("[FAIL] Observe Godot logger conformance suite failed: " + str(_failures))
-			quit(1)
-		return true
+		_finishing = true
+		_finish_async()
+		return false
 
 	return false
+
+
+func _finish_async() -> void:
+	ObserveSDK.poll_main_thread()
+	var flush_op := ObserveSDK.flush(5000)
+	if flush_op != null and not flush_op.is_done():
+		await flush_op.completed
+	_assert_true(
+		flush_op != null and flush_op.is_done() and flush_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"Flush completed cleanly",
+	)
+	ObserveSDK.poll_main_thread()
+
+	var shutdown_op := ObserveSDK.shutdown(5000)
+	if shutdown_op != null and not shutdown_op.is_done():
+		await shutdown_op.completed
+	_assert_true(
+		shutdown_op != null and shutdown_op.is_done() and shutdown_op.get_error_code() == ObserveSDK.ERROR_OK,
+		"Shutdown completed cleanly",
+	)
+	ObserveSDK.poll_main_thread()
+
+	# Verify post-shutdown errors do not crash or re-enter.
+	push_error("logger-conformance post-shutdown ignored")
+
+	_assert_true(_captured_event_ids.has("push_error"), "push_error event captured")
+	_assert_true(_captured_event_ids.has("script_error"), "script runtime error captured")
+	_assert_true(_reentrant_hook_invoked, "before_send_event reentrancy probe executed")
+	_assert_true(not _saw_reentrant_event, "reentrant push_error was blocked by guard")
+	_assert_true(not _saw_internal_sdk_event, "internal [observe] error was filtered")
+	_assert_true(_throttled_drop_count == 10, "exact throttled drop count == 10 (actual=%d)" % _throttled_drop_count)
+
+	var results := {
+		"push_error_event_id": _captured_event_ids.get("push_error", ""),
+		"script_error_event_id": _captured_event_ids.get("script_error", ""),
+		"delivered_event_ids": _delivered_ids,
+		"throttled_drop_count": _throttled_drop_count,
+		"reentrant_hook_invoked": _reentrant_hook_invoked,
+		"saw_reentrant_event": _saw_reentrant_event,
+		"saw_internal_sdk_event": _saw_internal_sdk_event,
+		"failures": _failures,
+	}
+	var file := FileAccess.open(_results_file, FileAccess.WRITE)
+	if file != null:
+		file.store_string(JSON.stringify(results))
+		file.close()
+	else:
+		_failures.append("failed to write results file")
+
+	if _failures.is_empty():
+		print("[PASS] Observe Godot logger conformance suite passed")
+		quit(0)
+	else:
+		printerr("[FAIL] Observe Godot logger conformance suite failed: " + str(_failures))
+		quit(1)

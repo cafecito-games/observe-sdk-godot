@@ -119,6 +119,10 @@ void ObserveDeliveryStats::_bind_methods() {
 								&ObserveDeliveryStats::get_permanent_failures);
 	godot::ClassDB::bind_method(godot::D_METHOD("get_client_reports_sent"),
 								&ObserveDeliveryStats::get_client_reports_sent);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_dropped_delivery_outcomes"),
+								&ObserveDeliveryStats::get_dropped_delivery_outcomes);
+	godot::ClassDB::bind_method(godot::D_METHOD("get_dropped_main_thread_events"),
+								&ObserveDeliveryStats::get_dropped_main_thread_events);
 	godot::ClassDB::bind_method(godot::D_METHOD("to_dictionary"),
 								&ObserveDeliveryStats::to_dictionary);
 }
@@ -195,6 +199,14 @@ int64_t ObserveDeliveryStats::get_client_reports_sent() const {
 	return static_cast<int64_t>(snapshot_.client_reports_sent);
 }
 
+int64_t ObserveDeliveryStats::get_dropped_delivery_outcomes() const {
+	return static_cast<int64_t>(snapshot_.dropped_delivery_outcomes);
+}
+
+int64_t ObserveDeliveryStats::get_dropped_main_thread_events() const {
+	return static_cast<int64_t>(snapshot_.dropped_main_thread_events);
+}
+
 godot::Dictionary ObserveDeliveryStats::to_dictionary() const {
 	godot::Dictionary dict;
 	dict["accepted"] = get_accepted();
@@ -213,8 +225,12 @@ godot::Dictionary ObserveDeliveryStats::to_dictionary() const {
 	dict["recovered"] = get_recovered();
 	dict["permanent_failures"] = get_permanent_failures();
 	dict["client_reports_sent"] = get_client_reports_sent();
+	dict["dropped_delivery_outcomes"] = get_dropped_delivery_outcomes();
+	dict["dropped_main_thread_events"] = get_dropped_main_thread_events();
 	return dict;
 }
+
+ObserveOperation::ObserveOperation() : state_(std::make_shared<OperationState>()) {}
 
 void ObserveOperation::_bind_methods() {
 	godot::ClassDB::bind_method(godot::D_METHOD("is_done"), &ObserveOperation::is_done);
@@ -238,49 +254,96 @@ godot::Ref<ObserveOperation> ObserveOperation::create_completed(const core::Stat
 	return operation;
 }
 
+godot::Ref<ObserveOperation>
+ObserveOperation::from_state(std::shared_ptr<OperationState> state,
+							 std::function<void(uint64_t)> on_cancel_unregister) {
+	godot::Ref<ObserveOperation> operation;
+	operation.instantiate();
+	if (state) {
+		operation->state_ = std::move(state);
+	}
+	operation->on_cancel_unregister_ = std::move(on_cancel_unregister);
+	return operation;
+}
+
 bool ObserveOperation::is_done() const {
-	std::lock_guard<std::mutex> lock(mutex_);
-	return done_;
+	return state_ && state_->is_done();
 }
 
 int32_t ObserveOperation::get_error_code() const {
-	std::lock_guard<std::mutex> lock(mutex_);
-	return static_cast<int32_t>(error_code_);
+	if (!state_) {
+		return static_cast<int32_t>(core::ErrorCode::Ok);
+	}
+	return static_cast<int32_t>(state_->get_error_code());
 }
 
 godot::String ObserveOperation::get_error_name() const {
-	std::lock_guard<std::mutex> lock(mutex_);
-	return to_godot_string(core::error_code_name(error_code_));
+	if (!state_) {
+		return to_godot_string(core::error_code_name(core::ErrorCode::Ok));
+	}
+	return to_godot_string(core::error_code_name(state_->get_error_code()));
 }
 
 godot::String ObserveOperation::get_error_message() const {
-	std::lock_guard<std::mutex> lock(mutex_);
-	return to_godot_string(error_message_);
+	if (!state_) {
+		return godot::String();
+	}
+	return to_godot_string(state_->get_error_message());
 }
 
 void ObserveOperation::cancel() {
-	complete(core::ErrorCode::Cancelled, "Operation cancelled by caller.",
-			 /*emit_immediately=*/true);
+	if (!state_) {
+		return;
+	}
+	const std::string cancel_message = "Operation cancelled by caller.";
+	if (!state_->try_cancel(cancel_message)) {
+		return;
+	}
+	if (on_cancel_unregister_ && state_->operation_id != 0U) {
+		try {
+			on_cancel_unregister_(state_->operation_id);
+		} catch (...) {
+		}
+	}
+	emit_completed_once(core::ErrorCode::Cancelled, cancel_message);
 }
 
 void ObserveOperation::complete(core::ErrorCode code, std::string message, bool emit_immediately) {
-	godot::String message_copy;
-	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		if (done_) {
-			return;
-		}
-		done_ = true;
-		error_code_ = code;
-		error_message_ = std::move(message);
-		message_copy = to_godot_string(error_message_);
+	if (!state_) {
+		return;
 	}
-
+	if (!state_->try_complete(code, message)) {
+		return;
+	}
 	if (!emit_immediately) {
+		state_->completed_emitted.store(true, std::memory_order_release);
+		return;
+	}
+	emit_completed_once(code, message);
+}
+
+void ObserveOperation::complete_from_main_thread(core::ErrorCode code, std::string message) {
+	if (!state_) {
+		return;
+	}
+	(void)state_->try_complete(code, std::move(message));
+	const core::ErrorCode final_code = state_->get_error_code();
+	const std::string final_message = state_->get_error_message();
+	emit_completed_once(final_code, final_message);
+}
+
+void ObserveOperation::emit_completed_once(core::ErrorCode code, const std::string &message) {
+	if (!state_) {
+		return;
+	}
+	bool expected = false;
+	if (!state_->completed_emitted.compare_exchange_strong(expected, true,
+														   std::memory_order_acq_rel)) {
 		return;
 	}
 
 	try {
+		const godot::String message_copy = to_godot_string(message);
 		godot::OS *os = godot::OS::get_singleton();
 		if (os != nullptr && os->get_thread_caller_id() == os->get_main_thread_id()) {
 			emit_signal("completed", static_cast<int64_t>(code), message_copy);

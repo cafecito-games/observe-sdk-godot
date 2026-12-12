@@ -22,6 +22,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace observe::api {
 
@@ -323,9 +327,30 @@ public:
 	void mark_tearing_down() noexcept;
 
 private:
+	struct WakeupTarget {
+		mutable std::mutex mutex;
+		ObserveSDK *sdk = nullptr;
+	};
+
+	struct PendingOperationEntry {
+		uint64_t runtime_generation = 0U;
+		godot::Ref<ObserveOperation> operation;
+	};
+
 	void schedule_main_thread_poll();
+	[[nodiscard]] godot::Ref<ObserveOperation>
+	wrap_async_operation(std::shared_ptr<OperationState> state);
+	void unregister_pending_operation(uint64_t operation_id);
+	[[nodiscard]] godot::Ref<ObserveOperation> take_pending_operation(uint64_t operation_id,
+																	  uint64_t expected_generation);
+	void clear_pending_operations();
+	void prune_stale_pending_operations(uint64_t active_generation);
 
 	static ObserveSDK *singleton_;
+	std::shared_ptr<WakeupTarget> wakeup_target_;
+	mutable std::mutex pending_ops_mutex_;
+	std::unordered_map<uint64_t, PendingOperationEntry> pending_operations_;
+	std::deque<uint64_t> pending_operation_order_;
 	std::atomic<bool> tearing_down_{false};
 	std::atomic<bool> poll_scheduled_{false};
 };
