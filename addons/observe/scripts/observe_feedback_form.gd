@@ -1,6 +1,10 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 
+# Relative so the icon still resolves when gpm installs the addon under a
+# different directory name via `install_as`; Godot resolves a relative
+# @icon path against this script's directory.
+@icon("../icons/observe.svg")
 class_name ObserveFeedbackForm
 extends PanelContainer
 

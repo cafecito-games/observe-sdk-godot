@@ -209,7 +209,7 @@ if [[ -f "${REPO_ROOT}/LICENSE" ]]; then
     cp -p "${REPO_ROOT}/LICENSE" "${ADDON_DST}/LICENSE"
 fi
 
-for subdir in scripts resources doc_classes; do
+for subdir in scripts resources doc_classes icons; do
     copy_clean_tree "${ADDON_SRC}/${subdir}" "${ADDON_DST}/${subdir}"
 done
 

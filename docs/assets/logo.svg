@@ -1,0 +1,98 @@
+<!--
+  Copyright (c) 2026 Cafecito Games LLC
+  SPDX-License-Identifier: MIT
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"
+     role="img" aria-label="Observe SDK for Godot">
+  <title>Observe SDK for Godot</title>
+  <defs>
+    <radialGradient id="observe-backdrop" cx="50%" cy="44%" r="68%">
+      <stop offset="0%" stop-color="#1E1733"/>
+      <stop offset="55%" stop-color="#0E0B16"/>
+      <stop offset="100%" stop-color="#07060A"/>
+    </radialGradient>
+    <radialGradient id="observe-halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#EBB049" stop-opacity=".55"/>
+      <stop offset="45%" stop-color="#C45CFF" stop-opacity=".18"/>
+      <stop offset="100%" stop-color="#C45CFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="observe-shell" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#3B2D55"/>
+      <stop offset="55%" stop-color="#241A38"/>
+      <stop offset="100%" stop-color="#140E22"/>
+    </linearGradient>
+    <radialGradient id="observe-eye" cx="40%" cy="34%" r="72%">
+      <stop offset="0%" stop-color="#FFF6DD"/>
+      <stop offset="38%" stop-color="#FFD277"/>
+      <stop offset="72%" stop-color="#EBB049"/>
+      <stop offset="100%" stop-color="#B3610F"/>
+    </radialGradient>
+    <filter id="observe-glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4.5" result="blurred"/>
+      <feMerge><feMergeNode in="blurred"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="observe-bloom" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <pattern id="observe-scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="2" fill="#000000" opacity=".34"/>
+    </pattern>
+    <clipPath id="observe-tile"><rect x="4" y="4" width="248" height="248" rx="56"/></clipPath>
+    <clipPath id="observe-slice"><rect x="0" y="138" width="256" height="17"/></clipPath>
+    <path id="observe-head" d="M50 78 C50 62 61 50 78 50 L178 50 C195 50 206 62 206 78
+             L199 148 C197 172 178 190 154 193 L102 193 C78 190 59 172 57 148 Z"/>
+  </defs>
+
+  <g clip-path="url(#observe-tile)">
+    <rect x="4" y="4" width="248" height="248" fill="url(#observe-backdrop)"/>
+    <circle cx="124" cy="118" r="104" fill="url(#observe-halo)"/>
+
+    <g opacity=".9">
+      <rect x="214" y="46" width="11" height="11" rx="2.5" fill="#9AECE0" opacity=".85" transform="rotate(18 219 51)"/>
+      <rect x="232" y="78" width="8" height="8" rx="2" fill="#5B8CFF" opacity=".7" transform="rotate(-14 236 82)"/>
+      <rect x="221" y="112" width="13" height="13" rx="3" fill="#EBB049" opacity=".9" transform="rotate(26 227 118)"/>
+      <rect x="238" y="146" width="7" height="7" rx="2" fill="#FF5C6E" opacity=".8" transform="rotate(12 241 149)"/>
+      <rect x="18" y="62" width="9" height="9" rx="2" fill="#5B8CFF" opacity=".6" transform="rotate(22 22 66)"/>
+      <rect x="10" y="118" width="12" height="12" rx="3" fill="#9AECE0" opacity=".55" transform="rotate(-20 16 124)"/>
+      <rect x="26" y="196" width="8" height="8" rx="2" fill="#EBB049" opacity=".5" transform="rotate(14 30 200)"/>
+      <rect x="226" y="200" width="10" height="10" rx="2.5" fill="#C45CFF" opacity=".55" transform="rotate(-24 231 205)"/>
+    </g>
+
+    <g transform="rotate(-7 128 122)">
+      <rect x="32" y="100" width="22" height="48" rx="10" fill="#241A38" stroke="#9AECE0" stroke-width="4"/>
+      <rect x="202" y="100" width="22" height="48" rx="10" fill="#241A38" stroke="#9AECE0" stroke-width="4"/>
+
+      <use href="#observe-head" fill="url(#observe-shell)" stroke="#9AECE0" stroke-width="5"
+           stroke-linejoin="round" filter="url(#observe-glow)"/>
+
+      <path d="M66 70 l16 14 -9 9 19 12" fill="none" stroke="#FF2D9B" stroke-width="4.5"
+            stroke-linecap="round" stroke-linejoin="round" filter="url(#observe-glow)"/>
+
+      <circle cx="122" cy="116" r="46" fill="#EBB049" opacity=".45" filter="url(#observe-bloom)"/>
+      <circle cx="122" cy="116" r="35" fill="url(#observe-eye)" stroke="#FFF2CF" stroke-width="3.5"/>
+      <circle cx="124" cy="119" r="14" fill="#140E22"/>
+      <circle cx="113" cy="106" r="7" fill="#FFFFFF" opacity=".95"/>
+
+      <path d="M158 104 C170 100 186 104 192 112" fill="none" stroke="#9AECE0"
+            stroke-width="5.5" stroke-linecap="round"/>
+      <path d="M96 170 l12 11 11 -11 12 11 11 -11 12 11 11 -11" fill="none" stroke="#9AECE0"
+            stroke-width="5" stroke-linecap="round" stroke-linejoin="round" filter="url(#observe-glow)"/>
+
+      <g clip-path="url(#observe-slice)" opacity=".78">
+        <use href="#observe-head" fill="#2A1C3F" fill-opacity=".72" stroke="#FF2D9B"
+             stroke-width="6" transform="translate(14 0)"/>
+        <use href="#observe-head" fill="none" stroke="#00E5FF" stroke-width="3"
+             transform="translate(6 0)" opacity=".8"/>
+      </g>
+    </g>
+
+    <path d="M168 48 C166 30 172 20 182 16" fill="none" stroke="#9AECE0" stroke-width="5"
+          stroke-linecap="round" filter="url(#observe-glow)"/>
+    <circle cx="185" cy="14" r="10" fill="#FF5C6E" filter="url(#observe-glow)"/>
+    <path d="M185 9 v6" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="185" cy="19" r="1.8" fill="#FFFFFF"/>
+
+    <rect x="4" y="4" width="248" height="248" fill="url(#observe-scanlines)" opacity=".45"/>
+    <rect x="4.5" y="4.5" width="247" height="247" rx="55.5" fill="none" stroke="#3B2D55" stroke-width="2"/>
+  </g>
+</svg>

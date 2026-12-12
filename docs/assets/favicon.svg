@@ -1,0 +1,45 @@
+<!--
+  Copyright (c) 2026 Cafecito Games LLC
+  SPDX-License-Identifier: MIT
+
+  Reduced mark for 16-64px rendering: no scanlines, packets, antenna, or crack.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"
+     role="img" aria-label="Observe SDK for Godot">
+  <title>Observe SDK for Godot</title>
+  <defs>
+    <radialGradient id="favicon-backdrop" cx="50%" cy="44%" r="68%">
+      <stop offset="0%" stop-color="#1E1733"/>
+      <stop offset="60%" stop-color="#0E0B16"/>
+      <stop offset="100%" stop-color="#07060A"/>
+    </radialGradient>
+    <radialGradient id="favicon-eye" cx="40%" cy="34%" r="72%">
+      <stop offset="0%" stop-color="#FFF6DD"/>
+      <stop offset="40%" stop-color="#FFD277"/>
+      <stop offset="100%" stop-color="#EBB049"/>
+    </radialGradient>
+    <clipPath id="favicon-tile"><rect x="0" y="0" width="256" height="256" rx="56"/></clipPath>
+    <clipPath id="favicon-slice"><rect x="0" y="140" width="256" height="20"/></clipPath>
+    <path id="favicon-head" d="M46 76 C46 58 58 46 77 46 L179 46 C198 46 210 58 210 76
+             L203 148 C201 174 180 193 154 196 L102 196 C76 193 55 174 53 148 Z"/>
+  </defs>
+
+  <g clip-path="url(#favicon-tile)">
+    <rect width="256" height="256" fill="url(#favicon-backdrop)"/>
+    <circle cx="128" cy="120" r="92" fill="#EBB049" opacity=".16"/>
+
+    <g transform="rotate(-7 128 122) translate(128 124) scale(1.1) translate(-128 -124)">
+      <rect x="26" y="98" width="24" height="52" rx="11" fill="#241A38" stroke="#9AECE0" stroke-width="7"/>
+      <rect x="206" y="98" width="24" height="52" rx="11" fill="#241A38" stroke="#9AECE0" stroke-width="7"/>
+      <use href="#favicon-head" fill="#241A38" stroke="#9AECE0" stroke-width="9" stroke-linejoin="round"/>
+      <circle cx="124" cy="114" r="45" fill="url(#favicon-eye)"/>
+      <circle cx="126" cy="117" r="18.5" fill="#140E22"/>
+      <circle cx="112" cy="102" r="8.5" fill="#FFFFFF" opacity=".95"/>
+      <path d="M100 173 l14 13 14 -13 14 13 14 -13" fill="none" stroke="#9AECE0"
+            stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+      <g clip-path="url(#favicon-slice)">
+        <use href="#favicon-head" fill="#2A1C3F" stroke="#FF2D9B" stroke-width="9" transform="translate(16 0)"/>
+      </g>
+    </g>
+  </g>
+</svg>

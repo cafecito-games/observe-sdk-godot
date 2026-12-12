@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo-512.png" alt="" width="128" height="128">
+
 # Observe SDK for Godot
 
 **Crash reporting, tracing, logs, and metrics for Godot games — native, bounded, and durable.**
