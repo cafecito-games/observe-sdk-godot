@@ -1355,7 +1355,7 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 												  uint64_t completed_max_sequence,
 												  const std::optional<FailureRange> &failure_range,
 												  const core::Status &persistence_failure_status,
-												  bool evicted_telemetry,
+												  bool evicted_telemetry, bool belongs_to_shutdown,
 												  BatchProcessResult &result) {
 	std::vector<CompletedAsyncFlush> completed_async_flushes;
 	{
@@ -1373,7 +1373,7 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 		if (completed_max_sequence > 0U) {
 			flush_tracker_.advance_completed_live_sequence(completed_max_sequence);
 		}
-		if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
+		if (belongs_to_shutdown && shutdown_status_.ok()) {
 			if (!persistence_failure_status.ok()) {
 				shutdown_status_ = persistence_failure_status;
 			} else if (evicted_telemetry) {
@@ -1395,12 +1395,13 @@ void DeliveryEngine::publish_live_leaf_completion(std::size_t leaf_record_count,
 }
 
 void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
-								   BatchProcessResult &result) {
+								   bool initiated_during_shutdown, BatchProcessResult &result) {
 	if (batch_items.empty()) {
 		return;
 	}
 
 	const bool effective_persist_only = persist_only || result.cancelled;
+	const bool belongs_to_shutdown = initiated_during_shutdown || effective_persist_only;
 
 	core::TelemetryBatch batch;
 	batch.sent_at_seconds = now_epoch_seconds();
@@ -1486,8 +1487,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			for (std::size_t idx = mid; idx < batch_items.size(); ++idx) {
 				second_half.push_back(std::move(batch_items[idx]));
 			}
-			process_batch(first_half, effective_persist_only, result);
-			process_batch(second_half, effective_persist_only, result);
+			process_batch(first_half, effective_persist_only, initiated_during_shutdown, result);
+			process_batch(second_half, effective_persist_only, initiated_during_shutdown, result);
 			return;
 		}
 
@@ -1538,7 +1539,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
 		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range,
-									 encode_status, /*evicted_telemetry=*/false, result);
+									 encode_status, /*evicted_telemetry=*/false,
+									 belongs_to_shutdown, result);
 		return;
 	}
 
@@ -1617,13 +1619,14 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 			result.completed_max_sequence = std::max(result.completed_max_sequence, completed_seq);
 		}
 		publish_live_leaf_completion(batch_items.size(), completed_seq, failure_range,
-									 failure_status, persist_outcome.evicted_telemetry, result);
+									 failure_status, persist_outcome.evicted_telemetry,
+									 belongs_to_shutdown, result);
 		return;
 	}
 
-	if (persist_outcome.evicted_telemetry) {
+	if (persist_outcome.evicted_telemetry && belongs_to_shutdown) {
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (state_ == EngineState::ShuttingDown && shutdown_status_.ok()) {
+		if (shutdown_status_.ok()) {
 			shutdown_status_ = core::Status::failure(
 				core::ErrorCode::SizeLimitExceeded,
 				"Spool capacity exceeded during shutdown; older telemetry evicted");
@@ -1656,7 +1659,8 @@ void DeliveryEngine::process_batch(std::vector<PendingRecord> &batch_items, bool
 	}
 	result.completed_max_sequence = std::max(result.completed_max_sequence, batch_max_seq);
 	publish_live_leaf_completion(batch_items.size(), batch_max_seq, failure_range,
-								 core::Status::success(), /*evicted_telemetry=*/false, result);
+								 core::Status::success(), /*evicted_telemetry=*/false,
+								 belongs_to_shutdown, result);
 }
 
 DeliveryEngine::RecoveredProcessResult
@@ -1899,10 +1903,11 @@ void DeliveryEngine::worker_main() {
 			}
 			in_flight_record_count_ += batch_items.size();
 			const bool persist_only = shutdown_deadline_expired_;
+			const bool initiated_during_shutdown = (state_ == EngineState::ShuttingDown);
 			lock.unlock();
 
 			BatchProcessResult batch_result;
-			process_batch(batch_items, persist_only, batch_result);
+			process_batch(batch_items, persist_only, initiated_during_shutdown, batch_result);
 
 			lock.lock();
 			const std::size_t remaining_in_flight =

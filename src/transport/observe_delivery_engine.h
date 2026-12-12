@@ -333,9 +333,10 @@ private:
 									  uint64_t completed_max_sequence,
 									  const std::optional<FailureRange> &failure_range,
 									  const core::Status &persistence_failure_status,
-									  bool evicted_telemetry, BatchProcessResult &result);
+									  bool evicted_telemetry, bool belongs_to_shutdown,
+									  BatchProcessResult &result);
 	void process_batch(std::vector<PendingRecord> &batch_items, bool persist_only,
-					   BatchProcessResult &result);
+					   bool initiated_during_shutdown, BatchProcessResult &result);
 	[[nodiscard]] PersistEnvelopeOutcome
 	persist_encoded_envelope(core::PriorityClass priority, std::string_view event_id,
 							 std::span<const uint8_t> bytes,
