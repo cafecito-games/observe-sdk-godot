@@ -418,7 +418,7 @@
 		<signal name="delivery_succeeded">
 			<param index="0" name="event_id" type="String" />
 			<description>
-				Emitted on the main thread when the Observe server acknowledges delivery of the item identified by [param event_id].
+				Emitted on the main thread when the Observe server acknowledges delivery of the item identified by [param event_id]. The temporary no-op Windows build emits this for every accepted item without sending anything.
 			</description>
 		</signal>
 		<signal name="sdk_diagnostic">

@@ -156,11 +156,12 @@ resolve_manifest_library_relpath() {
     "${SCRIPT_DIR}/run-python.sh" -c '
 import sys
 manifest_path, host_os = sys.argv[1], sys.argv[2]
-preferred_keys = (
-    ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
-    if host_os == "Darwin"
-    else ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
-)
+if host_os == "Darwin":
+    preferred_keys = ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
+elif host_os.startswith(("MINGW", "MSYS")):
+    preferred_keys = ["windows.debug.x86_64", "windows.release.x86_64"]
+else:
+    preferred_keys = ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
 in_libraries = False
 entries = {}
 with open(manifest_path, "r", encoding="utf-8") as handle:
@@ -297,7 +298,7 @@ if [[ -d "${DOC_CLASSES_DIR}" ]]; then
     done < <(find "${DOC_CLASSES_DIR}" -maxdepth 1 -type f -name 'Observe*.xml' -print0)
 fi
 
-if ! diff -ruN "${checked_in_dir}" "${generated_dir}"; then
+if ! diff -ruN --strip-trailing-cr "${checked_in_dir}" "${generated_dir}"; then
     echo "error: Godot XML docs drift detected; run 'task docs:update' to refresh addons/observe/doc_classes/" >&2
     exit 1
 fi

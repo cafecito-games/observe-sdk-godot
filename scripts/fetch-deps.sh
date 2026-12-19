@@ -129,7 +129,12 @@ fetch_one() {
             fi
             ;;
         *.zip)
-            unzip -q -o "${archive_path}" -d "${target_dir}"
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -q -o "${archive_path}" -d "${target_dir}"
+            else
+                # Git Bash on Windows runners has no unzip.
+                "${SCRIPT_DIR}/run-python.sh" -m zipfile -e "${archive_path}" "${target_dir}"
+            fi
             ;;
         *)
             echo "error: unsupported archive extension for ${filename}" >&2

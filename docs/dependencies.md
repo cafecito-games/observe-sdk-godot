@@ -30,6 +30,13 @@ Base URL: `https://github.com/cafecito-games/godot/releases/download/v4.7.2-2026
 | `apple-libgodot-release.zip` | 122,083,284 | `aa2f8c65aa18c3aa34c302e66465af641acd665e345d93986b012ffb4a10122a` | Apple LibGodot SDK |
 | `SHA256SUMS.txt` | 3,038 | `1a3147afd51187b07131059b7fd862cd0ac39ea5d062ed02c4c1b88e88324fb2` | Full release manifest |
 
+### Upstream Godot Windows editor (CI only)
+
+The Cafecito release has no Windows editor, so CI loads the no-op Windows library
+([ADR 0011](decisions/0011-temporary-noop-windows-build.md)) in upstream Godot `4.7.2-stable`,
+commit `ed1daf0bf001b61586d9930840f2f1394092c079`: `Godot_v4.7.2-stable_win64.exe.zip`, 86,013,866
+bytes, SHA-256 `731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953`.
+
 ## Crash and platform dependencies
 
 | Input | Pinned identity | Status | Verification & provenance |

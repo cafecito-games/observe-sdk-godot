@@ -98,7 +98,7 @@ Every item below must pass on the exact release-candidate commit before tagging 
 - [ ] Debug symbols extracted via `scripts/extract-debug-symbols.sh` before stripping release
       binaries; symbols archived alongside the release for DIF upload.
 - [ ] `gpm >= 0.6.1` packaging verification (`./scripts/test-package-addon <version>`) passes:
-      byte-identical double packaging, exact slice set (`core`, `linux.x86_64`, `macos.arm64`,
+      byte-identical double packaging, exact slice set (`core`, `linux.x86_64`, `windows.x86_64`, `macos.arm64`,
       `android.arm64`, `android.x86_64`, `ios.arm64`, shared Android AAR), pairwise case-insensitive
       disjoint archive paths, core-content policy, scratch-project `gpm install`, idempotent
       reinstall, selective target install, `install_as` re-rooting, and clean uninstall.
@@ -270,8 +270,8 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
   exceptions, dual-mode ANR, and `ApplicationExitInfo`), paired with a once-only next-launch
   recovery ledger and `scripts/extract-debug-symbols.sh` + `scripts/upload-difs.sh`.
 - **Sliced `gpm >= 0.6.1` component distribution:** Independent checksum-pinned `core`,
-  `linux.x86_64`, `macos.arm64`, `android.arm64`, `android.x86_64`, `ios.arm64`, and shared Android
-  AAR archives with byte-identical reproducible builds.
+  `linux.x86_64`, `windows.x86_64` (no-op), `macos.arm64`, `android.arm64`, `android.x86_64`,
+  `ios.arm64`, and shared Android AAR archives with byte-identical reproducible builds.
 
 #### Compatibility and baseline
 
@@ -300,7 +300,9 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
 - **Narrow native HTTP adapters ([ADR 0005](decisions/0005-native-http-transport-adapter.md)):**
   `NSURLSession` (Apple), `HttpsURLConnection` (Android), and system `libcurl.so.4` (Linux) with
   redirects disabled and a 64 KiB error-response cap.
-- **Excluded targets:** Windows, Web, Intel macOS, 32-bit targets, Linux `arm64`, and consoles.
+- **Temporary no-op Windows build ([ADR 0011](decisions/0011-temporary-noop-windows-build.md)):**
+  Windows `x86_64` registers the API and reports success but sends no telemetry.
+- **Excluded targets:** Web, Intel macOS, 32-bit targets, Linux `arm64`, and consoles.
 
 #### Installation (`addons.toml`)
 

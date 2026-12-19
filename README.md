@@ -156,6 +156,7 @@ gpm install
 | --- | --- |
 | `core` *(always installed)* | Partitioned `observe.gdextension`, `plugin.cfg`, editor plugin, `ObserveFeedbackForm`, generated XML docs, third-party notices |
 | `linux.x86_64` | Linux native library |
+| `windows.x86_64` | Temporary no-op library; sends no telemetry |
 | `macos.arm64` | macOS native library and Swift bridge |
 | `android.arm64` / `android.x86_64` | Android native libraries *(both pull the shared, non-selectable AAR)* |
 | `ios.arm64` | Combined arm64 device + simulator XCFramework |
@@ -258,7 +259,12 @@ recovery ledger and `observe difs upload` symbolication.
 | **Android** | `arm64-v8a`, `x86_64` | API 24 (`compileSdk 36`) | Java 17 Godot v2 plugin, `HttpsURLConnection`, POSIX/NDK `libunwind` + JVM + ANR + `ApplicationExitInfo` |
 | **iOS** | `arm64` device & simulator | iOS 17.0 | Swift 6 XCFramework (`SwiftGodot 0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + Watchdog + MetricKit |
 
-Windows, Web, Intel macOS, 32-bit architectures (`armeabi-v7a`, `x86`), Linux `arm64`, and
+> [!WARNING]
+> **Windows `x86_64` is a temporary no-op build.** It registers the same classes and reports
+> success, including `delivery_succeeded`, but discards all telemetry and captures no crashes
+> ([ADR 0011](docs/decisions/0011-temporary-noop-windows-build.md)).
+
+Web, Intel macOS, 32-bit architectures (`armeabi-v7a`, `x86`), Linux `arm64`, and
 consoles are **not** release targets. Unsupported targets fail explicitly rather than silently
 disabling native features.
 

@@ -71,6 +71,9 @@ struct HostPlatformFacts {
 	facts.debug_image_enumeration_supported = true;
 	facts.apple_bridge_supported = false;
 	facts.android_bridge_supported = false;
+#elif defined(_WIN32)
+	facts.os_name = "windows";
+	facts.secure_random = true;
 #else
 	facts.os_name = "unknown";
 #endif

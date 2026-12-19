@@ -9,6 +9,13 @@ Follow one record from initialization to server acknowledgement. Prefer existing
 evidence. Use an authorized test destination for new probes. Consult the installed
 `addons/observe/doc_classes/` for the exact signal and error definitions.
 
+## Rule out the Windows no-op build
+
+If `ObserveSDK.get_platform_capabilities()["os_name"]` is `"windows"`, missing
+telemetry is expected. That temporary build discards everything while reporting
+success, so its acknowledgements and delivery stats prove nothing. Reproduce on
+another supported target.
+
 ## Locate the first failing stage
 
 1. **Startup** — Verify `ObserveSDK.is_initialized()`. Inspect the initialization

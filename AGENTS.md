@@ -21,7 +21,8 @@ domain models into the public SDK.
   and transport implementation.
 - Production dependencies must not include a Sentry SDK.
 - Supported targets are exactly Linux x86_64, macOS arm64, Android arm64-v8a/x86_64, and iOS
-  arm64 device/simulator.
+  arm64 device/simulator. Windows x86_64 ships only as a temporary no-op build that sends no
+  telemetry (`docs/decisions/0011-temporary-noop-windows-build.md`).
 - `gpm` component releases are mandatory. Do not publish a monolithic archive as the primary
   installation path.
 - The C++ core owns validation, records, scope, IDs, wire encoding, queueing, retry policy,

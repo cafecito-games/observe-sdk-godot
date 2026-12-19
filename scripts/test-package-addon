@@ -397,6 +397,7 @@ if data.get("version") != version:
 expected_slices = {
     "core",
     "linux.x86_64",
+    "windows.x86_64",
     "macos.arm64",
     "android.arm64",
     "android.x86_64",
@@ -436,7 +437,7 @@ for sid, sdata in data["slices"].items():
                 if "swiftgodot" in str(dep_val).lower():
                     sys.exit(f"error: SwiftGodot forbidden in dependencies ({sid}: {dep_key})")
 PY
-echo "[ok] gpm-index.toml format=2, exact 6 slices, and shared android artifact verified"
+echo "[ok] gpm-index.toml format=2, exact 7 slices, and shared android artifact verified"
 
 echo "==> [4/12] Checking gpm size limits and case-insensitive archive path disjointness"
 python3 - "${RUN1_DIR}" "${VERSION}" <<'PY'
@@ -448,6 +449,7 @@ dist_dir, version = sys.argv[1], sys.argv[2]
 component_archives = [
     f"observe-{version}-core.zip",
     f"observe-{version}-linux.x86_64.zip",
+    f"observe-{version}-windows.x86_64.zip",
     f"observe-{version}-macos.arm64.zip",
     f"observe-{version}-android.arm64.zip",
     f"observe-{version}-android.x86_64.zip",
@@ -559,7 +561,7 @@ echo "[ok] core archive satisfies strict core-content policy"
 echo "==> [6/12] Inspecting native ELF/Mach-O binaries, shared Android AAR, and iOS XCFrameworks"
 SLICE_INSPECT="${TMP_ROOT}/slices-inspect"
 mkdir -p "${SLICE_INSPECT}"
-for slice_name in linux.x86_64 macos.arm64 android.arm64 android.x86_64 ios.arm64 shared-android; do
+for slice_name in linux.x86_64 windows.x86_64 macos.arm64 android.arm64 android.x86_64 ios.arm64 shared-android; do
     mkdir -p "${SLICE_INSPECT}/${slice_name}"
     unzip -q "${RUN1_DIR}/observe-${VERSION}-${slice_name}.zip" -d "${SLICE_INSPECT}/${slice_name}"
 done
@@ -694,6 +696,90 @@ PY
     echo "[ok] inspected macOS arm64 dylib (minos 14.0, observe_library_init exported): $(basename "${dylib_path}")"
 }
 
+inspect_windows_dll_payload() {
+    local dll_path="$1"
+    if [[ ! -f "${dll_path}" ]]; then
+        echo "error: missing expected Windows DLL: ${dll_path}" >&2
+        exit 1
+    fi
+    local status=0
+    python3 - "${dll_path}" <<'PY' || status=$?
+import struct
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    data = handle.read()
+if data[:2] != b"MZ":
+    sys.exit(3)
+
+pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+if data[pe_offset:pe_offset + 4] != b"PE\0\0":
+    sys.exit(f"error: {path} has no PE signature")
+machine, section_count = struct.unpack_from("<HH", data, pe_offset + 4)
+optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
+optional_offset = pe_offset + 24
+if machine != 0x8664 or struct.unpack_from("<H", data, optional_offset)[0] != 0x20B:
+    sys.exit(f"error: {path} is not a PE32+ x86_64 image")
+
+sections = []
+for index in range(section_count):
+    base = optional_offset + optional_size + index * 40
+    virtual_size, address, raw_size, raw_offset = struct.unpack_from("<IIII", data, base + 8)
+    sections.append((address, max(virtual_size, raw_size), raw_offset))
+
+
+def offset_of(address):
+    for start, size, raw_offset in sections:
+        if start <= address < start + size:
+            return raw_offset + address - start
+    sys.exit(f"error: {path} has an unmapped address {address:#x}")
+
+
+def string_at(address):
+    start = offset_of(address)
+    return data[start:data.index(b"\0", start)].decode("ascii")
+
+
+export_address, _, import_address, _ = struct.unpack_from("<IIII", data, optional_offset + 112)
+export_offset = offset_of(export_address)
+name_count = struct.unpack_from("<I", data, export_offset + 24)[0]
+names_offset = offset_of(struct.unpack_from("<I", data, export_offset + 32)[0])
+exports = {
+    string_at(struct.unpack_from("<I", data, names_offset + index * 4)[0])
+    for index in range(name_count)
+}
+if "observe_library_init" not in exports:
+    sys.exit(f"error: {path} does not export observe_library_init")
+
+imports = set()
+descriptor = offset_of(import_address)
+while (name_address := struct.unpack_from("<I", data, descriptor + 12)[0]) != 0:
+    imports.add(string_at(name_address).lower())
+    descriptor += 20
+# Anything else would be a toolchain or networking library the player may not have.
+unexpected = {
+    name
+    for name in imports
+    if name not in {"kernel32.dll", "msvcrt.dll", "bcrypt.dll"}
+    and not name.startswith("api-ms-win-crt-")
+}
+if unexpected:
+    sys.exit(f"error: {path} imports unexpected libraries: {sorted(unexpected)}")
+PY
+    if [[ "${status}" -eq 3 && "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
+        echo "[skip-synthetic] $(basename "${dll_path}")"
+        return 0
+    fi
+    if [[ "${status}" -ne 0 ]]; then
+        echo "error: invalid Windows DLL payload: ${dll_path}" >&2
+        exit 1
+    fi
+    echo "[ok] inspected PE32+ x86_64 (observe_library_init exported): $(basename "${dll_path}")"
+}
+
+inspect_windows_dll_payload "${SLICE_INSPECT}/windows.x86_64/bin/windows/x86_64/libobserve.windows.template_debug.x86_64.dll"
+inspect_windows_dll_payload "${SLICE_INSPECT}/windows.x86_64/bin/windows/x86_64/libobserve.windows.template_release.x86_64.dll"
 inspect_elf_payload "${SLICE_INSPECT}/linux.x86_64/bin/linux/x86_64/libobserve.linux.template_debug.x86_64.so" "X86-64" "0"
 inspect_elf_payload "${SLICE_INSPECT}/linux.x86_64/bin/linux/x86_64/libobserve.linux.template_release.x86_64.so" "X86-64" "0"
 inspect_macos_dylib_payload "${SLICE_INSPECT}/macos.arm64/bin/macos/arm64/libobserve.macos.template_debug.arm64.dylib"
@@ -945,12 +1031,12 @@ index = "${BASE_URL}/gpm-index.toml"
 EOF
 
 "${GPM_BIN}" --json install --all-platforms --dir "${SCRATCH_ALL}"
-validate_reassembled_gdextension "${SCRATCH_ALL}" "observe" 12
+validate_reassembled_gdextension "${SCRATCH_ALL}" "observe" 14
 if [[ ! -f "${SCRATCH_ALL}/addons/observe/bin/android/observe-android-plugin-release.aar" ]]; then
     echo "error: shared Android AAR missing after --all-platforms install" >&2
     exit 1
 fi
-echo "[ok] --all-platforms installed all 12 library entries + shared Android AAR"
+echo "[ok] --all-platforms installed all 14 library entries + shared Android AAR"
 
 echo "==> [8/12] Scratch project: idempotent repeat install check"
 git -C "${SCRATCH_ALL}" add -A
@@ -1025,6 +1111,10 @@ if [[ -e "${SCRATCH_SEL}/addons/observe/bin/android/x86_64" ]]; then
     echo "error: unselected android.x86_64 slice was installed" >&2
     exit 1
 fi
+if [[ -e "${SCRATCH_SEL}/addons/observe/bin/windows" ]]; then
+    echo "error: unselected windows.x86_64 slice was installed" >&2
+    exit 1
+fi
 if [[ -e "${SCRATCH_SEL}/addons/observe/bin/ios" ]]; then
     echo "error: unselected ios.arm64 slice was installed" >&2
     exit 1
@@ -1040,7 +1130,7 @@ SCRATCH_CUSTOM="${TMP_ROOT}/scratch-custom"
 init_scratch_project "${SCRATCH_CUSTOM}"
 cat > "${SCRATCH_CUSTOM}/addons.toml" <<EOF
 [project]
-platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "android.x86_64", "ios.arm64"]
+platforms = ["linux.x86_64", "windows.x86_64", "macos.arm64", "android.arm64", "android.x86_64", "ios.arm64"]
 
 [addons.observe]
 source = "archive"
@@ -1054,7 +1144,7 @@ if [[ -e "${SCRATCH_CUSTOM}/addons/observe" ]]; then
     echo "error: default addons/observe directory must not exist when install_as is set" >&2
     exit 1
 fi
-validate_reassembled_gdextension "${SCRATCH_CUSTOM}" "observe_custom" 12
+validate_reassembled_gdextension "${SCRATCH_CUSTOM}" "observe_custom" 14
 if grep -Fq "res://addons/observe/" "${SCRATCH_CUSTOM}/addons/observe_custom/observe.gdextension"; then
     echo "error: un-rerooted res://addons/observe/ path remains in install_as gdextension" >&2
     exit 1

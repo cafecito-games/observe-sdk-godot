@@ -3,6 +3,7 @@
 
 #include "api/observe_runtime_hub.h"
 
+#include "api/observe_noop_backend_sink.h"
 #include "api/observe_span_collector.h"
 #include "platform/observe_android_jni.h"
 #include "platform/observe_apple_bridge.h"
@@ -64,6 +65,14 @@ core::PlatformBridgeRegistration probe_default_platform_bridge(const core::Obser
 	(void)config;
 #endif
 	return reg;
+}
+
+std::shared_ptr<TelemetryBackendSink> create_default_backend_sink() {
+#if defined(OBSERVE_NOOP_RUNTIME)
+	return create_noop_backend_sink();
+#else
+	return create_delivery_engine_backend_sink();
+#endif
 }
 
 } // namespace
@@ -176,7 +185,7 @@ ObserveRuntimeHub::ObserveRuntimeHub(bool bind_process_active_registry)
 			  (void)lifecycle_.capability_registry().update_crash_provider(
 				  update.lifecycle_generation, reg);
 		  })),
-	  sink_(create_delivery_engine_backend_sink()),
+	  sink_(create_default_backend_sink()),
 	  producer_pipeline_(ProducerPipeline::Dependencies{
 		  .lifecycle = &lifecycle_,
 		  .scope_bridge = &scope_bridge_,
