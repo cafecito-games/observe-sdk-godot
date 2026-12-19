@@ -91,6 +91,7 @@ client reports, and watermark completion.
 | Target | Build | Runtime | Export/package inspection |
 | --- | --- | --- | --- |
 | Linux x86_64 | native CI | headless and native process | ELF, handler, staged slice |
+| Windows x86_64 (no-op, ADR 0011) | MinGW cross-build | headless upstream Godot on Windows | PE32+, exports, imports, staged slice |
 | macOS arm64 | macOS CI | native process | Mach-O, framework embedding, arm64 only |
 | Android x86_64 | Android CI | emulator | AAR, JNI, exported APK/AAB |
 | Android arm64-v8a | cross/native build | binary inspection; device smoke before GA | AAR and APK/AAB ABI |

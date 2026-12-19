@@ -6,9 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 
 #if defined(__APPLE__)
 #include <Security/SecRandom.h>
+#elif defined(_WIN32)
+#include <windows.h>
+
+#include <bcrypt.h>
 #elif defined(__linux__) || defined(__ANDROID__)
 #include <cerrno>
 #include <fcntl.h>
@@ -119,6 +124,15 @@ Status fill_secure_random_bytes(std::span<uint8_t> destination) {
 	if (result != errSecSuccess) {
 		return Status::failure(ErrorCode::InternalError,
 							   "SecRandomCopyBytes failed to provide secure random bytes.");
+	}
+	return Status::success();
+#elif defined(_WIN32)
+	if (destination.size() > std::numeric_limits<ULONG>::max() ||
+		!BCRYPT_SUCCESS(::BCryptGenRandom(nullptr, destination.data(),
+										  static_cast<ULONG>(destination.size()),
+										  BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+		return Status::failure(ErrorCode::InternalError,
+							   "BCryptGenRandom failed to provide secure random bytes.");
 	}
 	return Status::success();
 #elif defined(__linux__) || defined(__ANDROID__)

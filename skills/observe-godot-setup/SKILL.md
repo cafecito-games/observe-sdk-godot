@@ -24,6 +24,10 @@ platforms = ["android.arm64"]
 
 - Supported targets are `linux.x86_64`, `macos.arm64`, `android.arm64`,
   `android.x86_64`, and `ios.arm64` (device and simulator). Flag unsupported exports.
+- `windows.x86_64` is a temporary no-op: calls succeed and `delivery_succeeded` fires,
+  but nothing is sent and crashes are not captured. Add it so a game loads on Windows
+  without platform guards, tell the user Windows has no telemetry, and verify
+  delivery on another target.
 - Run `gpm install`. Let gpm resolve core, the editor host and shared Android AAR,
   and generate lock and state files. A source checkout lacks the packaged binaries.
   On Apple, the consumer's SwiftGodot addon owns framework embedding.

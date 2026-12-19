@@ -153,6 +153,22 @@ From macOS (or any Docker host) via reproducible `ubuntu:24.04` `--platform linu
 ./scripts/test-linux-platform.sh
 ```
 
+### Windows x86_64 (temporary no-op library)
+
+Cross-compile on Ubuntu 24.04 with `g++-mingw-w64-x86-64-posix`
+([ADR 0011](decisions/0011-temporary-noop-windows-build.md)):
+
+```bash
+./scripts/fetch-deps.sh godot-cpp
+scons platform=windows arch=x86_64 target=template_debug -j"$(nproc)"
+scons platform=windows arch=x86_64 target=template_release -j"$(nproc)"
+```
+
+`scripts/test-windows-noop.sh <godot-console-exe> <observe-dll>` runs the headless checks from Git
+Bash on Windows.
+
+### Linux CI
+
 Pull-request CI builds and inspects `template_debug`, then a final Linux gate reassembles the
 artifact and runs the generated Godot XML documentation drift check before publishing the payload
 used by black-box integration. Pushes to `main` and manual qualification runs build

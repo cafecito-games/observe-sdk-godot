@@ -1,0 +1,15 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="ObserveWindowsNoop"
+config/features=PackedStringArray("4.7")
+
+[observe]
+
+config/enabled=true
+config/auto_init=true
+config/endpoint="https://ingest.observe.invalid"
+config/project_id="noop-project"
+config/project_key="noop-key"

@@ -6,8 +6,9 @@ first-party Observe SDK for Godot (`addons/observe`).
 > **Scope note ([ADR 0004](decisions/0004-gdscript-gdextension-v1-scope.md)):**
 > Observe SDK v1 targets **GDScript and GDExtension parity** on Cafecito Godot
 > `v4.7.2-20261128.1` (`module_mono_enabled=no`) for Linux `x86_64`, macOS `arm64`, Android
-> `arm64-v8a`/`x86_64`, and iOS `arm64` device/simulator. Typed C# bindings and Windows/Web/Intel
-> macOS/32-bit/console targets are excluded from v1.
+> `arm64-v8a`/`x86_64`, and iOS `arm64` device/simulator. Typed C# bindings and Web/Intel
+> macOS/32-bit/console targets are excluded from v1. Windows `x86_64` is a temporary no-op build
+> that sends no telemetry ([ADR 0011](decisions/0011-temporary-noop-windows-build.md)).
 
 ## 1. Core concepts and identity mapping
 

@@ -81,6 +81,16 @@
       "extract_dir": "godot-linux-editor",
       "strip_components": 0
     },
+    "godot-windows-editor": {
+      "version": "4.7.2-stable",
+      "commit": "ed1daf0bf001b61586d9930840f2f1394092c079",
+      "url": "https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_win64.exe.zip",
+      "filename": "Godot_v4.7.2-stable_win64.exe.zip",
+      "sha256": "731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953",
+      "license": "MIT",
+      "extract_dir": "godot-windows-editor",
+      "strip_components": 0
+    },
     "gpm-darwin-arm64": {
       "version": "v0.6.1",
       "commit": "4648c73bdf33d3d99997e6b598499a62df825474",

@@ -455,6 +455,14 @@ stage_binary_file \
     "${BUILD_DIR}/android-x86_64-template_release/bin/libobserve.android.template_release.x86_64.so" \
     "${BUILD_DIR}/android/x86_64/libobserve.android.template_release.x86_64.so"
 
+stage_binary_file \
+    "bin/windows/x86_64/libobserve.windows.template_debug.x86_64.dll" \
+    "${BUILD_DIR}/windows-x86_64-template_debug/bin/libobserve.windows.template_debug.x86_64.dll"
+
+stage_binary_file \
+    "bin/windows/x86_64/libobserve.windows.template_release.x86_64.dll" \
+    "${BUILD_DIR}/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll"
+
 stage_android_aar
 stage_xcframework "template_debug"
 stage_xcframework "template_release"

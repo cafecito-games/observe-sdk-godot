@@ -22,6 +22,7 @@ Expected selectable slices:
 ```text
 core
 linux.x86_64
+windows.x86_64
 macos.arm64
 android.arm64
 android.x86_64
@@ -35,6 +36,9 @@ artifact depended on by both Android architecture slices. Consumers still declar
 iOS device and simulator entries both reduce to `ios.arm64`; the slice contains an XCFramework
 with the required device and simulator contents. There is no selectable `ios` or separate
 `ios.simulator` slice.
+
+`windows.x86_64` holds a temporary no-op library that sends no telemetry
+([ADR 0011](decisions/0011-temporary-noop-windows-build.md)).
 
 ## 3. Staged packaging
 
@@ -59,6 +63,7 @@ dist/
   gpm-index.toml
   observe-<version>-core.zip
   observe-<version>-linux.x86_64.zip
+  observe-<version>-windows.x86_64.zip
   observe-<version>-macos.arm64.zip
   observe-<version>-android.arm64.zip
   observe-<version>-android.x86_64.zip

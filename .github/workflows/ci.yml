@@ -518,6 +518,86 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  windows-noop-build:
+    name: Windows No-Op Build
+    runs-on: ubuntu-24.04
+    needs:
+      - extension-api
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64-posix \
+            scons
+
+      - name: Fetch pinned godot-cpp
+        run: ./scripts/fetch-deps.sh godot-cpp
+
+      - name: Download verified Godot extension API
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-extension-api
+          path: .cache/deps/src/godot-api
+
+      - name: Build windows-x86_64 libraries
+        run: |
+          for variant in template_debug template_release; do
+            scons platform=windows arch=x86_64 target="${variant}" -j"$(nproc)"
+          done
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-windows-build
+          path: |
+            build/windows-x86_64-template_debug/bin/*.dll
+            build/windows-x86_64-template_release/bin/*.dll
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  windows-noop-headless:
+    name: Windows No-Op Headless
+    runs-on: windows-2025
+    needs:
+      - windows-noop-build
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep repository line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-windows-build
+          path: build
+
+      - name: Fetch pinned Windows Godot editor
+        run: ./scripts/fetch-deps.sh godot-windows-editor
+
+      - name: Verify no-op runtime behavior
+        run: |
+          godot=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
+          for variant in template_debug template_release; do
+            ./scripts/test-windows-noop.sh "${godot}" \
+              "build/windows-x86_64-${variant}/bin/libobserve.windows.${variant}.x86_64.dll"
+          done
+
+      - name: Compare registered API with checked-in docs
+        run: |
+          ./scripts/check-docs-drift.sh \
+            --godot .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe \
+            --binary build/windows-x86_64-template_debug/bin/libobserve.windows.template_debug.x86_64.dll
+
   observe-black-box:
     name: Observe Black-Box Integration
     runs-on: ubuntu-24.04
@@ -1126,6 +1206,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - linux-build-headless
+      - windows-noop-headless
       - android-build-inspect
       - apple-build-inspect
     if: ${{ github.event_name != 'pull_request' }}
@@ -1138,6 +1219,12 @@ jobs:
         with:
           name: observe-linux-build
           path: .
+
+      - name: Download Windows build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: observe-windows-build
+          path: build
 
       - name: Download Android build artifacts
         uses: actions/download-artifact@v4

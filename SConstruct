@@ -158,6 +158,26 @@ def make_variant_objs(env, sources, obj_root, shared=False):
     return objs
 
 
+# Sources that need POSIX or only serve delivery and crash recovery, which a no-op runtime omits.
+NOOP_EXCLUDED_SOURCES = {
+    "observe_attachment_policy.cpp",
+    "observe_crash_recovery_coordinator.cpp",
+    "observe_delivery_backend_sink.cpp",
+    "observe_recovery_ledger.cpp",
+}
+
+
+def collect_noop_sources():
+    sources = []
+    for rel_dir in ("src/api", "src/core", "src/noop"):
+        sources.extend(
+            node
+            for node in collect_sources(rel_dir)
+            if os.path.basename(str(node)) not in NOOP_EXCLUDED_SOURCES
+        )
+    return sources + [File(os.path.join(REPO_ROOT, "src", "platform", "observe_android_jni.cpp"))]
+
+
 def build_core_libraries(
     base_env,
     build_root,
@@ -213,6 +233,7 @@ def build_core_libraries(
             File(os.path.join(REPO_ROOT, "src", "api", "observe_crash_recovery_coordinator.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_delivery_backend_sink.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_main_thread_dispatcher.cpp")),
+            File(os.path.join(REPO_ROOT, "src", "api", "observe_noop_backend_sink.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_producer_pipeline.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_runtime_hub.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_scope_bridge.cpp")),
@@ -349,7 +370,8 @@ else:
     # Apply pinned Cafecito platform defaults unless explicitly overridden.
     ARGUMENTS["custom_api_file"] = api_file
     if "debug_symbols" not in ARGUMENTS:
-        ARGUMENTS["debug_symbols"] = "yes"
+        # The no-op Windows library captures no crashes, so it has nothing to symbolicate.
+        ARGUMENTS["debug_symbols"] = "no" if ARGUMENTS.get("platform") == "windows" else "yes"
     if ARGUMENTS.get("target", "template_debug") == "template_release" and "optimize" not in ARGUMENTS:
         ARGUMENTS["optimize"] = "speed_trace"
 
@@ -374,6 +396,9 @@ else:
                 ARGUMENTS["ANDROID_HOME"] = default_sdk
     elif target_platform == "linux":
         ARGUMENTS.setdefault("arch", "x86_64")
+    elif target_platform == "windows":
+        ARGUMENTS.setdefault("arch", "x86_64")
+        ARGUMENTS.setdefault("use_mingw", "yes")
 
     # Strip Observe-only keys so godot-cpp does not emit unknown-variable warnings.
     for observe_only_key in (
@@ -448,14 +473,20 @@ else:
         observe_env.AppendUnique(LIBS=["dl"])
     elif plat == "android":
         observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id=sha1"])
+    elif plat == "windows":
+        observe_env.Append(CPPDEFINES=["OBSERVE_NOOP_RUNTIME"])
+        observe_env.AppendUnique(LIBS=["bcrypt"])
 
-    libs = build_core_libraries(
-        observe_env,
-        build_root,
-        include_integrations=True,
-        is_apple=(plat in ("macos", "ios")),
-        is_linux=(plat == "linux"),
-    )
+    is_noop = plat == "windows"
+    libs = None
+    if not is_noop:
+        libs = build_core_libraries(
+            observe_env,
+            build_root,
+            include_integrations=True,
+            is_apple=(plat in ("macos", "ios")),
+            is_linux=(plat == "linux"),
+        )
 
     api_env = observe_env.Clone()
     api_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
@@ -464,25 +495,32 @@ else:
 
     obj_root = os.path.join(build_root, "obj")
     api_objs = make_variant_objs(
-        api_env, collect_sources("src/api"), obj_root, shared=(plat != "ios")
+        api_env,
+        collect_noop_sources() if is_noop else collect_sources("src/api"),
+        obj_root,
+        shared=(plat != "ios"),
     )
-    if plat == "linux":
+    if plat in ("linux", "windows"):
         godot_cpp_nodes = [lib for lib in env.get("LIBS", []) if isinstance(lib, SCons.Node.Node)]
         if godot_cpp_nodes:
             observe_env.Depends(api_objs, godot_cpp_nodes)
-            if libs["integrations"] is not None:
+            if libs is not None and libs["integrations"] is not None:
                 observe_env.Depends(list(libs["integrations"][0].sources), godot_cpp_nodes)
 
     lib_name = "libobserve{}{}".format(env["suffix"], env["SHLIBSUFFIX"])
     bin_path = os.path.join(build_root, "bin", lib_name)
 
-    static_libs = [
-        libs["integrations"],
-        libs["transport"],
-        libs["wire"],
-        libs["platform"],
-        libs["core"],
-    ]
+    static_libs = (
+        []
+        if is_noop
+        else [
+            libs["integrations"],
+            libs["transport"],
+            libs["wire"],
+            libs["platform"],
+            libs["core"],
+        ]
+    )
 
     if plat == "ios":
         # iOS GDExtensions are packaged as static libraries inside an XCFramework.
