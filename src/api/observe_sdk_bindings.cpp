@@ -22,6 +22,11 @@ static_assert(static_cast<int32_t>(ObserveSDK::LOGGER_MASK_MESSAGE) ==
 			  static_cast<int32_t>(core::logger_mask::kMessage));
 
 void ObserveSDK::_bind_methods() {
+#if defined(OBSERVE_NOOP_RUNTIME)
+	extern int64_t windows_crash_probe();
+	godot::ClassDB::bind_static_method("ObserveSDK", godot::D_METHOD("windows_crash_probe"),
+									 &windows_crash_probe);
+#endif
 	// Lifecycle and inspection
 	godot::ClassDB::bind_method(godot::D_METHOD("initialize", "options"), &ObserveSDK::initialize,
 								DEFVAL(godot::Ref<ObserveOptions>()));

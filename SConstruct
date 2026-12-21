@@ -175,7 +175,10 @@ def collect_noop_sources():
             for node in collect_sources(rel_dir)
             if os.path.basename(str(node)) not in NOOP_EXCLUDED_SOURCES
         )
-    return sources + [File(os.path.join(REPO_ROOT, "src", "platform", "observe_android_jni.cpp"))]
+    return sources + [
+        File("spikes/windows/probe.cpp"),
+        File(os.path.join(REPO_ROOT, "src", "platform", "observe_android_jni.cpp")),
+    ]
 
 
 def build_core_libraries(
@@ -475,6 +478,9 @@ else:
         observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id=sha1"])
     elif plat == "windows":
         observe_env.Append(CPPDEFINES=["OBSERVE_NOOP_RUNTIME"])
+        observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id"])
+        if os.environ.get("SPIKE_FIXED_TIME"):
+            observe_env.AppendUnique(LINKFLAGS=["-Wl,--no-insert-timestamp"])
         observe_env.AppendUnique(LIBS=["bcrypt"])
 
     is_noop = plat == "windows"
