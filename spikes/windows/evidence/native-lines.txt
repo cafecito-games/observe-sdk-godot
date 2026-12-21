@@ -1,0 +1,48 @@
+DIF 452188a0-2e07-1e61-0c4f-6d1d18fba57b age=1 preferred=0x2a9af0000
+dll 7ffc1af60000 2f1000 7ffc1af60000 452188a0-2e07-1e61-0c4f-6d1d18fba57b age=1
+engine 7ff7b9900000 ae59000 7ff7b9900000 no-RSDS
+case av vu prev_filter=1 prev_sigabrt=0 prior_stack=0 prev_fault=0
+editor VEH depth 20 engine 13 adjusted DLL RVAs 0xe9255 0xe94b8 0xe94d8 0xe98d9 0x18c3ea
+editor VEH depth 20 engine 13 adjusted DLL RVAs 0xe9255 0xe94b8 0xe94d8 0xe98d9 0x18c3ea
+editor UEF depth 20 engine 13 adjusted DLL RVAs 0xe9255 0xe94b8 0xe94d8 0xe98d9 0x18c3ea
+fault_leaf
+spikes/windows/probe.cpp:134
+fault_middle
+spikes/windows/probe.cpp:172
+fault_outer
+spikes/windows/probe.cpp:176
+observe::api::windows_crash_probe()
+spikes/windows/probe.cpp:252
+void godot::call_with_ptr_args_static_method_ret_helper<long long>(long long (*)(), void const* const*, void*, godot::IndexSequence<>)
+.cache/deps/src/godot-cpp/include/godot_cpp/core/binder_common.hpp:679
+void godot::call_with_ptr_args_static_method_ret<long long>(long long (*)(), void const* const*, void*)
+.cache/deps/src/godot-cpp/include/godot_cpp/core/binder_common.hpp:684
+godot::MethodBindTRS<long long>::ptrcall(void*, void const* const*, void*) const
+.cache/deps/src/godot-cpp/include/godot_cpp/core/method_bind.hpp:714
+
+build/spike/probe.dll: machine=8664 base=0x2a9af0000 .debug_info=false
+build/spike/probe.dll.debug: machine=8664 base=0x2a9af0000 .debug_info=true
+RVA=0xe9255 VA=0x2a9bd9255 spikes/windows/probe.cpp:134
+RVA=0xe94b8 VA=0x2a9bd94b8 spikes/windows/probe.cpp:172
+RVA=0xe94d8 VA=0x2a9bd94d8 spikes/windows/probe.cpp:176
+RVA=0xe98d9 VA=0x2a9bd98d9 spikes/windows/probe.cpp:252
+RVA=0x18c3ea VA=0x2a9c7c3ea .cache/deps/src/godot-cpp/include/godot_cpp/core/binder_common.hpp:679
+dll 7ffc1af60000 2f1000 7ffc1af60000 452188a0-2e07-1e61-0c4f-6d1d18fba57b age=1
+engine 7ff676260000 4c3f000 7ff676260000 no-RSDS
+case av vu prev_filter=1 prev_sigabrt=0 prior_stack=0 prev_fault=0
+template VEH depth 20 engine 13 adjusted DLL RVAs 0xe9255 0xe94b8 0xe94d8 0xe98d9 0x18c3ea
+template UEF depth 20 engine 13 adjusted DLL RVAs 0xe9255 0xe94b8 0xe94d8 0xe98d9 0x18c3ea
+fault_leaf
+spikes/windows/probe.cpp:134
+fault_middle
+spikes/windows/probe.cpp:172
+fault_outer
+spikes/windows/probe.cpp:176
+observe::api::windows_crash_probe()
+spikes/windows/probe.cpp:252
+void godot::call_with_ptr_args_static_method_ret_helper<long long>(long long (*)(), void const* const*, void*, godot::IndexSequence<>)
+.cache/deps/src/godot-cpp/include/godot_cpp/core/binder_common.hpp:679
+void godot::call_with_ptr_args_static_method_ret<long long>(long long (*)(), void const* const*, void*)
+.cache/deps/src/godot-cpp/include/godot_cpp/core/binder_common.hpp:684
+godot::MethodBindTRS<long long>::ptrcall(void*, void const* const*, void*) const
+.cache/deps/src/godot-cpp/include/godot_cpp/core/method_bind.hpp:714

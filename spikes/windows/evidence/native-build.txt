@@ -1,0 +1,153 @@
+x86_64-w64-mingw32-g++ (GCC) 13-posix
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+GNU ld (GNU Binutils) 2.41.90.20240122
+Copyright (C) 2024 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or (at your option) a later version.
+This program has absolutely no warranty.
+Compiling shared src/api/register_types.cpp ...
+Linking Shared Library build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ...
+scons: done building targets.
+default link 1
+== build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ==
+f8706d6e7638d47d1bfaada282f564074965ebcb704932294a1489b3b8446f4e  build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll: PE32+ executable (DLL) (console) x86-64, for MS Windows, 23 sections
+Time/Date		Mon Dec 21 23:49:37 2026
+ImageBase		00000002a9af0000
+SizeOfImage		04afd000
+Entry 6 0000000000294000 0000001c Debug Directory
+	DLL Name: bcrypt.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+Time/Date stamp 		6b29bb0f
+  2        CodeView 00000019 0029401c 0029141c
+(format RSDS signature c64d33fe1363f18465e22ff5c77a2dcd age 1 pdb (none))
+
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll:     file format pei-x86-64
+
+Contents of section .buildid:
+ 2a9d84000 00000000 00000000 00000000 02000000  ................
+ 2a9d84010 19000000 1c402900 1c142900 52534453  .....@)...).RSDS
+ 2a9d84020 fe334dc6 631384f1 65e22ff5 c77a2dcd  .3M.c...e./..z-.
+ 2a9d84030 01000000 00                          .....
+Linking Shared Library build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ...
+Building compilation database build/windows-x86_64-template_release/compile_commands.json
+scons: done building targets.
+default link 2
+== build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ==
+6c4fc49f1551d673ba0da9f6a9886efc75844f2c908987e218a0e03075444f2b  build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll: PE32+ executable (DLL) (console) x86-64, for MS Windows, 23 sections
+Time/Date		Mon Dec 21 23:49:45 2026
+ImageBase		00000002a9af0000
+SizeOfImage		04afd000
+Entry 6 0000000000294000 0000001c Debug Directory
+	DLL Name: bcrypt.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+Time/Date stamp 		6b29bb17
+  2        CodeView 00000019 0029401c 0029141c
+(format RSDS signature fae973925fe65eb44de3638172d4c301 age 1 pdb (none))
+
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll:     file format pei-x86-64
+
+Contents of section .buildid:
+ 2a9d84000 00000000 00000000 00000000 02000000  ................
+ 2a9d84010 19000000 1c402900 1c142900 52534453  .....@)...).RSDS
+ 2a9d84020 9273e9fa e65fb45e 4de36381 72d4c301  .s..._.^M.c.r...
+ 2a9d84030 01000000 00                          .....
+Linking Shared Library build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ...
+Building compilation database build/windows-x86_64-template_release/compile_commands.json
+scons: done building targets.
+fixed link 1
+== build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ==
+c8232514f9d313e9e3fd194a2a977da1c9be6501fd9ac808b69b19711b338fce  build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll: PE32+ executable (DLL) (console) x86-64, for MS Windows, 23 sections
+Time/Date		Thu Jan  1 00:00:00 1970
+ImageBase		00000002a9af0000
+SizeOfImage		04afd000
+Entry 6 0000000000294000 0000001c Debug Directory
+	DLL Name: bcrypt.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+Time/Date stamp 		0
+  2        CodeView 00000019 0029401c 0029141c
+(format RSDS signature 452188a02e071e610c4f6d1d18fba57b age 1 pdb (none))
+
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll:     file format pei-x86-64
+
+Contents of section .buildid:
+ 2a9d84000 00000000 00000000 00000000 02000000  ................
+ 2a9d84010 19000000 1c402900 1c142900 52534453  .....@)...).RSDS
+ 2a9d84020 a0882145 072e611e 0c4f6d1d 18fba57b  ..!E..a..Om....{
+ 2a9d84030 01000000 00                          .....
+Linking Shared Library build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ...
+Building compilation database build/windows-x86_64-template_release/compile_commands.json
+scons: done building targets.
+fixed link 2
+== build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll ==
+c8232514f9d313e9e3fd194a2a977da1c9be6501fd9ac808b69b19711b338fce  build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll: PE32+ executable (DLL) (console) x86-64, for MS Windows, 23 sections
+Time/Date		Thu Jan  1 00:00:00 1970
+ImageBase		00000002a9af0000
+SizeOfImage		04afd000
+Entry 6 0000000000294000 0000001c Debug Directory
+	DLL Name: bcrypt.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+Time/Date stamp 		0
+  2        CodeView 00000019 0029401c 0029141c
+(format RSDS signature 452188a02e071e610c4f6d1d18fba57b age 1 pdb (none))
+
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll:     file format pei-x86-64
+
+Contents of section .buildid:
+ 2a9d84000 00000000 00000000 00000000 02000000  ................
+ 2a9d84010 19000000 1c402900 1c142900 52534453  .....@)...).RSDS
+ 2a9d84020 a0882145 072e611e 0c4f6d1d 18fba57b  ..!E..a..Om....{
+ 2a9d84030 01000000 00                          .....
+== build/spike/probe.dll ==
+3707b23140c8e4d44100813437c34c25c7a146f197bb215671ea81dddf4d364c  build/spike/probe.dll
+build/spike/probe.dll: PE32+ executable (DLL) (console) x86-64, for MS Windows, 13 sections
+Time/Date		Mon Dec 21 23:50:02 2026
+ImageBase		00000002a9af0000
+SizeOfImage		002f1000
+Entry 6 0000000000294000 0000001c Debug Directory
+	DLL Name: bcrypt.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+Time/Date stamp 		0
+  2        CodeView 00000019 0029401c 0029121c
+(format RSDS signature 452188a02e071e610c4f6d1d18fba57b age 1 pdb (none))
+
+build/spike/probe.dll:     file format pei-x86-64
+
+Contents of section .buildid:
+ 2a9d84000 00000000 00000000 00000000 02000000  ................
+ 2a9d84010 19000000 1c402900 1c122900 52534453  .....@)...).RSDS
+ 2a9d84020 a0882145 072e611e 0c4f6d1d 18fba57b  ..!E..a..Om....{
+ 2a9d84030 01000000 00                          .....
+== build/spike/probe.dll.debug ==
+822da9bb2c4c3f375f5f0ca2a7f1ad4d097d459d3ffa3f936ca3c8baa898791f  build/spike/probe.dll.debug
+build/spike/probe.dll.debug: PE32+ executable (DLL) (console) x86-64, for MS Windows, 23 sections
+Time/Date		Mon Dec 21 23:50:02 2026
+ImageBase		00000002a9af0000
+SizeOfImage		04afd000
+Entry 6 0000000000294000 0000001c Debug Directory
+  2        CodeView 00000019 0029401c 0000061c
+(format RSDS signature 452188a02e071e610c4f6d1d18fba57b age 1 pdb (none))
+
+build/spike/probe.dll.debug:     file format pei-x86-64
+
+Contents of section .buildid:
+ 2a9d84000 00000000 00000000 00000000 02000000  ................
+ 2a9d84010 19000000 1c402900 1c060000 52534453  .....@).....RSDS
+ 2a9d84020 a0882145 072e611e 0c4f6d1d 18fba57b  ..!E..a..Om....{
+ 2a9d84030 01000000 00                          .....
+  3 .buildid      00000035  00000002a9d84000  00000002a9d84000  00291200  2**2
+  4 .pdata        00019c68  00000002a9d85000  00000002a9d85000  00291400  2**2
+  5 .xdata        00031a48  00000002a9d9f000  00000002a9d9f000  002ab200  2**2
+ 12 .gnu_debuglink 00000014  00000002a9de0000  00000002a9de0000  002e1600  2**2
+        "command": "x86_64-w64-mingw32-g++ -o build/windows-x86_64-template_release/obj/spikes/windows/probe.os -c -std=c++20 -Wwrite-strings -fvisibility=hidden -gdwarf-4 -g2 -O2 -isystem .cache/deps/src/godot-cpp/include -isystem .cache/deps/src/godot-cpp/gen/include -fvisibility-inlines-hidden -Wall -Wextra -Werror -fPIC -fPIC -DWINDOWS_ENABLED -DTHREADS_ENABLED -DNDEBUG -DGDEXTENSION -DOBSERVE_NOOP_RUNTIME -Isrc spikes/windows/probe.cpp",

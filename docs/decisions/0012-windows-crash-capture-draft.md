@@ -1,8 +1,8 @@
 # Draft ADR 0012 — Windows x86_64 native crash capture and PE identity
 
-- Status — proposed for [#58](https://github.com/cafecito-games/observe-sdk-godot/issues/58), pending native verification
+- Status — proposed for [#58](https://github.com/cafecito-games/observe-sdk-godot/issues/58) after the native spike
 - Date — 2026-12-21
-- Evidence — [spike #53](../../spikes/windows/README.md)
+- Evidence — [spike #53](../../spikes/windows/native.md)
 - Existing contract — ADR 0006 governs local unwinding. ADR 0011 remains in force until #59 ships.
 
 ## Decision
@@ -45,8 +45,8 @@ flags off until the complete runtime passes the existing recovery contract.
   Pre-open a private synchronous write-through file per launch under a verified
   directory. Freeze the launch and session identities, release, environment
   and image generation before arming capture.
-- Prefer a chained top-level unhandled exception filter (UEF) if native tests
-  confirm that it sees the target faults under both hosts. Forward the original
+- Chain the top-level unhandled exception filter (UEF) for AV and illegal
+  instructions as observed under both native hosts. Forward the original
   pointers and return the prior filter's disposition, or continue search.
   Preserve the application's handler and exit behavior. Treat a resumed fault
   as handled. A prior filter may terminate without returning, so test that
@@ -95,5 +95,5 @@ DLL, registry setup and per-process lifecycle. It changes the deployment model.
 
 The SDK and godot-cpp can share one PE ID. Named Godot engine frames require
 a separate engine build with matching symbols. Keep that as an explicit
-dependency. Native Windows results, a working PE uploader, engine symbols and
+dependency. A working PE uploader, qualified engine symbols and
 live crash recovery remain release gates.

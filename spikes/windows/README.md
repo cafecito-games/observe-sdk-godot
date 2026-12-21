@@ -2,22 +2,14 @@
 
 **Disposable branch only. Never merge or ship this DLL.** Based on
 `88ab620`. [#53](https://github.com/cafecito-games/observe-sdk-godot/issues/53)
-remains open pending the native `windows-2025` run. The compiler and PE results
-below are from Ubuntu 24.04. The runtime observations use Wine 11 and do **not**
-qualify native Windows. [Draft ADR 0012](../../docs/decisions/0012-windows-crash-capture-draft.md)
-records the proposed backend and the unresolved gates.
+passed its [native Windows checks](native.md). That report supersedes the
+Wine observations below for hook choice, fault coverage and exit status.
+[Draft ADR 0012](../../docs/decisions/0012-windows-crash-capture-draft.md)
+records the proposed backend. See [the implementation plan](next.md)
+and [#58](https://github.com/cafecito-games/observe-sdk-godot/issues/58)
+for current dependencies.
 
-## What can proceed
-
-- [observe#534](https://github.com/cafecito-games/observe/issues/534) can implement
-  PE discovery, identity, pairing and address conversion now. The stock
-  `debug/pe` reader worked on both layouts.
-- [#54](https://github.com/cafecito-games/observe-sdk-godot/issues/54) can start
-  independently. See [the suite probe and filesystem design notes](next.md).
-- [#58](https://github.com/cafecito-games/observe-sdk-godot/issues/58) can split
-  image, artifact and build work. Keep handler selection provisional. **Add an
-  engine-symbol dependency** before promising named engine frames. Neither of
-  the specified engines can satisfy that requirement as shipped.
+## Earlier local experiments
 
 ## 1. Which debug ID works?
 
