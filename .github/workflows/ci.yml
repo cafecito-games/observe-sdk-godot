@@ -173,6 +173,56 @@ jobs:
           scons tests_only=yes use_tsan=yes require_libunwind=yes -j"$(nproc)"
           ./scripts/run-cpp-tests.sh build/core-tsan/bin
 
+  windows-core-build:
+    name: Windows Core Test Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test Windows selection and failure handling
+        run: python3 tests/scripts/test_windows_cpp_tests.py
+
+      - name: Install MinGW-w64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix scons
+
+      - name: Cross-build and check the selected doctest executables
+        run: |
+          ./scripts/fetch-deps.sh doctest
+          scons tests_only=yes platform=windows -j"$(nproc)"
+          python3 scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin --check-only
+
+      - name: Upload Windows doctest executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: observe-windows-core-tests
+          path: build/windows-x86_64-tests/bin
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  windows-core-tests:
+    name: Windows Core Tests
+    runs-on: windows-2025
+    needs: windows-core-build
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve wire fixtures byte-for-byte
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: observe-windows-core-tests
+          path: build/windows-x86_64-tests/bin
+
+      - name: Run every selected Windows doctest executable
+        run: python scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin
+
   extension-api:
     name: Verified Godot Extension API
     runs-on: ubuntu-24.04

@@ -153,6 +153,40 @@ From macOS (or any Docker host) via reproducible `ubuntu:24.04` `--platform linu
 ./scripts/test-linux-platform.sh
 ```
 
+### Windows x86_64 core tests
+
+On Ubuntu 24.04, install `g++-mingw-w64-x86-64-posix` and `scons`. This build uses
+the POSIX-thread MinGW-w64 compiler and links the C++ runtime statically.
+
+```bash
+./scripts/fetch-deps.sh doctest
+scons tests_only=yes platform=windows -j"$(nproc)"
+python3 scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin --check-only
+```
+
+Copy the entire checked directory to the same path in a fresh Windows checkout of
+the same commit. Preserve the wire fixtures as bytes (`git -c core.autocrlf=false clone ...`).
+From Git Bash with Python on PATH, run
+
+```bash
+python scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin
+```
+
+CI runs those steps on `ubuntu-24.04` and `windows-2025`. Both checks require every
+selected executable and wire fixture before any test can run. The runner starts
+each suite from the checkout root, so `tests/fixtures/wire` resolves on Windows.
+An unexpected file in the output directory also fails the check. Start with a
+clean directory after removing or renaming a suite.
+
+To enable another suite, add its `tests/<group>/test_<name>.cpp` path to `SUITES`
+in [scripts/windows_cpp_tests.py](../scripts/windows_cpp_tests.py). Add any newly
+portable library sources to `LIBRARY_SOURCES` there. SCons, the upload check and
+the native runner share this selection. Run `python3 tests/scripts/test_windows_cpp_tests.py`
+on Linux and repeat both steps above. Keep test filenames unique across groups.
+The configuration and storage suites still depend on POSIX filesystem operations,
+and the automatic metrics suite needs Windows resident memory reporting.
+The normal Linux and macOS builds continue to discover all host suites.
+
 ### Windows x86_64 (temporary no-op library)
 
 Cross-compile on Ubuntu 24.04 with `g++-mingw-w64-x86-64-posix`
