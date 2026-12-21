@@ -81,6 +81,23 @@
       "extract_dir": "godot-linux-editor",
       "strip_components": 0
     },
+    "godot-windows-candidate": {
+      "version": "v4.7.2-20261221.1",
+      "commit": "a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7",
+      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261221.1/SHA256SUMS.txt",
+      "filename": "SHA256SUMS.txt",
+      "sha256": "cb043a8e358c9a58f5f282c40cb22fb697e4825af5c915b40caba8c33379a8d4",
+      "license": "MIT",
+      "extract_dir": "godot-windows-candidate",
+      "assets": {
+        "relink-kit-windows-template_debug-x86_64-executable.tar.zst": "61750587de18cc61b74b1df6a47acc1840bc57b386d2ad446e69cbfcad41b679",
+        "relink-kit-windows-template_release-x86_64-executable.tar.zst": "ae208298f8ae663de2d4f1880af8a951da0d41ca013b3a2b442298ef265d3e1a",
+        "windows-template_debug-native-symbols.zip": "fb27849bcc5ccb9e75a6d333261d6fb824d3448dff62d3aba38a259371592aaa",
+        "windows-template_debug.zip": "abb2342260cc53fdf58dd08d34e9d1f56314f57b2c6b7e9e39ff09b65d1d113a",
+        "windows-template_release-native-symbols.zip": "a469a04984f242acb8a808bcc9e021d68921e55f2e10c75431d4d0f99b509f12",
+        "windows-template_release.zip": "d44e04519446c59def27754de253ee4c8839b276d92ffe71306adf56f118873a"
+      }
+    },
     "godot-windows-editor": {
       "version": "4.7.2-stable",
       "commit": "ed1daf0bf001b61586d9930840f2f1394092c079",

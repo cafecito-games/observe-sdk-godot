@@ -61,6 +61,12 @@ tasks:
             xcrun swift test --package-path apple
         fi
 
+  test:windows:templates:
+    desc: Verify the Windows candidate templates, debug companions and Relink Kits
+    cmds:
+      - ./scripts/run-python.sh tests/scripts/test_windows_templates.py
+      - ./scripts/fetch-deps.sh godot-windows-candidate
+
   test:sanitizers:
     desc: Build and run core C++ doctest unit tests under AddressSanitizer and ThreadSanitizer
     cmds:

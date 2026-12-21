@@ -101,6 +101,32 @@ client reports, and watermark completion.
 Unsupported architectures are negative-tested: no accidental universal macOS claim, Intel slice,
 32-bit Android library, or unsupported manifest entry may appear.
 
+### Windows export template qualification
+
+On Linux, run `task test:windows:templates` twice. The first run checks the
+[candidate pins](dependencies.md#windows-x86_64-export-candidate-qualification-only)
+and stages both variants together. A repeat run rechecks every archive and
+compares fresh extractions with the earlier files. A mismatch stops verification
+without replacing the cache. Use `OBSERVE_DEPS_CACHE` to select a fresh directory.
+
+Manual CI runs publish the verified pairs as `windows-template-candidate`.
+Use `<tag>/<target>/godot.windows.<target>.x86_64.exe` as the export template
+and keep its adjacent `.exe.debug` outside the game for symbol upload. Locally
+the same tree is under `.cache/deps/src/godot-windows-candidate/`. The
+`archives/` directory under the tag holds the original kits and ZIPs.
+The shipping no-op build and editor smoke test remain governed by ADR 0011.
+
+After a relink, verify the new pair with
+`./scripts/run-python.sh scripts/windows_templates.py --pair "$EXE" "$EXE.debug"`.
+The verifier checks CodeView identity, architecture, preferred base, unwind
+data and GNU debug link CRC. It resolves `widechar_main` and its caller
+`_main` using the companion's preferred virtual addresses. A companion from
+the original template must fail against a different final link.
+
+The live export job in [#66](https://github.com/cafecito-games/observe-sdk-godot/issues/66)
+must still boot the exported game on `windows-2025`, check generated symbol
+cache sizes against the pinned server limit and confirm the stored frames via Query.
+
 ## 4. Crash, hang, and ANR verification
 
 Each applicable runtime test uses a subprocess or automation harness so the test runner survives.

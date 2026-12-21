@@ -37,6 +37,19 @@ The Cafecito release has no Windows editor, so CI loads the no-op Windows librar
 commit `ed1daf0bf001b61586d9930840f2f1394092c079`: `Godot_v4.7.2-stable_win64.exe.zip`, 86,013,866
 bytes, SHA-256 `731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953`.
 
+### Windows x86_64 export candidate (qualification only)
+
+The `godot-windows-candidate` entry in `scripts/deps-manifest.json` pins the
+[Cafecito Godot release](https://github.com/cafecito-games/godot/releases/tag/v4.7.2-20261221.1)
+from commit `a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7` (MIT). The entry pins
+`SHA256SUMS.txt` and all six asset digests. Each variant needs its stripped
+EXE, detached PE companion and Relink Kit. Keep this candidate separate from
+the production engine and extension API pins and the upstream editor above.
+
+Run `task test:windows:templates` on Linux with MinGW-w64 x86_64 GCC and binutils,
+`curl` and `zstd`. The [qualification procedure](testing-strategy.md#windows-export-template-qualification)
+describes the files and the check required after a final relink.
+
 ## Crash and platform dependencies
 
 | Input | Pinned identity | Status | Verification & provenance |
