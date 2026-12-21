@@ -1,0 +1,82 @@
+Ubuntu 24.04, GCC 13-posix, Wine 11.0. Developer experiment only.
+COMPILE FAIL src/core/observe_attachment_policy.cpp
+COMPILE FAIL src/platform/observe_fs.cpp
+COMPILE FAIL src/core/observe_recovery_ledger.cpp
+COMPILE FAIL src/platform/observe_crash_android.cpp
+COMPILE FAIL src/platform/observe_crash_linux.cpp
+COMPILE FAIL src/transport/observe_spool.cpp
+COMPILE FAIL tests/core/test_attachments_policy.cpp
+COMPILE FAIL tests/core/test_config_lifecycle.cpp
+COMPILE FAIL tests/core/test_recovery_ledger.cpp
+COMPILE FAIL tests/transport/test_spool_defaults.cpp
+LINK FAIL tests/api/test_noop_backend_sink.cpp
+LINK FAIL tests/api/test_crash_recovery.cpp
+LINK FAIL tests/api/test_runtime_collaborators.cpp
+RUN FAIL tests/core/test_auto_metrics.cpp
+PASS tests/core/test_foundation.cpp
+LINK FAIL tests/api/test_runtime_hub.cpp
+LINK FAIL tests/api/test_span_collector.cpp
+PASS tests/core/test_lifecycle_tracer.cpp
+PASS tests/core/test_logger_throttle.cpp
+PASS tests/core/test_tracing_sessions.cpp
+LINK FAIL tests/platform/test_android_crash.cpp
+RUN FAIL tests/core/test_records_scope.cpp
+PASS tests/platform/test_apple_bridge.cpp
+LINK FAIL tests/platform/test_linux_crash.cpp
+LINK FAIL tests/transport/test_attempt_runner.cpp
+PASS tests/transport/test_client_report_coordinator.cpp
+PASS tests/transport/test_batch_builder.cpp
+PASS tests/transport/test_delivery_scheduler.cpp
+PASS tests/transport/test_flush_tracker.cpp
+LINK FAIL tests/transport/test_delivery_engine.cpp
+PASS tests/transport/test_shutdown_policy.cpp
+LINK FAIL tests/transport/test_spool_coordinator.cpp
+PASS tests/wire/test_wire_encoder.cpp
+== Test counts ==
+.cache/allow/test_apple_bridge.run:[doctest] test cases:  10 |  10 passed | 0 failed | 0 skipped
+.cache/allow/test_auto_metrics.run:[doctest] test cases:     8 |     6 passed |  2 failed | 0 skipped
+.cache/allow/test_batch_builder.run:[doctest] test cases:   6 |   6 passed | 0 failed | 0 skipped
+.cache/allow/test_client_report_coordinator.run:[doctest] test cases:  4 |  4 passed | 0 failed | 0 skipped
+.cache/allow/test_delivery_scheduler.run:[doctest] test cases:  4 |  4 passed | 0 failed | 0 skipped
+.cache/allow/test_flush_tracker.run:[doctest] test cases:    7 |    7 passed | 0 failed | 0 skipped
+.cache/allow/test_foundation.run:[doctest] test cases:  5 |  5 passed | 0 failed | 0 skipped
+.cache/allow/test_lifecycle_tracer.run:[doctest] test cases:   9 |   9 passed | 0 failed | 0 skipped
+.cache/allow/test_logger_throttle.run:[doctest] test cases:   9 |   9 passed | 0 failed | 0 skipped
+.cache/allow/test_shutdown_policy.run:[doctest] test cases:  3 |  3 passed | 0 failed | 0 skipped
+.cache/allow/test_tracing_sessions.run:[doctest] test cases:   9 |   9 passed | 0 failed | 0 skipped
+.cache/allow/test_wire_encoder.run:[doctest] test cases:   9 |   9 passed | 0 failed | 0 skipped
+== Representative failures ==
+tests/core/test_attachments_policy.cpp:240:19: error: ‘::mkfifo’ has not been declared
+tests/core/test_config_lifecycle.cpp:739:40: error: cannot convert ‘const std::filesystem::__cxx11::path::value_type*’ {aka ‘const wchar_t*’} to ‘const char*’
+tests/core/test_recovery_ledger.cpp:537:27: error: ‘::mkfifo’ has not been declared
+tests/transport/test_spool_defaults.cpp:55:35: error: cannot convert ‘const std::filesystem::__cxx11::path::value_type*’ {aka ‘const wchar_t*’} to ‘const char*’
+[doctest] doctest version is "2.5.3"
+[doctest] run with "--help" for options
+===============================================================================
+tests/core/test_auto_metrics.cpp:346:
+TEST CASE:  OS resident memory query and /proc/self/statm parser behave accurately
+
+tests/core/test_auto_metrics.cpp:348: FATAL ERROR: REQUIRE( rss.has_value() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+tests/core/test_auto_metrics.cpp:371:
+TEST CASE:  Concurrent scheduler, reservoir, and OS RSS queries are thread-safe
+
+tests/core/test_auto_metrics.cpp:398: ERROR: CHECK( rss.has_value() ) is NOT correct!
+  values: CHECK( false )
+
+tests/core/test_auto_metrics.cpp:398: ERROR: CHECK( rss.has_value() ) is NOT correct!
+== records/scope, excluding the concurrency case ==
+[doctest] doctest version is "2.5.3"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:   5 |   5 passed | 0 failed | 1 skipped
+[doctest] assertions: 221 | 221 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== records/scope, only the concurrency case ==
+wine: Unhandled page fault on write access to 0000000000000008 at address 00006FFFFFC524EC (thread 0270), starting debugger...
+== Three further whole-suite runs ==
+wine: Unhandled page fault on write access to 0000000000000008 at address 00006FFFFFC524EC (thread 0174), starting debugger...
+wine: Unhandled page fault on write access to 0000000000000008 at address 00006FFFFFC4FB32 (thread 0204), starting debugger...
+wine: Unhandled page fault on write access to 0000000000000008 at address 00006FFFFFC524EC (thread 021c), starting debugger...

@@ -1,0 +1,89 @@
+== Pinned assets and PE directories ==
+731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953  .cache/assets/editor.zip
+f76eb14cb756176cad1424317b7159fb65a89402e10379fc49421c56b4445bbd  .cache/assets/template.zip
+41187d6b3a938bad3b019a88c5d9cbbd77f01cf09d9955833c31bc4280a28776  .cache/assets/kit.tar.zst
+.cache/assets/Godot_v4.7.2-stable_win64.exe
+ImageBase		0000000140000000
+SizeOfImage		0ae59000
+Entry 3 000000000a6a0000 0027657c Exception Directory [.pdata]
+Entry 6 0000000000000000 00000000 Debug Directory
+	DLL Name: msvcrt.dll
+  3 .pdata        0027657c  000000014a6a0000  000000014a6a0000  0a69e200  2**2
+  4 .xdata        0028b404  000000014a917000  000000014a917000  0a914800  2**2
+.cache/assets/godot.windows.template_release.x86_64.exe
+ImageBase		0000000140000000
+SizeOfImage		04c3f000
+Entry 3 00000000046f7000 0018ae84 Exception Directory [.pdata]
+Entry 6 0000000000000000 00000000 Debug Directory
+	DLL Name: msvcrt.dll
+  4 .pdata        0018ae84  00000001446f7000  00000001446f7000  046f4800  2**2
+  5 .xdata        0018f374  0000000144882000  0000000144882000  0487f800  2**2
+== Relink kit ==
+{'linker': 'x86_64-w64-mingw32-g++', 'flags': ['-Wl,--subsystem,windows', '-static', '-Wl,--stack,8388608', '-s', '-O3', '-Wl,--entry=ShimMainCRTStartup'], 'frameworks': [], 'framework_paths': [], 'lib_paths': [], 'is_msvc': False}
+1660 loose objects, 54 archives
+0 DWARF info or line sections
+== Rebuild from fresh godot-cpp tarball, fixed timestamps ==
+0e4febfb3618c17ae715a077d728db82570528f54d44b11d4bf26d830d5320d3  build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll
+0e4febfb3618c17ae715a077d728db82570528f54d44b11d4bf26d830d5320d3  .cache/archives-copy/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll
+== Repeated objcopy, strip and debuglink, all with -p ==
+397cda8d74439eed6a3c5c0efc3e0b8e919e4ec86fe91fd93eb364e9544764a2  .cache/p1/probe.dll
+8cba748fbb1c6b3ef809bbeece76466a4a0737dfd10dc3569d5fa0980b3bae6b  .cache/p1/probe.dll.debug
+397cda8d74439eed6a3c5c0efc3e0b8e919e4ec86fe91fd93eb364e9544764a2  .cache/p2/probe.dll
+8cba748fbb1c6b3ef809bbeece76466a4a0737dfd10dc3569d5fa0980b3bae6b  .cache/p2/probe.dll.debug
+== No --build-id, with DWARF (control) ==
+Entry 6 0000000000000000 00000000 Debug Directory
+ 12 .debug_info   00007cd7  00000002c33ae000  00000002c33ae000  00003800  2**0
+== Imports and calls within save, capture and the diagnostic signal relay ==
+  76:	ff 15 00 00 00 00    	call   *0x0(%rip)        # 7c <observe::api::(anonymous namespace)::save()+0x2c>
+			78: IMAGE_REL_AMD64_REL32	__imp_WriteFile
+  b5:	f0 44 0f b1 05 38 00 	lock cmpxchg %r8d,0x38(%rip)        # f6 <observe::api::(anonymous namespace)::capture(unsigned long, unsigned long, _CONTEXT const*)+0x56>
+ 102:	e8 49 ff ff ff       	call   50 <observe::api::(anonymous namespace)::save()>
+ 125:	f3 48 a5             	rep movsq %ds:(%rsi),%es:(%rdi)
+			138: IMAGE_REL_AMD64_REL32	__imp_RtlLookupFunctionEntry
+			146: IMAGE_REL_AMD64_REL32	__imp_RtlVirtualUnwind
+ 180:	41 ff d4             	call   *%r12
+ 1f3:	ff d6                	call   *%rsi
+ 228:	e8 23 fe ff ff       	call   50 <observe::api::(anonymous namespace)::save()>
+ 252:	ff 15 00 00 00 00    	call   *0x0(%rip)        # 258 <observe::api::(anonymous namespace)::trace_signal(int)+0x18>
+			254: IMAGE_REL_AMD64_REL32	__imp_RtlCaptureContext
+ 262:	e8 39 fe ff ff       	call   a0 <observe::api::(anonymous namespace)::capture(unsigned long, unsigned long, _CONTEXT const*)>
+== Stack overflow ==
+{
+  "status": "timeout",
+  "report": false,
+  "armed": true,
+  "phases": [
+    {
+      "hook": "VEH",
+      "code": "c00000fd",
+      "sequence": 1,
+      "pcs": [
+        "0x6ffff805c216"
+      ]
+    },
+    {
+      "hook": "VEH",
+      "code": "c00000fd",
+      "sequence": 1,
+      "pcs": [
+        "0x6ffff805c216",
+        "0x1028",
+        "0xf3a5b",
+        "0x6ffff8008eea",
+        "0x6ffff8008eff",
+        "0x6ffff8008eff",
+        "0x6ffff8008eff",
+
+build/windows-x86_64-template_release/bin/libobserve.windows.template_release.x86_64.dll:     file format pei-x86-64
+
+
+Disassembly of section .text:
+
+00000002a9c2c200 <___chkstk_ms>:
+   2a9c2c200:	51                   	push   %rcx
+   2a9c2c201:	50                   	push   %rax
+   2a9c2c202:	48 3d 00 10 00 00    	cmp    $0x1000,%rax
+   2a9c2c208:	48 8d 4c 24 18       	lea    0x18(%rsp),%rcx
+   2a9c2c20d:	72 19                	jb     2a9c2c228 <___chkstk_ms+0x28>
+   2a9c2c20f:	48 81 e9 00 10 00 00 	sub    $0x1000,%rcx
+   2a9c2c216:	48 83 09 00          	orq    $0x0,(%rcx)
