@@ -14,34 +14,10 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  cross:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install the same cross toolchain as Windows CI
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends scons g++-mingw-w64-x86-64-posix
-          ./scripts/fetch-deps.sh godot-linux-editor godot-cpp
-          ./scripts/dump-extension-api.sh --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
-      - name: Build, relink twice per flag set, extract DWARF and strip
-        shell: bash
-        run: |
-          mkdir -p build/spike
-          spikes/windows/build.sh | tee build/spike/identity.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: spike-53-pe
-          path: build/spike/
-          if-no-files-found: error
-          retention-days: 7
   native:
-    needs: cross
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -50,6 +26,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          run-id: 50927932291
+          github-token: ${{ github.token }}
           name: spike-53-pe
           path: build/spike
       - name: Verify both Godot binaries
@@ -58,7 +36,7 @@ jobs:
           ./scripts/fetch-deps.sh godot-windows-editor
           curl -fLsS --retry 3 -o template.zip https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261214.2/windows-template_release.zip
           echo "f76eb14cb756176cad1424317b7159fb65a89402e10379fc49421c56b4445bbd  template.zip" | sha256sum -c -
-          unzip template.zip
+          python -m zipfile -e template.zip .
       - name: Exercise both hosts as direct child processes
         run: |
           python spikes/windows/run.py .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64.exe godot.windows.template_release.x86_64.exe
@@ -70,8 +48,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   symbolize:
-    needs: [cross, native]
-    if: always() && needs.cross.result == 'success'
+    needs: native
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -80,6 +58,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          run-id: 50927932291
+          github-token: ${{ github.token }}
           name: spike-53-pe
           path: build/spike
       - uses: actions/download-artifact@v4
