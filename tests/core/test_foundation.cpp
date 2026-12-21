@@ -64,7 +64,3 @@ TEST_CASE("Platform host capabilities are detected") {
 	CHECK_FALSE(capabilities.architecture.empty());
 	CHECK(capabilities.architecture != "unknown");
 }
-
-TEST_CASE("Issue 54 negative control") {
-    CHECK(false);
-}
