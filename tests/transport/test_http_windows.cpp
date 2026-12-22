@@ -392,8 +392,15 @@ TEST_CASE("A blocked upload never marks a partial POST transmitted") {
 		response = result.get();
 		CHECK(response.network_error);
 	}
+	SUBCASE("Malformed response during upload") {
+		client.write("HTTP/1.1 invalid\r\n\r\n");
+		client.close();
+		response = result.get();
+		CHECK(response.network_error);
+	}
 	check_failure(response);
 	CHECK_FALSE(response.request_transmitted);
+	CHECK(response.status_code == 0);
 	CHECK_FALSE(server.listener.readable(0));
 	// The close callback may still be pending while the caller releases the inputs.
 	server.request = {};
