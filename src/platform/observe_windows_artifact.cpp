@@ -76,14 +76,55 @@ bool verified(Bytes data, uint32_t magic, size_t limit) noexcept {
 			   core::compute_crc32(data.first(data.size() - trailer));
 }
 
+// Recovered text crosses the JSON boundary. Reject invalid scalar values, overlong
+// encodings and embedded NULs even in a correctly checksummed file.
+bool valid_text(std::string_view value) noexcept {
+	size_t i = 0;
+	while (i < value.size()) {
+		const auto first = static_cast<uint8_t>(value[i++]);
+		if (first > 0 && first < 0x80) {
+			continue;
+		}
+		if (first < 0xc2 || first > 0xf4) {
+			return false;
+		}
+		const unsigned count = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+		if (count > value.size() - i)
+			return false;
+		uint32_t scalar = first & (0x3f >> count);
+		for (unsigned j = 0; j < count; ++j) {
+			const auto next = static_cast<uint8_t>(value[i++]);
+			if ((next & 0xc0) != 0x80)
+				return false;
+			scalar = (scalar << 6) | (next & 0x3f);
+		}
+		if ((count == 2 && scalar < 0x800) || (count == 3 && scalar < 0x10000) ||
+			(scalar >= 0xd800 && scalar <= 0xdfff) || scalar > 0x10ffff)
+			return false;
+	}
+	return true;
+}
+
+bool valid_uuid(std::string_view uuid) noexcept {
+	return core::is_valid_uuid(uuid) && uuid != "00000000-0000-0000-0000-000000000000";
+}
+
 bool identity(const core::CrashArtifactRecord &record) {
 	const auto &meta = record.frozen_metadata;
-	return core::is_valid_uuid(record.recovery_id) &&
-		   core::is_valid_event_id(record.frozen_event_id) &&
+	const auto &common = meta.common;
+	for (const auto *field :
+		 {&common.service, &common.server_id, &common.environment, &common.release,
+		  &common.distribution, &meta.os_name, &meta.os_version, &meta.architecture,
+		  &meta.device_model, &meta.process_id}) {
+		if (!valid_text(*field))
+			return false;
+	}
+	return valid_uuid(record.recovery_id) && core::is_valid_event_id(record.frozen_event_id) &&
 		   core::is_valid_project_identity(meta.project_identity) &&
 		   (meta.session_id.empty()
 				? meta.session_started_seconds == 0
-				: core::is_valid_uuid(meta.session_id) && meta.session_started_seconds > 0);
+				: valid_uuid(meta.session_id) && meta.session_started_seconds > 0 &&
+					  meta.session_started_seconds < 253402300800.0);
 }
 
 core::RecoveryLedgerLimits metadata_limits() {
@@ -232,9 +273,8 @@ bool decode_stack(Bytes bytes, Bytes minimum, const WindowsFault &fault, std::ve
 		}
 		auto id = text(bytes, cursor + 16, 36);
 		auto name = text(bytes, cursor + 56, name_length);
-		if (!core::is_valid_uuid(id) || id == "00000000-0000-0000-0000-000000000000" ||
-			name.find_first_of("/\\:") != std::string::npos ||
-			name.find('\0') != std::string::npos) {
+		if (!valid_uuid(id) || !valid_text(name) || name == "." || name == ".." ||
+			name.find_first_of("/\\:") != std::string::npos) {
 			return false;
 		}
 		images.push_back({"pe", std::move(id), "", std::move(name), base, length, 0});

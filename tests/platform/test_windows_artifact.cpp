@@ -140,4 +140,43 @@ TEST_CASE("Windows encoder checks storage and identity before committing") {
 	bad.session_started_seconds = 0;
 	CHECK_FALSE(freeze_windows_crash(bad, recovery, event).empty());
 }
+
+TEST_CASE("Windows evidence rejects forged identities, ranges and malformed UTF-8") {
+	constexpr char zero[] = "00000000-0000-0000-0000-000000000000";
+	CHECK(freeze_windows_crash(metadata(), zero, event).empty());
+	auto bad = metadata();
+	bad.session_id = zero;
+	CHECK(freeze_windows_crash(bad, recovery, event).empty());
+	auto good = metadata();
+	good.common.release = "Café-雪-🎮";
+	CHECK_FALSE(freeze_windows_crash(good, recovery, event).empty());
+	for (const auto *text :
+		 {"\xc0\x80", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf0\x90", "\x80"}) {
+		auto m = metadata();
+		m.device_model = text;
+		CHECK(freeze_windows_crash(m, recovery, event).empty());
+	}
+	Sample s;
+	constexpr size_t image = 32 + 2 * 8;
+	// Mutate only the image table and repair the outer checksum. No bytes from
+	// the untrusted table should survive a failed secondary commit.
+	for (auto field : {image + 4, image + 12, image + 16, image + 52, image + 56}) {
+		auto bytes = s.bytes;
+		auto stack = std::span(bytes).subspan(s.minimum);
+		put(stack, field, 0xffffffff);
+		repair(stack);
+		auto parsed = parse_windows_artifact(bytes);
+		REQUIRE(parsed.state == WindowsEvidence::Minimal);
+		CHECK(parsed.record.debug_images.empty());
+		CHECK(parsed.record.raw_attachment_bytes.size() == s.minimum);
+	}
+	auto bytes = s.bytes;
+	bytes.resize(kWindowsArtifactLimit + 1);
+	CHECK(parse_windows_artifact(bytes).state == WindowsEvidence::Invalid);
+	auto stack = std::span(bytes).subspan(s.minimum);
+	std::array<uint64_t, kWindowsFrameLimit + 1> overflow{};
+	overflow.fill(s.fault.pc);
+	CHECK(encode_windows_stack(stack, std::span(bytes).first(s.minimum), overflow, {}) == 0);
+	CHECK(encode_windows_stack(stack.first(40), std::span(bytes).first(s.minimum), s.pcs, {}) == 0);
+}
 } // namespace
