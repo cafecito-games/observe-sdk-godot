@@ -1358,11 +1358,15 @@ std::string compute_project_identity(std::string_view endpoint, std::string_view
 	combined.push_back('\n');
 	combined.append(project_id);
 
-	const std::array<uint8_t, 32> digest = compute_sha256_bytes(combined);
+	return recovery_fingerprint(combined).substr(0, 32);
+}
+
+std::string recovery_fingerprint(std::string_view bytes) {
+	const auto digest = compute_sha256_bytes(bytes);
 	static constexpr char kHex[] = "0123456789abcdef";
 	std::string out;
-	out.resize(32U);
-	for (std::size_t idx = 0U; idx < 16U; ++idx) {
+	out.resize(2 * digest.size());
+	for (std::size_t idx = 0U; idx < digest.size(); ++idx) {
 		out[idx * 2U] = kHex[(digest[idx] >> 4U) & 0x0FU];
 		out[idx * 2U + 1U] = kHex[digest[idx] & 0x0FU];
 	}
