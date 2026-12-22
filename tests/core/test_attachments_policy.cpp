@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -162,7 +163,7 @@ TEST_CASE("Contained attachments use the validated Unicode file and enforce the 
 	CHECK(bytes.empty());
 }
 
-TEST_CASE("Attachment snapshots reject growth, truncation and same-size replacements") {
+TEST_CASE("Attachment snapshots reject changes to size, identity or last write time") {
 	TempDirGuard temp;
 	const auto path = temp.path() / "data";
 	write_text_file(path, "first");
@@ -178,6 +179,9 @@ TEST_CASE("Attachment snapshots reject growth, truncation and same-size replacem
 	}
 	SUBCASE("truncation") {
 		write_text_file(path, "cut");
+	}
+	SUBCASE("same file and size, different write time") {
+		fs::last_write_time(path, fs::last_write_time(path) - std::chrono::hours(1));
 	}
 	for (bool tail : {false, true}) {
 		std::vector<uint8_t> bytes{1};
@@ -226,6 +230,41 @@ TEST_CASE("Attachment paths reject malformed input and parent escapes") {
 }
 
 #if defined(_WIN32)
+TEST_CASE("Windows recent log reads a stable redacted tail while the writer stays open") {
+	TempDirGuard temp;
+	const auto path = temp.path() / "godot.log";
+	const std::string tail = "Contact player@example.invalid\r\n";
+	const std::string content = "earlier entry\r\n" + tail;
+	const HANDLE raw = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+									 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	REQUIRE(raw != INVALID_HANDLE_VALUE);
+	const std::unique_ptr<void, decltype(&::CloseHandle)> writer(raw, &::CloseHandle);
+	DWORD written = 0;
+	REQUIRE(::WriteFile(writer.get(), content.data(), static_cast<DWORD>(content.size()), &written,
+						nullptr));
+	REQUIRE(written == content.size());
+	REQUIRE(::FlushFileBuffers(writer.get()));
+
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		const auto log = read_bounded_recent_log(path, {temp.path()}, tail.size(), false);
+		REQUIRE_MESSAGE(log.ok(), log.status.message);
+		CHECK(log.truncated);
+		CHECK(bytes_to_string(log.attachment.bytes) == "Contact [REDACTED_EMAIL]\r\n");
+	}
+
+	// Complete attachments and tails without a validated snapshot still exclude writers.
+	ContainedFile file;
+	REQUIRE(validate_contained_path(path, {temp.path()}, file).ok());
+	std::vector<uint8_t> bytes{1};
+	CHECK(file.read(content.size(), bytes).status.code == ErrorCode::TimedOut);
+	CHECK(bytes.empty());
+	bytes = {1};
+	const auto unchecked =
+		file.directory.read(file.name, tail.size(), bytes, nullptr, nullptr, true);
+	CHECK(unchecked.status.code == ErrorCode::TimedOut);
+	CHECK(bytes.empty());
+}
+
 TEST_CASE("Windows locked attachments report bounded sharing failure and recover") {
 	TempDirGuard temp;
 	const auto path = temp.path() / "log";

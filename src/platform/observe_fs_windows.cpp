@@ -278,8 +278,14 @@ FileResult metadata(const Directory &dir, const Path &name, FileInfo &out) {
 FileResult read_file(const Directory &dir, const Path &name, const FileInfo *expected, bool tail,
 					 std::size_t limit, std::vector<uint8_t> &out, FileInfo &actual) {
 	Handle file;
-	auto result = open_checked(dir.path / name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-							   dir.require_private, file, actual);
+	DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+	// Godot keeps the log open for writing. Only a validated, non-private tail may coexist
+	// with that writer, and the snapshot must still match before and after the read.
+	if (tail && expected && !dir.require_private) {
+		share |= FILE_SHARE_WRITE;
+	}
+	auto result =
+		open_checked(dir.path / name, GENERIC_READ, share, dir.require_private, file, actual);
 	if (!result.ok()) {
 		return result;
 	}
