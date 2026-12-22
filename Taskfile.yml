@@ -67,6 +67,17 @@ tasks:
       - ./scripts/run-python.sh tests/scripts/test_windows_templates.py
       - ./scripts/fetch-deps.sh godot-windows-candidate
 
+  test:windows:symbols:
+    desc: Qualify both MinGW DLLs, verify split debug links and stage separate payloads
+    cmds:
+      - ./scripts/test-windows-symbols.sh
+
+  integration:windows:difs:
+    desc: Upload both Windows symbol pairs to an isolated project using the pinned Linux CLI
+    deps: [test:windows:symbols]
+    cmds:
+      - ./scripts/run-python.sh scripts/test_windows_difs.py
+
   test:windows:images:
     desc: Build and compare MinGW PE fixtures on Linux or run the staged native probe on Windows
     cmds:

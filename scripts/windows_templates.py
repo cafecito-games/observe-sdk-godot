@@ -82,12 +82,12 @@ def engine_lines(debug):
     return lines
 
 
-def verify_pair(exe, debug):
+def verify_pair(exe, debug, *, line_lookup=engine_lines, stripped=True):
     sizes = [exe.stat().st_size, debug.stat().st_size]
     runtime = sections(exe)
     if not {".pdata", ".xdata"} <= runtime.keys():
         raise ValueError(f"Missing unwind tables in {exe.name}")
-    if any(name.startswith(".debug_") for name in runtime):
+    if stripped and any(name.startswith(".debug_") for name in runtime):
         raise ValueError(f"Unstripped runtime {exe.name}")
     if not {".debug_info", ".debug_line"} <= sections(debug).keys():
         raise ValueError(f"Missing DWARF in {debug.name}")
@@ -113,7 +113,7 @@ def verify_pair(exe, debug):
         "preferred_base": hex(base),
         "exe_bytes": sizes[0],
         "debug_bytes": sizes[1],
-        "frames": engine_lines(debug),
+        "frames": line_lookup(debug),
     }
 
 

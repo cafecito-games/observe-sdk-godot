@@ -530,11 +530,10 @@ fi
 
 echo "[difs] uploading split debug symbols via scripts/upload-difs.sh"
 UPLOAD_OUTPUT="$(
-    OBSERVE_DEPS_CACHE="${DEPS_CACHE}" \
+    OBSERVE_DEPS_CACHE="${DEPS_CACHE}" OBSERVE_DIF_UPLOAD_TOKEN="${UPLOAD_TOKEN}" \
     "${REPO_ROOT}/scripts/upload-difs.sh" \
         --url "http://127.0.0.1:${INGEST_PORT}" \
         --project "${PROJECT_SLUG}" \
-        --token "${UPLOAD_TOKEN}" \
         --release "fixture-game@1.0.0" \
         --json \
         "${SYMBOL_DIR}"

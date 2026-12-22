@@ -624,6 +624,7 @@ while [[ "${PROXY_PORT}" == "${INGEST_PORT}" || "${PROXY_PORT}" == "${QUERY_PORT
 done
 
 QUERY_TOKEN="observe-godot-crash-query-token-0123456789"
+UPLOAD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 PROJECT_KEY="observe-godot-crash-project-key-abcdef0123"
 PROJECT_ID="1"
 PROJECT_SLUG="godot-crash-recovery"
@@ -642,11 +643,13 @@ projects:
   - id: "${PROJECT_ID}"
     slug: "${PROJECT_SLUG}"
     public_keys_env: [OBSERVE_GODOT_CRASH_PROJECT_KEY]
+    upload_keys_env: [OBSERVE_GODOT_CRASH_UPLOAD_TOKEN]
     strip_ip: true
 EOF
 
 echo "[server] starting pinned Observe server on ingest=127.0.0.1:${INGEST_PORT} query=127.0.0.1:${QUERY_PORT}"
 OBSERVE_GODOT_CRASH_QUERY_TOKEN="${QUERY_TOKEN}" \
+OBSERVE_GODOT_CRASH_UPLOAD_TOKEN="${UPLOAD_TOKEN}" \
 OBSERVE_GODOT_CRASH_PROJECT_KEY="${PROJECT_KEY}" \
     "${OBSERVE_SERVER}" serve --config "${CONFIG_FILE}" >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
@@ -669,9 +672,9 @@ if [[ "${READY}" -ne 1 ]]; then
 fi
 
 echo "[dif] uploading split debug symbols for test-only crash fixture"
-OBSERVE_DIF_UPLOAD_TOKEN="${QUERY_TOKEN}" \
+OBSERVE_DIF_UPLOAD_TOKEN="${UPLOAD_TOKEN}" \
 OBSERVE_CLI_BIN="${OBSERVE_CLI}" "${REPO_ROOT}/scripts/upload-difs.sh" \
-    --url "http://127.0.0.1:${QUERY_PORT}" \
+    --url "http://127.0.0.1:${INGEST_PORT}" \
     --project "${PROJECT_SLUG}" \
     --release "godot-crash-e2e@1.0.0" \
     "${SYMBOLS_DIR}"
