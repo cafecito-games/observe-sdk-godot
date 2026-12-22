@@ -23,10 +23,13 @@ jobs:
           inc="$PWD/.cache/deps/src/godot-cpp/gen/include"
           scons platform=windows arch=x86_64 target=template_debug "$inc/gdextension_interface.h" -j1
           x86_64-w64-mingw32-g++ -O2 -gdwarf-4 -Wl,--build-id,--no-insert-timestamp -Wall -Wextra -Werror -shared -static -std=c++20 -I"$inc" tests/windows/hook_fixture.cpp -o hook.dll
+          x86_64-w64-mingw32-g++ -O2 -municode -Wall -Wextra -Werror -static -std=c++20 tests/windows/debug_fixture.cpp -o debug_fixture.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-hook-controls
-          path: hook.dll
+          path: |
+            hook.dll
+            debug_fixture.exe
           retention-days: 1
           if-no-files-found: error
   native:

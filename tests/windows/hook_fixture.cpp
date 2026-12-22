@@ -33,9 +33,9 @@ bool editor;
 }
 
 [[gnu::noinline]] int fault_leaf() {
-	if (scenario == "clean")
+	if (scenario == "clean" || scenario == "debugger")
 		return 1;
-	if (scenario == "overflow")
+	if (scenario == "overflow" || scenario == "reserved")
 		return exhaust(100000);
 	if (scenario == "trap")
 		__builtin_trap();
@@ -74,6 +74,11 @@ LONG WINAPI terminate_previous(EXCEPTION_POINTERS *) {
 
 void run() {
 	SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
+	ULONG reserve = scenario == "reserved" ? 65536 : 0;
+	if (!SetThreadStackGuarantee(&reserve))
+		ExitProcess(87);
+	if ((scenario == "debugger") != !!IsDebuggerPresent())
+		ExitProcess(88);
 	auto previous = SetUnhandledExceptionFilter(nullptr);
 	SetUnhandledExceptionFilter(previous);
 	if (scenario == "resume" || scenario == "kill_after_resume")

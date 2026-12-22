@@ -20,8 +20,8 @@ def run(command, cwd, env=None, timeout=45):
 
 def baseline(host, program, directory):
     controls = {
-        "clean": 0, "handled": 0, "resume": 0, "kill_after_resume": 94, "terminate_previous": 93,
-        "av": 0xc0000005, "worker": 0xc0000005, "overflow": 0xc00000fd,
+        "debugger": 0, "clean": 0, "handled": 0, "resume": 0, "kill_after_resume": 94, "terminate_previous": 93,
+        "av": 0xc0000005, "worker": 0xc0000005, "overflow": (0xc00000fd, 0xc0000005), "reserved": 0xc00000fd,
         "trap": 0xc000001d, "abort": 3, "terminate": 3, "fastfail": 0xc0000409,
     }
     failed = []
@@ -31,7 +31,10 @@ def baseline(host, program, directory):
         args = ["--import"] if host == "editor" else ["--main-pack", "game.pck", "--quit-after", "5"]
         env = dict(os.environ, OBSERVE_TEST_SCENARIO=scenario, OBSERVE_TEST_HOST=host)
         try:
-            result = run([program, "--headless", *args], directory, env, timeout=30)
+            command = [program, "--headless", *args]
+            if scenario == "debugger":
+                command = [ROOT / "build/hooks/debug_fixture.exe", program, host]
+            result = run(command, directory, env, timeout=55)
         except subprocess.TimeoutExpired:
             failed.append((host,scenario,"timeout"))
             continue
@@ -39,7 +42,7 @@ def baseline(host, program, directory):
         reported = b"Program crashed with signal" in result.stdout
         loaded = marker.is_file()
         print(host, scenario, hex(status), "Godot report", reported, "loaded", loaded, flush=True)
-        if not loaded or status != expected:
+        if not loaded or status not in (expected if isinstance(expected, tuple) else (expected,)):
             failed.append((host,scenario,status))
     return failed
 
