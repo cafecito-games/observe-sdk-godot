@@ -74,6 +74,12 @@ struct HostPlatformFacts {
 #elif defined(_WIN32)
 	facts.os_name = "windows";
 	facts.secure_random = true;
+#if defined(OBSERVE_WINDOWS_CANDIDATE)
+	facts.atomic_fs = true;
+	facts.native_http_supported = true;
+	facts.native_crash_supported = true;
+	facts.debug_image_enumeration_supported = true;
+#endif
 #else
 	facts.os_name = "unknown";
 #endif
