@@ -80,20 +80,7 @@ ObserveSDK::ErrorCode initialize_resolved_config(core::ObserveConfig resolved) {
 ObserveSDK *ObserveSDK::singleton_ = nullptr;
 
 ObserveSDK::ObserveSDK() : wakeup_target_(std::make_shared<WakeupTarget>()) {
-	{
-		std::lock_guard<std::mutex> lock(wakeup_target_->mutex);
-		wakeup_target_->sdk = this;
-	}
-	std::shared_ptr<WakeupTarget> target = wakeup_target_;
-	ObserveRuntimeHub::instance().set_main_thread_wakeup([target = std::move(target)]() {
-		if (!target) {
-			return;
-		}
-		std::lock_guard<std::mutex> lock(target->mutex);
-		if (target->sdk != nullptr) {
-			target->sdk->schedule_main_thread_poll();
-		}
-	});
+	wakeup_target_->sdk = this;
 }
 
 ObserveSDK::~ObserveSDK() {
@@ -105,6 +92,21 @@ ObserveSDK *ObserveSDK::get_singleton() noexcept {
 }
 
 void ObserveSDK::set_singleton(ObserveSDK *instance) noexcept {
+	// ClassDB may construct temporary SDK objects. Only the engine singleton
+	// owns the runtime's one deferred signal dispatcher.
+	if (instance != nullptr) {
+		try {
+			ObserveRuntimeHub::instance().set_main_thread_wakeup(
+				[target = instance->wakeup_target_]() {
+					std::lock_guard<std::mutex> lock(target->mutex);
+					if (target->sdk != nullptr) {
+						target->sdk->schedule_main_thread_poll();
+					}
+				});
+		} catch (...) {
+			return;
+		}
+	}
 	singleton_ = instance;
 }
 
@@ -115,7 +117,9 @@ void ObserveSDK::mark_tearing_down() noexcept {
 			std::lock_guard<std::mutex> lock(wakeup_target_->mutex);
 			wakeup_target_->sdk = nullptr;
 		}
-		ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+		if (this == singleton_) {
+			ObserveRuntimeHub::instance().set_main_thread_wakeup(nullptr);
+		}
 		clear_pending_operations();
 	} catch (...) {
 	}

@@ -16,15 +16,21 @@
 #include <gdextension_interface.h>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/core/defs.hpp>
+#include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/godot.hpp>
 
 namespace observe::api {
 
 void initialize_observe_module(godot::ModuleInitializationLevel p_level) {
-	if (p_level != godot::MODULE_INITIALIZATION_LEVEL_SCENE) {
+	if (p_level != godot::MODULE_INITIALIZATION_LEVEL_SCENE ||
+		ObserveSDK::get_singleton() != nullptr) {
 		return;
 	}
+
+	godot::Engine *engine = godot::Engine::get_singleton();
+	ERR_FAIL_NULL(engine);
+	ERR_FAIL_COND_MSG(engine->has_singleton("ObserveSDK"), "ObserveSDK is already registered.");
 
 	GDREGISTER_CLASS(ObserveOptions);
 	GDREGISTER_CLASS(ObserveCaptureResult);
@@ -45,13 +51,13 @@ void initialize_observe_module(godot::ModuleInitializationLevel p_level) {
 
 	register_observe_project_settings();
 
-	if (ObserveSDK::get_singleton() == nullptr) {
-		ObserveSDK *singleton = memnew(ObserveSDK);
-		ObserveSDK::set_singleton(singleton);
-		if (godot::Engine *engine = godot::Engine::get_singleton(); engine != nullptr) {
-			engine->register_singleton("ObserveSDK", singleton);
-		}
+	ObserveSDK *singleton = memnew(ObserveSDK);
+	ObserveSDK::set_singleton(singleton);
+	if (ObserveSDK::get_singleton() != singleton) {
+		memdelete(singleton);
+		ERR_FAIL_MSG("Could not install the ObserveSDK main-thread callback.");
 	}
+	engine->register_singleton("ObserveSDK", singleton);
 
 #if !defined(OBSERVE_NOOP_RUNTIME)
 	observe::integrations::register_integrations();
@@ -62,12 +68,8 @@ void initialize_observe_module(godot::ModuleInitializationLevel p_level) {
 			const core::ObserveConfig resolved = core::resolve_config(
 				core::ObserveConfig{}, read_project_settings_overrides(),
 				core::read_process_environment(), core::ObserveConfigOverrides{});
-			const bool in_editor = (godot::Engine::get_singleton() != nullptr) &&
-								   godot::Engine::get_singleton()->is_editor_hint();
-			if (!in_editor || resolved.init_in_editor) {
-				if (ObserveSDK *singleton = ObserveSDK::get_singleton(); singleton != nullptr) {
-					(void)singleton->initialize_from_project_settings();
-				}
+			if (!engine->is_editor_hint() || resolved.init_in_editor) {
+				(void)singleton->initialize_from_project_settings();
 			}
 		}
 	} catch (...) {
@@ -78,15 +80,16 @@ void uninitialize_observe_module(godot::ModuleInitializationLevel p_level) {
 	if (p_level != godot::MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
+	ObserveSDK *singleton = ObserveSDK::get_singleton();
+	if (singleton == nullptr) {
+		return;
+	}
 
 #if !defined(OBSERVE_NOOP_RUNTIME)
 	observe::integrations::unregister_integrations();
 #endif
 
-	ObserveSDK *singleton = ObserveSDK::get_singleton();
-	if (singleton != nullptr) {
-		singleton->mark_tearing_down();
-	}
+	singleton->mark_tearing_down();
 
 	try {
 		ObserveRuntimeHub &hub = ObserveRuntimeHub::instance();
@@ -95,13 +98,13 @@ void uninitialize_observe_module(godot::ModuleInitializationLevel p_level) {
 	} catch (...) {
 	}
 
-	if (singleton != nullptr) {
-		if (godot::Engine *engine = godot::Engine::get_singleton(); engine != nullptr) {
-			engine->unregister_singleton("ObserveSDK");
-		}
-		ObserveSDK::set_singleton(nullptr);
-		memdelete(singleton);
+	if (godot::Engine *engine = godot::Engine::get_singleton();
+		engine != nullptr && engine->has_singleton("ObserveSDK") &&
+		engine->get_singleton("ObserveSDK") == singleton) {
+		engine->unregister_singleton("ObserveSDK");
 	}
+	ObserveSDK::set_singleton(nullptr);
+	memdelete(singleton);
 }
 
 } // namespace observe::api

@@ -28,27 +28,35 @@ tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/observe-windows-noop.XXXXXX")"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
 project="${tmp_dir}/project"
-mkdir -p "${project}/addons" "${project}/.godot"
-cp "${REPO_ROOT}/tests/fixtures/windows_noop/"* "${project}/"
+mkdir -p "${project}/addons"
+cp -R "${REPO_ROOT}/tests/fixtures/windows_noop/"* "${project}/"
 cp -R "${REPO_ROOT}/addons/observe" "${project}/addons/observe"
-printf '%s\n' "res://addons/observe/observe.gdextension" > "${project}/.godot/extension_list.cfg"
 
 library_dir="${project}/addons/observe/bin/windows/x86_64"
 mkdir -p "${library_dir}"
 cp "${LIBRARY}" "${library_dir}/libobserve.windows.template_debug.x86_64.dll"
 
-log_file="${tmp_dir}/godot.log"
-status=0
-timeout 120 "${GODOT_BIN}" --headless --path "${project}" --script run_noop.gd \
-    > "${log_file}" 2>&1 || status=$?
-cat "${log_file}"
+run_godot() {
+    local phase="$1" marker="$2" status=0
+    local log_file="${tmp_dir}/godot.log"
+    shift 2
+    echo "[test] ${phase}"
+    timeout 120 "${GODOT_BIN}" --headless --path "${project}" "$@" \
+        > "${log_file}" 2>&1 || status=$?
+    cat "${log_file}"
+    if [[ "${status}" -ne 0 ]]; then
+        echo "error: ${phase} exited with status ${status}" >&2
+        exit "${status}"
+    fi
+    if grep -Fq "ERROR:" "${log_file}" || ! grep -Fxq -e "${marker}" -e "${marker}"$'\r' "${log_file}"; then
+        echo "error: ${phase} did not complete cleanly" >&2
+        exit 1
+    fi
+}
 
-if [[ "${status}" -ne 0 ]]; then
-    echo "error: Godot exited with status ${status}" >&2
-    exit 1
-fi
-if ! grep -Fq "OBSERVE_NOOP_RESULT failures=0" "${log_file}"; then
-    echo "error: the no-op checks did not run to completion" >&2
-    exit 1
-fi
+# Godot must discover the extension on the first scan and load it from its own
+# generated cache on the second launch. A failed import must stop the test.
+run_godot "first import" "OBSERVE_IMPORT_OK" --import
+run_godot "second import" "OBSERVE_IMPORT_OK" --import
+run_godot "no-op game" "OBSERVE_NOOP_RESULT failures=0" --script run_noop.gd
 echo "[ok] Windows no-op runtime verified"
