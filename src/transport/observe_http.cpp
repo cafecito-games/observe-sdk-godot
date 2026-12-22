@@ -54,6 +54,8 @@ std::shared_ptr<HttpTransportAdapter> get_default_http_adapter() {
 	return create_apple_http_adapter();
 #elif defined(__linux__) && !defined(__ANDROID__)
 	return create_linux_http_adapter();
+#elif defined(_WIN32)
+	return create_windows_http_adapter();
 #else
 	return nullptr;
 #endif

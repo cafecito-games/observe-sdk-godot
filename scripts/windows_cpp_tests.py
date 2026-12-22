@@ -27,13 +27,14 @@ SUITES = (
     "tests/transport/test_client_report_coordinator.cpp",
     "tests/transport/test_delivery_scheduler.cpp",
     "tests/transport/test_flush_tracker.cpp",
+    "tests/transport/test_http_windows.cpp",
     "tests/transport/test_shutdown_policy.cpp",
     "tests/windows/test_thread_runtime.cpp",
     "tests/wire/test_wire_encoder.cpp",
 )
 
-# Only link the portable core. Attachment policy, recovery ledger, filesystem and
-# spool need POSIX. Native crash handlers, HTTP adapters and the runtime stay out.
+# Link the portable core and Windows HTTP adapter. Attachment policy, recovery ledger,
+# filesystem and spool need POSIX. Native crash handlers and the runtime stay out.
 LIBRARY_SOURCES = (
     "src/core/observe_capabilities.cpp",
     "src/core/observe_config.cpp",
@@ -55,6 +56,8 @@ LIBRARY_SOURCES = (
     "src/transport/observe_client_report_coordinator.cpp",
     "src/transport/observe_delivery_scheduler.cpp",
     "src/transport/observe_flush_tracker.cpp",
+    "src/transport/observe_http.cpp",
+    "src/transport/observe_http_windows.cpp",
     "src/transport/observe_retry.cpp",
     "src/transport/observe_shutdown_policy.cpp",
     "src/transport/observe_stats.cpp",

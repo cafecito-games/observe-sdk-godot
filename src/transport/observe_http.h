@@ -64,7 +64,7 @@ public:
 void set_platform_http_adapter(std::shared_ptr<HttpTransportAdapter> adapter);
 
 // Returns the registered platform adapter if set, or the default native OS adapter (NSURLSession
-// on Apple, dynamically loaded libcurl on Linux), or nullptr if unavailable on the target.
+// on Apple, dynamically loaded libcurl on Linux, WinHTTP on Windows), or nullptr if unavailable.
 [[nodiscard]] std::shared_ptr<HttpTransportAdapter> get_default_http_adapter();
 
 #if defined(__APPLE__)
@@ -73,6 +73,10 @@ void set_platform_http_adapter(std::shared_ptr<HttpTransportAdapter> adapter);
 
 #if defined(__linux__) && !defined(__ANDROID__)
 [[nodiscard]] std::shared_ptr<HttpTransportAdapter> create_linux_http_adapter();
+#endif
+
+#if defined(_WIN32)
+[[nodiscard]] std::shared_ptr<HttpTransportAdapter> create_windows_http_adapter();
 #endif
 
 } // namespace observe::transport
