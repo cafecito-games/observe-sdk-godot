@@ -4,6 +4,7 @@
 #
 # Extracts separate debug symbols from a native binary before stripping it:
 # - Mach-O (macOS/iOS): runs dsymutil to create <output-dir>/<name>.dSYM, then strips with strip -x.
+# - PE (Windows): split and verify final MinGW links with scripts/windows_symbols.py.
 # - ELF (Linux/Android): runs objcopy --only-keep-debug to create <output-dir>/<name>.debug,
 #   strips with strip --strip-unneeded, and attaches .gnu_debuglink.
 
@@ -13,9 +14,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/extract-debug-symbols.sh [--platform auto|macos|ios|linux|android] [--no-strip] <binary> <output-dir>
+Usage: scripts/extract-debug-symbols.sh [--platform auto|macos|ios|linux|android|windows] [--no-strip] <binary> <output-dir>
 
-Extracts separate debug symbol artifacts (.dSYM for Mach-O, .debug for ELF) into
+Extracts separate debug symbol artifacts (.dSYM for Mach-O, .debug for ELF and PE) into
 <output-dir> before stripping <binary> in place.
 EOF
 }
@@ -94,6 +95,8 @@ if len(magic) < 4:
     print("unknown")
 elif magic == b"\x7fELF":
     print("elf")
+elif magic.startswith(b"MZ"):
+    print("pe")
 elif magic in (
     b"\xfe\xed\xfa\xce",
     b"\xce\xfa\xed\xfe",
@@ -158,6 +161,9 @@ case "${PLATFORM}" in
     macos|ios)
         FORMAT="macho"
         ;;
+    windows)
+        FORMAT="pe"
+        ;;
     linux|android)
         FORMAT="elf"
         ;;
@@ -168,6 +174,10 @@ case "${PLATFORM}" in
 esac
 
 case "${FORMAT}" in
+    pe)
+        "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_symbols.py" \
+            "${BINARY_PATH}" "${OUTPUT_DIR}" --strip "${DO_STRIP}"
+        ;;
     macho)
         DSYMUTIL_BIN="$(resolve_dsymutil)"
         DSYM_BUNDLE="${OUTPUT_DIR}/${BINARY_NAME}.dSYM"

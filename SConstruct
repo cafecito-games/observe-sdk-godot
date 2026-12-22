@@ -41,6 +41,24 @@ def parse_bool_arg(name, default):
 
 
 tests_only = parse_bool_arg("tests_only", False)
+windows_symbols = parse_bool_arg("windows_symbols", False)
+if windows_symbols:
+    if (
+        tests_only
+        or ARGUMENTS.get("platform") != "windows"
+        or ARGUMENTS.get("arch", "x86_64") != "x86_64"
+        or not parse_bool_arg("use_mingw", True)
+    ):
+        print("ERROR: windows_symbols=yes requires a MinGW Windows x86_64 DLL build.")
+        Exit(2)
+    if not parse_bool_arg("debug_symbols", True):
+        print("ERROR: windows_symbols=yes requires debug_symbols=yes.")
+        Exit(2)
+    if ARGUMENTS.get("target") == "template_release" and ARGUMENTS.get("optimize", "speed_trace") != "speed_trace":
+        print("ERROR: windows_symbols=yes requires optimize=speed_trace for release.")
+        Exit(2)
+    ARGUMENTS["debug_symbols"] = "yes"
+
 use_asan = parse_bool_arg("use_asan", False)
 use_tsan = parse_bool_arg("use_tsan", False)
 use_libunwind = parse_bool_arg("use_libunwind", True)
@@ -460,6 +478,7 @@ else:
     # Strip Observe-only keys so godot-cpp does not emit unknown-variable warnings.
     for observe_only_key in (
         "tests_only",
+        "windows_symbols",
         "use_asan",
         "use_tsan",
         "use_libunwind",
@@ -485,7 +504,7 @@ else:
     default_build_root = os.path.join(
         REPO_ROOT, "build", f"{plat}-{arch}{sim_suffix}-{target_mode}"
     )
-    build_root = default_build_root
+    build_root = default_build_root + ("-symbols" if windows_symbols else "")
     SConsignFile(os.path.join(build_root, ".sconsign.dblite"))
 
     observe_env = env.Clone()
@@ -531,6 +550,8 @@ else:
     elif plat == "android":
         observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id=sha1"])
     elif plat == "windows":
+        if windows_symbols:
+            observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id,--no-insert-timestamp"])
         observe_env.Append(CPPDEFINES=["OBSERVE_NOOP_RUNTIME"])
         observe_env.AppendUnique(LIBS=["bcrypt"])
 
