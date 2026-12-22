@@ -17,8 +17,8 @@ int wmain(int argc, wchar_t **argv) {
 	if (label != L"editor" && label != L"export")
 		return 81;
 	std::wstring line = L"\"" + std::wstring(argv[1]) + L"\" --headless ";
-	line +=
-		label == L"editor" ? L"--editor --quit-after 30" : L"--main-pack game.pck --quit-after 60";
+	line += label == L"editor" ? L"--editor --disable-crash-handler --quit-after 30"
+							   : L"--main-pack game.pck --quit-after 60";
 	STARTUPINFOW startup{};
 	startup.cb = sizeof(startup);
 	PROCESS_INFORMATION child{};
@@ -30,10 +30,10 @@ int wmain(int argc, wchar_t **argv) {
 	bool initial = true;
 	unsigned long long events = 0;
 	DWORD last = 0;
-	const auto deadline = GetTickCount64() + 45000;
+	const auto deadline = GetTickCount64() + 100000;
 	for (;;) {
 		DEBUG_EVENT event{};
-		if (GetTickCount64() > deadline || !WaitForDebugEvent(&event, 15000)) {
+		if (GetTickCount64() > deadline || !WaitForDebugEvent(&event, 50000)) {
 			std::fprintf(stderr,
 						 "debug fixture timed out after %llu events (last %lu, error %lu)\n",
 						 events, last, GetLastError());

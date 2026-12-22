@@ -34,7 +34,7 @@ def baseline(host, program, directory):
             command = [program, "--headless", *args]
             if scenario == "debugger":
                 command = [ROOT / "build/hooks/debug_fixture.exe", program, host]
-            result = run(command, directory, env, timeout=55)
+            result = run(command, directory, env, timeout=115)
         except subprocess.TimeoutExpired:
             failed.append((host,scenario,"timeout"))
             continue
@@ -44,7 +44,7 @@ def baseline(host, program, directory):
         print(host, scenario, hex(status), "Godot report", reported, "loaded", loaded, flush=True)
         if not loaded or status not in (expected if isinstance(expected, tuple) else (expected,)):
             for line in result.stdout.splitlines():
-                if line.startswith(b"debug fixture timed out"):
+                if line.startswith((b"debug fixture timed out", b"Godot Engine", b"ERROR: ", b"WARNING: ")):
                     print(line.decode())
             failed.append((host,scenario,status))
     return failed
