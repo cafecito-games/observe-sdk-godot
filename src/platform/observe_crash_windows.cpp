@@ -85,14 +85,10 @@ Status install_windows_crash(const std::filesystem::path &directory,
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
 							reinterpret_cast<LPCWSTR>(&storage), &module))
 		return Status::failure(ErrorCode::Unavailable, "Could not retain Windows filter");
-	if (!start_pe_image_monitor())
+	auto snapshot = start_pe_image_monitor();
+	if (!snapshot)
 		return Status::failure(ErrorCode::Unavailable, "Could not snapshot Windows images");
 	try {
-		auto snapshot = acquire_pe_images();
-		if (!snapshot) {
-			stop_pe_image_monitor();
-			return Status::failure(ErrorCode::Unavailable, "Windows images changed during setup");
-		}
 		resident = snapshot->resident_subset(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)),
 											 reinterpret_cast<uintptr_t>(module));
 		auto created = raw.preopen_crash(name, storage.file);

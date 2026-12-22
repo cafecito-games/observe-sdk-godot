@@ -190,6 +190,12 @@ DWARF and strips the runtime, then compares all three GUIDs with GNU objdump. Tr
 the stripped DLL, locates its exported function, checks the basename, and holds a snapshot
 through unload. It must see a new generation without the old mapping.
 
+The startup owner must acquire the first lease within the three refresh attempts
+and retain it through worker startup. Portable tests invalidate a generation
+between publication and acquisition, exhaust the retry budget, then verify
+that a later start succeeds. A change after acquisition leaves the previous
+contents readable for the process-lifetime subset only.
+
 The monitor is an internal primitive for the crash backend. Start it on a healthy thread
 before arming capture and stop it after disarming and draining callbacks. The
 [loader notification](https://learn.microsoft.com/windows/win32/devnotes/ldrdllnotification)

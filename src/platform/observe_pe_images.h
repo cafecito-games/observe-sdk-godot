@@ -85,6 +85,20 @@ public:
 
 	// Fatal thread safe. One bounded attempt, no mutex, allocation or reclamation.
 	[[nodiscard]] Lease acquire() noexcept;
+
+	// Healthy startup only. A successful refresh can be invalidated before we acquire it.
+	// Include acquisition in the same three-attempt budget and hand the lease to the owner.
+	template <typename Refresh> [[nodiscard]] Lease acquire_initial(Refresh refresh) {
+		for (int attempt = 0; attempt < 3; ++attempt) {
+			if (refresh()) {
+				if (auto lease = acquire()) {
+					return lease;
+				}
+			}
+		}
+		return {};
+	}
+
 	// Called from the loader notification. Never enumerate or enter the SDK there.
 	void invalidate() noexcept {
 		revision_.fetch_add(1);
@@ -105,7 +119,9 @@ private:
 #if defined(_WIN32)
 // Install and remove on the healthy extension lifecycle thread, outside DllMain.
 // A failed start leaves capture unavailable. Stop after disarming the fatal handler.
-[[nodiscard]] bool start_pe_image_monitor() noexcept;
+// The initial lease keeps data alive across worker startup. Only the process-lifetime
+// subset may be retained if the full generation changes before the caller resumes.
+[[nodiscard]] PeSnapshotStore::Lease start_pe_image_monitor() noexcept;
 void stop_pe_image_monitor() noexcept;
 [[nodiscard]] PeSnapshotStore::Lease acquire_pe_images() noexcept;
 [[nodiscard]] bool refresh_pe_images() noexcept;

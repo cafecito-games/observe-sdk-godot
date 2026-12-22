@@ -190,6 +190,49 @@ TEST_CASE("Unloading invalidates the mapping without recycling an active PE read
 	CHECK(store.publish({}, store.revision()));
 }
 
+TEST_CASE("Startup retains the first usable publication across subsequent generation changes") {
+	PeSnapshotStore store;
+	int attempts = 0;
+	auto initial = store.acquire_initial([&] {
+		++attempts;
+		const bool published = store.publish({}, store.revision());
+		if (attempts == 1) {
+			store.invalidate();
+		}
+		return published;
+	});
+	REQUIRE(initial);
+	CHECK(attempts == 2);
+	CHECK(initial.current());
+	const auto original = initial->generation;
+
+	// Model a change during worker startup. No second acquisition can return this view.
+	store.invalidate();
+	CHECK_FALSE(store.acquire());
+	CHECK_FALSE(initial.current());
+	REQUIRE(store.publish({}, store.revision()));
+	CHECK(initial->generation == original);
+	CHECK(store.acquire().current());
+}
+
+TEST_CASE("Startup stops after three attempts including invalidated publications") {
+	PeSnapshotStore store;
+	int attempts = 0;
+	auto initial = store.acquire_initial([&] {
+		if (++attempts == 1) {
+			return false;
+		}
+		const bool published = store.publish({}, store.revision());
+		store.invalidate();
+		return published;
+	});
+	CHECK_FALSE(initial);
+	CHECK(attempts == 3);
+	CHECK_FALSE(store.acquire());
+	auto restarted = store.acquire_initial([&] { return store.publish({}, store.revision()); });
+	CHECK(restarted.current());
+}
+
 TEST_CASE("PE readers retain a coherent table during concurrent refresh") {
 	PeSnapshotStore store;
 	std::atomic<bool> done = false;
