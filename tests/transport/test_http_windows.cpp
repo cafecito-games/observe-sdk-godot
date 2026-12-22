@@ -365,7 +365,7 @@ TEST_CASE("Cancellation during a blocked upload does not mark a partial POST tra
 }
 
 TEST_CASE("A peer disconnect after a multi-write upload never causes an adapter replay") {
-	for(int attempt=0; attempt<300; ++attempt){
+	for(int attempt=0; attempt<3000; ++attempt){
 	CAPTURE(attempt);
 
 	Loopback server;
