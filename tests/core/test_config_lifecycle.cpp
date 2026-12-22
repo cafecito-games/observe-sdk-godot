@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -1343,10 +1344,16 @@ void test_capability_registry_concurrent_snapshot_consistency() {
 	std::atomic<uint64_t> reads{0U};
 	std::atomic<bool> invariant_violated{false};
 
+	// The writer can complete every cycle before a reader is scheduled. Hold
+	// the first active provider until every reader has checked a snapshot.
+	constexpr int reader_count = 4;
+	std::latch provider_active(1), sampled(reader_count);
 	std::vector<std::thread> readers;
-	readers.reserve(4U);
-	for (int idx = 0; idx < 4; ++idx) {
+	readers.reserve(reader_count);
+	for (int idx = 0; idx < reader_count; ++idx) {
 		readers.emplace_back([&]() {
+			provider_active.wait();
+			bool first = true;
 			while (!stop.load(std::memory_order_acquire)) {
 				const RuntimeCapabilitySnapshot snap = manager.capability_snapshot();
 				const bool bridge_consistent =
@@ -1375,6 +1382,10 @@ void test_capability_registry_concurrent_snapshot_consistency() {
 					invariant_violated.store(true, std::memory_order_release);
 				}
 				reads.fetch_add(1U, std::memory_order_relaxed);
+				if (first) {
+					first = false;
+					sampled.count_down();
+				}
 			}
 		});
 	}
@@ -1388,6 +1399,10 @@ void test_capability_registry_concurrent_snapshot_consistency() {
 		REQUIRE(manager.complete_initialize().ok());
 		(void)manager.capability_registry().update_crash_provider(
 			gen, make_crash_reg(true, "kscrash", true, false));
+		if (cycle == 0) {
+			provider_active.count_down();
+			sampled.wait();
+		}
 		(void)manager.capability_registry().update_crash_provider(gen, make_crash_reg(false));
 		REQUIRE(manager.shutdown().ok());
 		// Simulate late stale callback from previous generation.
@@ -1400,7 +1415,7 @@ void test_capability_registry_concurrent_snapshot_consistency() {
 		reader.join();
 	}
 
-	CHECK(reads.load(std::memory_order_acquire) > 0U);
+	CHECK(reads.load(std::memory_order_acquire) >= reader_count);
 	CHECK_FALSE(invariant_violated.load(std::memory_order_acquire));
 }
 
