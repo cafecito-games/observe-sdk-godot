@@ -201,9 +201,13 @@ def native():
             shutil.copyfile(image,game)
             shutil.copyfile(dll,export/libs/dll.name)
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
-                result=subprocess.run([editor,"--headless",*args],cwd=source,capture_output=True,timeout=120)
+                log = root/"import.log"
+                result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
                 if result.returncode:
-                    print([line[:115] for line in (result.stdout+result.stderr).splitlines() if b"ERROR:" in line][:5])
+                    print((result.stdout+result.stderr)[-1600:])
+                    if log.is_file():
+                        print(log.read_text(encoding="utf-8",errors="replace")[-2000:])
+                    subprocess.run(["powershell","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Where-Object { $_.Message -like '*Godot*' } | Format-List Message"])
                 result.check_returncode()
             identity={}
             for tracked in (True,False):
