@@ -79,6 +79,7 @@ struct RecoveryScanResult {
 												   std::string_view project_id);
 
 /// Returns true iff `identity` is a valid non-empty project identity token.
+[[nodiscard]] std::string recovery_fingerprint(std::string_view bytes);
 [[nodiscard]] bool is_valid_project_identity(std::string_view identity) noexcept;
 
 /// Serializes `artifact` into a versioned, binary-safe container with magic header, exact payload
