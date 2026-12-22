@@ -466,26 +466,22 @@ void stop_pe_image_monitor() noexcept {
 	}
 }
 
-bool start_pe_image_monitor() noexcept {
+PeSnapshotStore::Lease start_pe_image_monitor() noexcept {
 	if (running.load()) {
-		return refresh_pe_images();
+		return store.acquire_initial(refresh_pe_images);
 	}
 	if (cookie) {
-		return false;
+		return {};
 	}
 	auto subscribe = resolve<Register>("LdrRegisterDllNotification");
 	unregister_callback = resolve<Unregister>("LdrUnregisterDllNotification");
 	if (!subscribe || !unregister_callback || subscribe(0, mapping_changed, nullptr, &cookie) < 0) {
-		return false;
+		return {};
 	}
 	store.invalidate();
 	running.store(true);
 	try {
-		// A loader notification during a scan invalidates it. Bound retries at startup.
-		for (int attempt = 0; attempt < 3; ++attempt) {
-			if (!refresh_pe_images()) {
-				continue;
-			}
+		if (auto initial = store.acquire_initial(refresh_pe_images)) {
 			worker = std::thread([] {
 				while (running.load()) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -494,12 +490,12 @@ bool start_pe_image_monitor() noexcept {
 					}
 				}
 			});
-			return true;
+			return initial;
 		}
 	} catch (...) {
 	}
 	stop_pe_image_monitor();
-	return false;
+	return {};
 }
 #endif
 } // namespace observe::platform
