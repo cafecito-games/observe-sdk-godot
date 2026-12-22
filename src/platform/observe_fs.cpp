@@ -351,21 +351,31 @@ Status atomic_write_file(const Path &target_path, std::span<const uint8_t> data)
 	return result.ok() ? directory.write(name, data).status : result.status;
 }
 
-Status validate_contained_path(const Path &candidate, const std::vector<Path> &approved_roots,
-							   Path &canonical_out) {
-	canonical_out.clear();
+FileResult validate_contained_path(const Path &candidate, const std::vector<Path> &approved_roots,
+								   ContainedFile &out) {
+	out = {};
 	std::string name;
-	if (!safe_path(candidate) || approved_roots.empty()) {
-		return rejected().status;
+	if (approved_roots.empty() || !path_to_utf8(candidate, name).ok()) {
+		return rejected();
 	}
 	std::error_code ec;
 #if defined(_WIN32)
 	const auto resolved = std::filesystem::absolute(candidate, ec).lexically_normal();
 #else
 	const auto resolved = std::filesystem::canonical(candidate, ec);
+	if (ec == std::errc::no_such_file_or_directory) {
+		// A dangling link is an untrusted entry, not an absent optional log.
+		auto result = rejected();
+		result.missing = std::filesystem::symlink_status(candidate, ec).type() ==
+						 std::filesystem::file_type::not_found;
+		return result;
+	}
 #endif
+	if (ec == std::errc::permission_denied) {
+		return {Status::failure(ErrorCode::IoError, "Cannot access attachment path")};
+	}
 	if (ec || !path_to_utf8(resolved.filename(), name).ok()) {
-		return rejected().status;
+		return rejected();
 	}
 	for (const auto &root : approved_roots) {
 		if (!safe_path(root)) {
@@ -379,14 +389,32 @@ Status validate_contained_path(const Path &candidate, const std::vector<Path> &a
 		if (!ec && contained(resolved, base)) {
 			FileDirectory dir;
 			FileInfo info;
-			if (dir.open(resolved.parent_path()).ok() && dir.inspect(name, info).ok() &&
-				info.regular) {
-				canonical_out = resolved;
-				return {};
+			auto result = dir.open(resolved.parent_path());
+			if (result.ok()) {
+				result = dir.inspect(name, info);
 			}
+			if (!result.ok()) {
+				if (result.missing) {
+					result.status = rejected().status;
+				}
+				return result;
+			}
+			if (!info.regular) {
+				return rejected();
+			}
+			out = {resolved, std::move(dir), std::move(name), info};
+			return {};
 		}
 	}
-	return rejected().status;
+	return rejected();
+}
+
+Status validate_contained_path(const Path &candidate, const std::vector<Path> &approved_roots,
+							   Path &canonical_out) {
+	ContainedFile file;
+	const auto result = validate_contained_path(candidate, approved_roots, file);
+	canonical_out = std::move(file.canonical);
+	return result.ok() ? Status::success() : rejected().status;
 }
 
 } // namespace observe::platform

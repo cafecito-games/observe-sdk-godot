@@ -8,13 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
-#include <cstdio>
-#include <cstring>
-#include <fcntl.h>
-#include <limits>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <utility>
 
 namespace observe::core {
 
@@ -564,6 +558,29 @@ std::string scrub_sensitive_text(std::string_view input) {
 	return result;
 }
 
+Status resolve_attachment_path(std::string_view raw,
+							   const std::function<std::string(std::string_view)> &globalize,
+							   std::filesystem::path &out) {
+	out.clear();
+	if (std::any_of(raw.begin(), raw.end(),
+					[](unsigned char ch) { return ch < 32 || ch == 127; })) {
+		return Status::failure(ErrorCode::PathRejected, "Invalid attachment path");
+	}
+	if (!raw.starts_with("user://") && !raw.starts_with("res://")) {
+		return platform::path_from_utf8(raw, out);
+	}
+
+	// Godot treats both separators as path boundaries, even on POSIX. Prefix a dot so the
+	// virtual root itself can be configured without passing a device prefix to the OS.
+	std::string relative = "." + std::string(raw.substr(raw.find("://") + 2));
+	std::replace(relative.begin(), relative.end(), '\\', '/');
+	std::filesystem::path checked;
+	if (!globalize || !platform::path_from_utf8(relative, checked).ok()) {
+		return Status::failure(ErrorCode::PathRejected, "Invalid virtual attachment path");
+	}
+	return platform::path_from_utf8(globalize(raw), out);
+}
+
 RecentLogReadResult
 read_bounded_recent_log(const std::filesystem::path &path,
 						const std::vector<std::filesystem::path> &approved_roots,
@@ -575,70 +592,20 @@ read_bounded_recent_log(const std::filesystem::path &path,
 		return result;
 	}
 
-	std::filesystem::path canonical_path;
-	const Status path_status =
-		platform::validate_contained_path(path, approved_roots, canonical_path);
-	if (!path_status.ok()) {
-		result.status = path_status;
+	platform::ContainedFile file;
+	const auto validation = platform::validate_contained_path(path, approved_roots, file);
+	if (!validation.ok()) {
+		result.status = validation.status;
+		result.missing = validation.missing;
 		return result;
 	}
-
-	const int fd = ::open(canonical_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
-		result.status = Status::failure(ErrorCode::IoError, "Failed to open recent log file.");
-		return result;
-	}
-
-	struct stat file_stat = {};
-	if (::fstat(fd, &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
-		::close(fd);
-		result.status = Status::failure(ErrorCode::PathRejected,
-										"Recent log path must resolve to a regular file.");
-		return result;
-	}
-
-	const uint64_t file_size =
-		(file_stat.st_size > 0) ? static_cast<uint64_t>(file_stat.st_size) : uint64_t{0};
-	uint64_t read_offset = 0U;
-	std::size_t to_read = 0U;
-	if (file_size > static_cast<uint64_t>(max_bytes)) {
-		read_offset = file_size - static_cast<uint64_t>(max_bytes);
-		to_read = max_bytes;
-		result.truncated = true;
-	} else {
-		to_read = static_cast<std::size_t>(file_size);
-	}
-
-	if (read_offset > 0U) {
-		if (read_offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
-			::lseek(fd, static_cast<off_t>(read_offset), SEEK_SET) < 0) {
-			::close(fd);
-			result.status = Status::failure(ErrorCode::IoError, "Failed to seek recent log file.");
-			return result;
-		}
-	}
-
 	std::vector<uint8_t> raw_bytes;
-	raw_bytes.resize(to_read);
-	std::size_t total_read = 0U;
-	while (total_read < to_read) {
-		const ssize_t count = ::read(fd, raw_bytes.data() + total_read, to_read - total_read);
-		if (count > 0) {
-			total_read += static_cast<std::size_t>(count);
-			continue;
-		}
-		if (count == 0) {
-			break;
-		}
-		if (errno == EINTR) {
-			continue;
-		}
-		::close(fd);
-		result.status = Status::failure(ErrorCode::IoError, "Failed to read recent log file.");
+	const auto read = file.read(max_bytes, raw_bytes, true);
+	if (!read.ok()) {
+		result.status = read.status;
 		return result;
 	}
-	::close(fd);
-	raw_bytes.resize(total_read);
+	result.truncated = file.info.size > max_bytes;
 
 	if (result.truncated && !raw_bytes.empty()) {
 		const std::size_t aligned_start = skip_leading_utf8_continuations(raw_bytes, 0U);

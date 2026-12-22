@@ -4,13 +4,13 @@
 #include "api/observe_records_api.h"
 
 #include "api/observe_variant_convert.h"
+#include "core/observe_attachment_policy.h"
+#include "platform/observe_fs.h"
 
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
 #include <filesystem>
-#include <fstream>
-#include <system_error>
 #include <utility>
 
 namespace observe::api {
@@ -22,120 +22,36 @@ bool is_valid_level(int32_t level) noexcept {
 		   level <= static_cast<int32_t>(core::SeverityLevel::Fatal);
 }
 
-bool contains_control_chars(std::string_view value) noexcept {
-	for (const char ch : value) {
-		const auto byte = static_cast<unsigned char>(ch);
-		if (byte < 0x20U || byte == 0x7FU) {
-			return true;
-		}
-	}
-	return false;
-}
-
-bool has_parent_traversal_segment(const std::filesystem::path &path) {
-	for (const std::filesystem::path &part : path) {
-		if (part == "..") {
-			return true;
-		}
-	}
-	return false;
-}
-
-bool is_path_within_root(const std::filesystem::path &candidate,
-						 const std::filesystem::path &root) {
-	auto root_it = root.begin();
-	auto cand_it = candidate.begin();
-	for (; root_it != root.end(); ++root_it, ++cand_it) {
-		if (cand_it == candidate.end() || *cand_it != *root_it) {
-			return false;
-		}
-	}
-	return true;
-}
-
-std::string resolve_godot_path_string(const std::string &raw_path) {
-	if (raw_path.starts_with("res://") || raw_path.starts_with("user://")) {
-		godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
-		if (ps != nullptr) {
-			return to_std_string(ps->globalize_path(to_godot_string(raw_path)));
-		}
-	}
-	return raw_path;
-}
-
 core::Status read_bounded_attachment_file(const std::string &raw_path,
 										  const core::ObserveConfig *config,
 										  std::vector<uint8_t> &out_bytes) {
-	if (raw_path.empty() || contains_control_chars(raw_path)) {
+	if (!config || config->allowed_attachment_roots.empty()) {
 		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Attachment path is empty or contains control characters.");
-	}
-	const std::filesystem::path raw_fs_path(raw_path);
-	if (has_parent_traversal_segment(raw_fs_path)) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Attachment path must not contain parent traversal segments.");
+									 "No approved attachment roots configured.");
 	}
 
-	const std::string resolved_path_str = resolve_godot_path_string(raw_path);
-	std::error_code ec;
-	const std::filesystem::path canonical_path = std::filesystem::canonical(resolved_path_str, ec);
-	if (ec) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Attachment file path could not be resolved.");
+	auto globalize = [](std::string_view path) {
+		auto *settings = godot::ProjectSettings::get_singleton();
+		return settings ? to_std_string(settings->globalize_path(to_godot_string(path)))
+						: std::string{};
+	};
+	std::filesystem::path path;
+	if (auto status = core::resolve_attachment_path(raw_path, globalize, path); !status.ok()) {
+		return status;
 	}
-	if (!std::filesystem::is_regular_file(canonical_path, ec) || ec) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Attachment path must refer to a regular file.");
-	}
-
-	const std::size_t max_bytes =
-		(config != nullptr) ? config->max_attachment_bytes : core::kDefaultMaxAttachmentBytes;
-
-	if (config != nullptr && !config->allowed_attachment_roots.empty()) {
-		bool allowed = false;
-		for (const std::string &root_entry : config->allowed_attachment_roots) {
-			const std::string resolved_root = resolve_godot_path_string(root_entry);
-			std::error_code root_ec;
-			const std::filesystem::path canonical_root =
-				std::filesystem::canonical(resolved_root, root_ec);
-			if (!root_ec && is_path_within_root(canonical_path, canonical_root)) {
-				allowed = true;
-				break;
-			}
-		}
-		if (!allowed) {
-			return core::Status::failure(core::ErrorCode::PathRejected,
-										 "Attachment file path is outside allowed roots.");
+	std::vector<std::filesystem::path> roots;
+	for (const auto &entry : config->allowed_attachment_roots) {
+		std::filesystem::path root;
+		if (core::resolve_attachment_path(entry, globalize, root).ok()) {
+			roots.push_back(std::move(root));
 		}
 	}
-
-	const uintmax_t file_size = std::filesystem::file_size(canonical_path, ec);
-	if (ec) {
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to inspect attachment file size.");
+	platform::ContainedFile file;
+	const auto result = platform::validate_contained_path(path, roots, file);
+	if (!result.ok()) {
+		return result.status;
 	}
-	if (file_size > static_cast<uintmax_t>(max_bytes)) {
-		return core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-									 "Attachment file size exceeds maximum allowed bytes.");
-	}
-
-	std::ifstream stream(canonical_path, std::ios::binary);
-	if (!stream.is_open()) {
-		return core::Status::failure(core::ErrorCode::IoError, "Failed to open attachment file.");
-	}
-
-	std::vector<uint8_t> buffer(static_cast<std::size_t>(file_size));
-	if (!buffer.empty()) {
-		stream.read(reinterpret_cast<char *>(buffer.data()),
-					static_cast<std::streamsize>(buffer.size()));
-		if (!stream) {
-			return core::Status::failure(core::ErrorCode::IoError,
-										 "Failed to read attachment file contents.");
-		}
-	}
-
-	out_bytes = std::move(buffer);
-	return core::Status::success();
+	return file.read(config->max_attachment_bytes, out_bytes).status;
 }
 
 } // namespace
@@ -444,7 +360,7 @@ core::Status ObserveAttachment::to_core(core::AttachmentRecord &out_record,
 										const core::ObserveConfig *config) const {
 	try {
 		core::AttachmentRecord result = record_;
-		if (!has_bytes_ && !file_path_.empty()) {
+		if (!has_bytes_) {
 			if (const core::Status read_status =
 					read_bounded_attachment_file(file_path_, config, result.bytes);
 				!read_status.ok()) {

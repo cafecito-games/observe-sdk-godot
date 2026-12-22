@@ -1654,6 +1654,14 @@ func _test_scopes_spans_feedback_sessions_and_queue() -> void:
 	_assert_true(root_span.is_finished(), "Root span finished")
 	_assert_true(bool(span_state["tx_called"]), "Finishing sampled root span invokes before_send_transaction")
 
+	var unapproved := ObserveEvent.create_message("no attachment roots configured")
+	unapproved.add_attachment(ObserveAttachment.from_file("res://project.godot"))
+	var unapproved_result := ObserveSDK.capture_event(unapproved)
+	_assert_eq(
+		unapproved_result.get_error_code(), ObserveSDK.ERROR_PATH_REJECTED,
+		"Empty allowed_attachment_roots rejects caller files"
+	)
+
 	# Attachment file traversal rejection
 	var traversal_ev := ObserveEvent.create_message("traversal test")
 	traversal_ev.add_attachment(ObserveAttachment.from_file("../etc/passwd"))

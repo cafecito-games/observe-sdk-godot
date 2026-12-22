@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 SUITES = (
+    "tests/core/test_attachments_policy.cpp",
     "tests/core/test_auto_metrics.cpp",
     "tests/core/test_foundation.cpp",
     "tests/core/test_lifecycle_tracer.cpp",
@@ -40,6 +41,7 @@ SUITES = (
 # Link the portable core and Windows HTTP adapter. Attachment policy, recovery ledger
 # and spool need POSIX. Native crash handlers and the runtime stay out.
 LIBRARY_SOURCES = (
+    "src/core/observe_attachment_policy.cpp",
     "src/core/observe_capabilities.cpp",
     "src/core/observe_config.cpp",
     "src/core/observe_hooks.cpp",
