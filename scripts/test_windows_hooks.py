@@ -59,7 +59,7 @@ def check(directory, scenario, enabled, status, marker):
     ):
         return "empty" if not bodies else "unexpected evidence"
     if scenario == "overflow" and not bodies:
-        return "unreserved overflow missed"
+        return "unreserved overflow outside guaranteed coverage"
     if len(bodies) != 1:
         raise ValueError("Expected a single committed file")
     (data,) = bodies

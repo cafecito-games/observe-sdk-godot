@@ -204,7 +204,12 @@ void initialize(void *, GDExtensionInitializationLevel level) {
 	if (level != (editor ? GDEXTENSION_INITIALIZATION_EDITOR : GDEXTENSION_INITIALIZATION_SCENE))
 		return;
 	scenario = name;
-	run();
+	try {
+		run();
+	} catch (...) {
+		// A setup failure must not cross the extension boundary or count as a fault.
+		ExitProcess(86);
+	}
 }
 
 void deinitialize(void *, GDExtensionInitializationLevel) {}
@@ -221,11 +226,13 @@ observe_hook_fixture_init(GDExtensionInterfaceGetProcAddress, GDExtensionClassLi
 }
 
 // The separate loader process supplies the previous handler and owns the module reference.
-extern "C" __declspec(dllexport) int observe_cycle(bool install) {
+extern "C" __declspec(dllexport) int observe_cycle(bool install) try {
 	using namespace observe::platform;
 	if (!install)
 		return uninstall_windows_crash().ok();
 	observe::core::FrozenSessionMetadata metadata;
 	metadata.project_identity = "9876543210abcdef9876543210abcdef";
 	return install_windows_crash("raw", metadata, false, false).ok();
+} catch (...) {
+	return false;
 }
