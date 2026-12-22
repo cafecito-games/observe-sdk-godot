@@ -42,6 +42,9 @@ class Forward(http.server.BaseHTTPRequestHandler):
         recovery = b'"recovery_id"' in body
         drop = self.server.drop and recovery
         self.server.stats.append((response.status, recovery, drop))
+        if recovery:
+            info = json.loads(body.split(b"\n",1)[0])
+            print("relay",info.get("event_id"),len(body),response.status,len(payload),response.getheader("X-Observe-Error") is not None)
         self.close_connection = True
         if not drop:
             self.send_response(response.status)
@@ -182,34 +185,15 @@ def link(runtime, debug, project, matched):
         shutil.copy2(debug,pair)
         ident=upload(project,pair,None)
     else:
-        ident=project.identities[runtime.name]["debug_id"]
+        if runtime.name not in project.identities:
+            data=runtime.read_bytes()
+            pos=data.index(b"RSDS")
+            import uuid
+            ident=str(uuid.UUID(bytes_le=data[pos+4:pos+20]))
+        else:
+            ident=project.identities[runtime.name]["debug_id"]
     return {"size": size, "debug_id":ident}
 
-
-def check_editor(editor,source):
-    for label in ("noop","no_icons","bare","default"):
-        with tempfile.TemporaryDirectory() as tmp:
-            copy=Path(tmp)/"test"
-            shutil.copytree(source,copy)
-            if label=="noop":
-                for dll in (copy/"addons/observe/bin/windows/x86_64").glob("*.dll"):
-                    src,=(ROOT/"build/noop").glob("**/"+dll.name)
-                    shutil.copyfile(src,dll)
-            if label in ("bare","no_icons"):
-                p=copy/"addons/observe/observe.gdextension"
-                s=p.read_text()
-                p.write_text(s[:s.index("[icons]")]+s[s.index("[libraries]"):])
-            if label=="bare":
-                for f in list((copy/"addons/observe").iterdir()):
-                    if f.name not in ("bin","observe.gdextension"):
-                        if f.is_dir(): shutil.rmtree(f)
-                        else: f.unlink()
-                (copy/"project.godot").write_text("config_version=5\n[application]\nconfig/name=\"check\"\n")
-                (copy/"main.gd").unlink()
-                (copy/"main.tscn").unlink()
-                shutil.rmtree(copy/"addons/check_editor")
-            result=subprocess.run([editor,"--headless","--import"],cwd=copy,capture_output=True,timeout=60)
-            print("First import",label,hex(result.returncode),flush=True)
 
 def native():
     require(sys.platform=="win32", "A native Windows runner is required")
@@ -237,13 +221,9 @@ def native():
             game=export/image.name
             shutil.copyfile(image,game)
             shutil.copyfile(dll,export/libs/dll.name)
-            if variant=="template_release":
-                check_editor(editor,source)
-            subprocess.run(["g++","-O2","-shared","-static",str(ROOT/"tests/windows/diag_first_import.cpp"),"-o",str(source/"trace.dll")],check=True)
-            (source/"aaa.gdextension").write_text('[configuration]\nentry_symbol = "trace_initialization"\ncompatibility_minimum = "4.7"\n[libraries]\nwindows.x86_64 = "res://trace.dll"\n')
-            shutil.copy2(source/"trace.dll",export/"trace.dll")
+
             (source/".godot").mkdir()
-            (source/".godot/extension_list.cfg").write_text("res://aaa.gdextension\nres://addons/observe/observe.gdextension\n")
+            (source/".godot/extension_list.cfg").write_text("res://addons/observe/observe.gdextension\n")
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
                 log = root/"import.log"
                 result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
@@ -253,22 +233,8 @@ def native():
                         print(log.read_text(encoding="utf-8",errors="replace")[-2000:])
                     if False: subprocess.run(["powershell","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Where-Object { $_.Message -like '*Godot*' } | Format-List Message"])
                 result.check_returncode()
-            status={}
-            for launch_id in range(30):
-                env = {**os.environ, "OBSERVE_TEST_ENDPOINT": "http://127.0.0.1:19469", "OBSERVE_TEST_SPOOL_DIR": str(root/"local"),
-                       "OBSERVE_TEST_RELEASE": "trial", "OBSERVE_TEST_SESSION": "0",
-                       "OBSERVE_TEST_PROJECT_KEY": "trial-editor-testing", "OBSERVE_TEST_MODE": "recover"}
-                result=subprocess.run([game,"--headless","--main-pack","game.pck"],cwd=export,capture_output=True,env=env,timeout=25)
-                status[result.returncode]=status.get(result.returncode,0)+1
-                if result.returncode:
-                    print("local",launch_id,hex(result.returncode),[l[:200] for l in (result.stdout+result.stderr).splitlines() if l.startswith((b"DIAG",b"QUALIFICATION",b"ERROR"))][:6])
-                    if (export/"offsets.txt").exists():
-                        print((export/"offsets.txt").read_text()[:1600])
-                    if status[result.returncode]>=2: break
-            print("Recovery relaunches",status)
-            continue
             identity={}
-            for tracked in (True,False):
+            for tracked in (False,True):
                 with tempfile.TemporaryDirectory() as tmp:
                     project=Project(Path(tmp),cache/"src/tools/observe/observe-server.exe")
                     project.game=game

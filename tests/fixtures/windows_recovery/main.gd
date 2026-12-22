@@ -32,9 +32,6 @@ func _run() -> void:
 	opts.native_crash_capture_enabled = mode != "disabled"
 	opts.flush_interval_ms = 50
 	opts.max_attempts = 2
-	ObserveSDK.sdk_diagnostic.connect(func(_level, msg):
-		if "Windows" in msg or "handler" in msg or "recovery storage" in msg:
-			print("DIAG ", msg.left(140)))
 	var error := ObserveSDK.initialize(opts)
 	if error != ObserveSDK.ERROR_OK:
 		printerr("Initialization failed with ", error)
@@ -46,7 +43,6 @@ func _run() -> void:
 		get_tree().quit(12)
 		return
 	if bool(caps.native_crash_capture) != (mode != "disabled"):
-		await get_tree().create_timer(0.35).timeout
 		get_tree().quit(13)
 		return
 	if mode == "crash":

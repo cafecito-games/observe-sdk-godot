@@ -29,12 +29,6 @@ jobs:
           path: build/windows-proof
           run-id: 50957482194
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-symbol-runtimes
-          path: build/noop
-          run-id: 50959838103
-          github-token: ${{ github.token }}
       - name: Exercise fault and recovery against a native Observe server
         run: |
           OBSERVE_GIT_BASH="$(cygpath -am /usr/bin/bash.exe)" python -u scripts/test_windows_recovery.py
