@@ -10,7 +10,6 @@
 #include "platform/observe_platform.h"
 #include "platform/observe_random.h"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -677,42 +676,6 @@ void test_lifecycle_concurrency() {
 
 	EXPECT_TRUE(manager.shutdown().ok());
 	EXPECT_TRUE(!manager.can_accept_telemetry());
-}
-
-void test_csprng() {
-	// Empty span succeeds
-	EXPECT_TRUE(fill_secure_random_bytes({}).ok());
-
-	std::array<uint8_t, 32> first{};
-	std::array<uint8_t, 32> second{};
-	EXPECT_TRUE(fill_secure_random_bytes(first).ok());
-	EXPECT_TRUE(fill_secure_random_bytes(second).ok());
-
-	const bool first_non_zero =
-		std::any_of(first.begin(), first.end(), [](uint8_t byte) { return byte != 0U; });
-	const bool second_non_zero =
-		std::any_of(second.begin(), second.end(), [](uint8_t byte) { return byte != 0U; });
-	EXPECT_TRUE(first_non_zero);
-	EXPECT_TRUE(second_non_zero);
-	EXPECT_TRUE(first != second);
-
-	// Concurrent CSPRNG calls under TSan
-	std::array<std::array<uint8_t, 16>, 4> outputs{};
-	std::vector<std::thread> workers;
-	for (std::size_t i = 0; i < outputs.size(); ++i) {
-		workers.emplace_back([&outputs, i]() {
-			const Status status = fill_secure_random_bytes(outputs[i]);
-			EXPECT_TRUE(status.ok());
-		});
-	}
-	for (auto &worker : workers) {
-		worker.join();
-	}
-	for (std::size_t i = 0; i < outputs.size(); ++i) {
-		for (std::size_t j = i + 1U; j < outputs.size(); ++j) {
-			EXPECT_TRUE(outputs[i] != outputs[j]);
-		}
-	}
 }
 
 void test_atomic_write_file() {
@@ -1475,9 +1438,6 @@ TEST_CASE("CapabilityRegistry lifecycle transitions, replacement, and stale gene
 }
 TEST_CASE("CapabilityRegistry concurrent snapshot reads are complete and race-free") {
 	test_capability_registry_concurrent_snapshot_consistency();
-}
-TEST_CASE("OS CSPRNG produces non-trivial random bytes") {
-	test_csprng();
 }
 TEST_CASE("Atomic durable file replacement preserves mode and leaves no temp files") {
 	test_atomic_write_file();

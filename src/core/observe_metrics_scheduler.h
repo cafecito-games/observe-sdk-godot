@@ -224,7 +224,8 @@ private:
 parse_proc_statm_resident_bytes(std::string_view statm_contents, uint64_t page_size_bytes) noexcept;
 
 /// Queries the current process resident memory (RSS) in bytes using `mach_task_basic_info` on
-/// Apple platforms and `/proc/self/statm` on Linux and Android.
+/// Apple platforms, `WorkingSetSize` on Windows, and `/proc/self/statm` on Linux and Android.
+/// Returns std::nullopt if the measurement is unavailable or zero.
 [[nodiscard]] std::optional<uint64_t> query_process_resident_memory_bytes() noexcept;
 
 } // namespace observe::core

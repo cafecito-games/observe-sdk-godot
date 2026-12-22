@@ -183,8 +183,8 @@ in [scripts/windows_cpp_tests.py](../scripts/windows_cpp_tests.py). Add any newl
 portable library sources to `LIBRARY_SOURCES` there. SCons, the upload check and
 the native runner share this selection. Run `python3 tests/scripts/test_windows_cpp_tests.py`
 on Linux and repeat both steps above. Keep test filenames unique across groups.
-The configuration and storage suites still depend on POSIX filesystem operations,
-and the automatic metrics suite needs Windows resident memory reporting.
+The Windows tests exercise secure random draws and process working-set growth.
+The configuration and storage suites still depend on POSIX filesystem operations.
 The normal Linux and macOS builds continue to discover all host suites.
 
 With Ubuntu 24.04's MinGW GCC `13-posix`, SCons links
