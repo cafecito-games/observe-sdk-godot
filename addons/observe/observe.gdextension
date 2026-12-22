@@ -2,7 +2,8 @@
 
 entry_symbol = "observe_library_init"
 compatibility_minimum = "4.7"
-reloadable = true
+; The packaged godot-cpp build cannot recreate live instances on reload.
+reloadable = false
 
 ; Icon paths are relative to this manifest so they survive a gpm
 ; `install_as` rename of the addon directory.

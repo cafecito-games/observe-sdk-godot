@@ -28,6 +28,7 @@ platforms = ["android.arm64"]
   but nothing is sent and crashes are not captured. Add it so a game loads on Windows
   without platform guards, tell the user Windows has no telemetry, and verify
   delivery on another target.
+- Close the project before upgrading. The native extension does not support hot reload.
 - Run `gpm install`. Let gpm resolve core, the editor host and shared Android AAR,
   and generate lock and state files. A source checkout lacks the packaged binaries.
   On Apple, the consumer's SwiftGodot addon owns framework embedding.
