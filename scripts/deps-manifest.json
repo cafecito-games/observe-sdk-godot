@@ -62,33 +62,33 @@
       "strip_components": 0
     },
     "godot-android-templates": {
-      "version": "v4.7.2-20261128.1",
-      "commit": "8e8fad14275f4b24ef61bdcae72e0df2b371ac92",
-      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261128.1/android.zip",
-      "filename": "godot-4.7.2-20261128.1-android.zip",
-      "sha256": "39fbb07324ca9e107e1fca3dce8b709b64ce6d3a135e3e7ffcc61df78c4a176a",
+      "version": "v4.7.2-20261221.1",
+      "commit": "a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7",
+      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261221.1/android.zip",
+      "filename": "godot-4.7.2-20261221.1-android.zip",
+      "sha256": "7412a0fbd3b39cbadf05f41e65a257d10a54b09fbea098a966ee61ad208b27c0",
       "license": "MIT",
       "extract_dir": "godot-android",
       "strip_components": 0
     },
     "godot-linux-editor": {
-      "version": "v4.7.2-20261128.1",
-      "commit": "8e8fad14275f4b24ef61bdcae72e0df2b371ac92",
-      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261128.1/godot_linux_editor.x86_64.tar.gz",
+      "version": "v4.7.2-20261221.1",
+      "commit": "a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7",
+      "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261221.1/godot_linux_editor.x86_64.tar.gz",
       "filename": "godot_linux_editor.x86_64.tar.gz",
-      "sha256": "2f487865dc837319ba7a493c6fc096f5c259d29812a3fc1aa1fa46703a3b7283",
+      "sha256": "7b0c51e814627dc749ecc7f9f5d2dfe91d75b5288b4e7ee33146ae03efe88cdd",
       "license": "MIT",
       "extract_dir": "godot-linux-editor",
       "strip_components": 0
     },
-    "godot-windows-candidate": {
+    "godot-windows-templates": {
       "version": "v4.7.2-20261221.1",
       "commit": "a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7",
       "url": "https://github.com/cafecito-games/godot/releases/download/v4.7.2-20261221.1/SHA256SUMS.txt",
       "filename": "SHA256SUMS.txt",
       "sha256": "cb043a8e358c9a58f5f282c40cb22fb697e4825af5c915b40caba8c33379a8d4",
       "license": "MIT",
-      "extract_dir": "godot-windows-candidate",
+      "extract_dir": "godot-windows-templates",
       "assets": {
         "relink-kit-windows-template_debug-x86_64-executable.tar.zst": "61750587de18cc61b74b1df6a47acc1840bc57b386d2ad446e69cbfcad41b679",
         "relink-kit-windows-template_release-x86_64-executable.tar.zst": "ae208298f8ae663de2d4f1880af8a951da0d41ca013b3a2b442298ef265d3e1a",

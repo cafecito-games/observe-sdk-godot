@@ -74,7 +74,9 @@ jobs:
           {
             echo "Commit \`$GITHUB_SHA\`"
             echo
-            echo 'Minimum Observe server is v0.11.1.'
+            echo 'Minimum Observe server is v0.11.1. Windows PE symbols require Observe CLI and server v0.18.1 or later.'
+            echo 'Windows x86_64 sends telemetry when enabled. Review consent and endpoint settings before upgrading.'
+            echo 'Approve attachment directories explicitly with allowed_attachment_roots. In-memory attachments are unchanged.'
             echo
             echo '### Dependencies and SHA-256 digests'
             echo '```'

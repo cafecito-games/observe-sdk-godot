@@ -152,7 +152,7 @@
 			<return type="Dictionary" />
 			<description>
 				Returns an immutable point-in-time [Dictionary] combining compile-time host facts with runtime provider availability for the current SDK generation. Thread-safe.
-				Host facts are independent of initialization state: [code]os_name[/code] ([String]: [code]"linux"[/code], [code]"macos"[/code], [code]"ios"[/code], [code]"android"[/code], or [code]"unknown"[/code]), [code]architecture[/code] ([String]: [code]"x86_64"[/code], [code]"arm64"[/code], or [code]"unknown"[/code]), [code]secure_random[/code] ([bool]), and [code]atomic_fs[/code] ([bool]).
+				Host facts are independent of initialization state: [code]os_name[/code] ([String]: [code]"linux"[/code], [code]"windows"[/code], [code]"macos"[/code], [code]"ios"[/code], [code]"android"[/code], or [code]"unknown"[/code]), [code]architecture[/code] ([String]: [code]"x86_64"[/code], [code]"arm64"[/code], or [code]"unknown"[/code]), [code]secure_random[/code] ([bool]), and [code]atomic_fs[/code] ([bool]).
 				Runtime provider flags are [code]true[/code] only while the SDK is in [constant STATE_RUNNING] with an initialized, usable provider, and [code]false[/code] before initialization, when disabled, after failed startup, or after shutdown: [code]native_http[/code] (active native/platform HTTP adapter, independent of network reachability), [code]native_crash_capture[/code] (actively armed native crash handler, consistent with [method ObserveVersionInfo.get_crash_backend]), [code]hang_or_anr_detection[/code] (active Apple hang watchdog or Android ANR detector), [code]metrickit[/code] (active Apple MetricKit subscriber), and [code]debug_image_enumeration[/code] (active process binary image enumeration).
 			</description>
 		</method>
@@ -418,7 +418,7 @@
 		<signal name="delivery_succeeded">
 			<param index="0" name="event_id" type="String" />
 			<description>
-				Emitted on the main thread when the Observe server acknowledges delivery of the item identified by [param event_id]. The temporary no-op Windows build emits this for every accepted item without sending anything.
+				Emitted on the main thread when the Observe server acknowledges delivery of the item identified by [param event_id].
 			</description>
 		</signal>
 		<signal name="sdk_diagnostic">

@@ -3,7 +3,7 @@ config_version=5
 
 [application]
 
-config/name="ObserveWindowsNoop"
+config/name="ObserveWindowsImport"
 config/features=PackedStringArray("4.7")
 
 [editor_plugins]
@@ -14,6 +14,5 @@ enabled=PackedStringArray("res://addons/observe_import_check/plugin.cfg")
 
 config/enabled=true
 config/auto_init=true
-config/endpoint="https://ingest.observe.invalid"
-config/project_id="noop-project"
-config/project_key="noop-key"
+sessions/auto_session_tracking=false
+limits/flush_interval_ms=50

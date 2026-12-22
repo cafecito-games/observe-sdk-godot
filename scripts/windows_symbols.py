@@ -26,7 +26,7 @@ from windows_templates import PREFIX, engine_lines, identity, sections, verify_p
 
 def sdk_lines(debug):
     symbols = subprocess.check_output([PREFIX + "nm", "--defined-only", debug])
-    # This setter is bound in both the placeholder and full SDK. CRT DWARF alone cannot qualify.
+    # Check a bound setter in the SDK. CRT DWARF alone cannot qualify.
     entry = re.search(
         rb"^([0-9a-f]+) T _ZN7observe3api14ObserveOptions32set_native_crash_capture_enabledEb$",
         symbols,
@@ -87,11 +87,16 @@ def split(binary, output, *, strip=True):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="Output directory, or existing .dll.debug file with --verify")
+    parser.add_argument("--verify", action="store_true", help="Verify a staged SDK pair without rewriting either file")
     parser.add_argument("--strip", type=int, choices=(0, 1), default=1)
     args = parser.parse_args()
     try:
-        print(json.dumps(split(args.binary, args.output, strip=bool(args.strip))))
+        if args.verify:
+            result = verify_pair(args.binary, args.output, line_lookup=sdk_lines)
+        else:
+            result = split(args.binary, args.output, strip=bool(args.strip))
+        print(json.dumps(result))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(f"error: {args.binary.name}: {exc}")
 

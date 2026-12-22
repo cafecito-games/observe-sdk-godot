@@ -23,6 +23,5 @@ Games relying on the previous behavior must approve their attachment directory b
 initialization. `ObserveAttachment.from_bytes` still needs no directory. Automatic recent logs
 retain their separate `attach_log` setting, user data directory approval and privacy controls.
 
-The Windows no-op build still validates explicit file attachments. The shared filesystem
-implementation links the Windows system library `Advapi32.dll` for file access control APIs.
-This adds no bundled runtime and leaves telemetry delivery disabled under [ADR 0011](0011-temporary-noop-windows-build.md).
+Windows validates explicit file attachments using the shared filesystem policy.
+Its access checks use the system library `Advapi32.dll` and add no bundled runtime.

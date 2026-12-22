@@ -31,7 +31,7 @@ Options:
   --build-dir <dir>            Root build directory (default: <repo>/build)
   --android-aar <path>         Path to observe-android-plugin-release.aar
   --symbols-dir <dir>          Preserve extracted .dSYM / .debug files here
-  --strip                      Strip staged ELF/Mach-O binaries (default)
+  --strip                      Strip staged ELF/Mach-O/PE binaries (default)
   --no-strip                   Skip stripping staged binaries
   --allow-synthetic-missing    Test-only: create deterministic placeholders for
                                missing cross-platform binaries instead of failing
@@ -487,6 +487,8 @@ if len(magic) < 4:
     print("other")
 elif magic == b"\x7fELF":
     print("elf")
+elif magic.startswith(b"MZ"):
+    print("pe")
 elif magic in (
     b"\xfe\xed\xfa\xce",
     b"\xce\xfa\xed\xfe",
@@ -554,6 +556,30 @@ strip_staged_binaries() {
         fi
 
         case "${fmt}" in
+            pe)
+                # CI supplies the exact stripped pair that passed native integration.
+                # For a local, unsplit SCons build, split only the staged copy.
+                local dll_name variant companion
+                dll_name="$(basename "${bin_file}")"
+                variant="${dll_name#libobserve.windows.}"
+                variant="${variant%.x86_64.dll}"
+                companion="${BUILD_DIR}/windows-x86_64-${variant}/symbols/${dll_name}.debug"
+                if [[ -f "${companion}" || -n "${OBSERVE_RELEASE_VERSION:-}" ]]; then
+                    "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_symbols.py" \
+                        --verify "${bin_file}" "${companion}"
+                    if [[ -n "${sym_subdir}" ]]; then
+                        cp -p "${companion}" "${sym_subdir}/"
+                    fi
+                elif [[ -n "${sym_subdir}" ]]; then
+                    "${SCRIPT_DIR}/extract-debug-symbols.sh" --platform windows "${bin_file}" "${sym_subdir}"
+                else
+                    (
+                        disposable="$(mktemp -d)"
+                        trap 'rm -rf "${disposable}"' EXIT
+                        "${SCRIPT_DIR}/extract-debug-symbols.sh" --platform windows "${bin_file}" "${disposable}"
+                    )
+                fi
+                ;;
             macho)
                 if [[ -n "${sym_subdir}" ]]; then
                     if [[ -n "${OBSERVE_RELEASE_VERSION:-}" ]]; then
@@ -609,7 +635,7 @@ strip_staged_binaries() {
             *)
                 ;;
         esac
-    done < <(find "${ADDON_DST}/bin" -type f \( -name '*.so' -o -name '*.dylib' \) -print0 | LC_ALL=C sort -z)
+    done < <(find "${ADDON_DST}/bin" -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) -print0 | LC_ALL=C sort -z)
 }
 
 if [[ "${DO_STRIP}" -eq 1 ]]; then

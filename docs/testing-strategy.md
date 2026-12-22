@@ -91,7 +91,7 @@ client reports, and watermark completion.
 | Target | Build | Runtime | Export/package inspection |
 | --- | --- | --- | --- |
 | Linux x86_64 | native CI | headless and native process | ELF, handler, staged slice |
-| Windows x86_64 (no-op, ADR 0011) | MinGW cross-build | [Cafecito and upstream Godot](dependencies.md#windows-editors-ci-only) on Windows | PE32+, exports, imports, staged slice |
+| Windows x86_64 | MinGW cross-build | Cafecito and upstream editors, Cafecito exports on Windows Server 2025 | nine live suites, PE symbols, imports, staged slice |
 | macOS arm64 | macOS CI | native process | Mach-O, framework embedding, arm64 only |
 | Android x86_64 | Android CI | emulator | AAR, JNI, exported APK/AAB |
 | Android arm64-v8a | cross/native build | binary inspection; device smoke before GA | AAR and APK/AAB ABI |
@@ -103,8 +103,8 @@ Unsupported architectures are negative-tested: no accidental universal macOS cla
 
 ### Windows editor imports
 
-For each debug and release DLL, including both stripped variants, the Cafecito editor
-must import a fresh project twice and run the no-op game. The first import starts without
+For both stripped DLLs the Cafecito editor must import a fresh project twice
+and launch a game against Observe. Verify the delivered event IDs with Query. The first import starts without
 a `.godot` directory. Both imports must confirm registration, leave editor initialization
 disabled and exit successfully. Run the same game in upstream `4.7.2-stable` using the
 generated extension list. Only the Cafecito editor qualifies first imports.
@@ -119,17 +119,17 @@ fail qualification. Game launches permit no such errors.
 ### Windows export template qualification
 
 On Linux, run `task test:windows:templates` twice. The first run checks the
-[candidate pins](dependencies.md#windows-x86_64-export-candidate-qualification-only)
+[engine pins](dependencies.md#windows-x86_64-export-templates)
 and stages both variants together. A repeat run rechecks every archive and
 compares fresh extractions with the earlier files. A mismatch stops verification
 without replacing the cache. Use `OBSERVE_DEPS_CACHE` to select a fresh directory.
 
-Manual CI runs publish the verified pairs as `windows-template-candidate`.
+CI publishes the verified pairs as `windows-templates`.
 Use `<tag>/<target>/godot.windows.<target>.x86_64.exe` as the export template
 and keep its adjacent `.exe.debug` outside the game for symbol upload. Locally
-the same tree is under `.cache/deps/src/godot-windows-candidate/`. The
+the same tree is under `.cache/deps/src/godot-windows-templates/`. The
 `archives/` directory under the tag holds the original kits and ZIPs.
-The shipping no-op build and editor smoke test remain governed by ADR 0011.
+Run [all nine Windows integration suites](windows-qualification.md) before packaging.
 
 After a relink, verify the new pair with
 `./scripts/run-python.sh scripts/windows_templates.py --pair "$EXE" "$EXE.debug"`.

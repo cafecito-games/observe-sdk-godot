@@ -270,7 +270,7 @@ facts (`src/platform/observe_host_facts.h`).
 per-generation snapshot:
 
 - **Compile-time host facts** (always reported, independent of SDK initialization state):
-  - `os_name`: `"linux"`, `"macos"`, `"ios"`, `"android"`, or `"unknown"`.
+  - `os_name`: `"linux"`, `"windows"`, `"macos"`, `"ios"`, `"android"`, or `"unknown"`.
   - `architecture`: `"x86_64"`, `"arm64"`, or `"unknown"`.
   - `secure_random`: `true` when the build target provides OS cryptographic randomness.
   - `atomic_fs`: `true` when the build target provides durable atomic file replacement.
@@ -284,11 +284,12 @@ per-generation snapshot:
   - `native_crash_capture`: `true` only while the native crash handler is actively armed for the
     current runtime generation. Always paired atomically with `ObserveVersionInfo.get_crash_backend()`.
   - `hang_or_anr_detection`: `true` only while a platform hang watchdog or Android ANR detector is
-    active on a supported host (always `false` on Linux).
+    active on a supported host (always `false` on Linux and Windows).
   - `metrickit`: `true` only while an Apple MetricKit diagnostic subscriber is actively running
-    (never inferred from static platform support metadata; always `false` on Linux and Android).
+    (always `false` on Linux, Windows and Android).
   - `debug_image_enumeration`: `true` while the runtime is running on a host with active binary
-    debug image enumeration (`dl_iterate_phdr` ELF on Linux/Android, `dyld` Mach-O on Apple).
+    debug image enumeration (`dl_iterate_phdr` ELF on Linux/Android, PE snapshots on Windows,
+    `dyld` Mach-O on Apple).
 - **Active provider identities** in `ObserveVersionInfo`:
   - `platform_bridge`: `"core"` when running without an attached external bridge (including when
     inactive/stopped), `"apple_swift"` when the validated `ObserveApple` Swift bridge is loaded and
@@ -296,13 +297,15 @@ per-generation snapshot:
     and active on Android.
   - `crash_backend`: `"none"` whenever native crash capture is disabled, suppressed, unavailable,
     failed, or stopped; otherwise the active backend identifier (`"posix_libunwind"` or
-    `"posix_fp"` on Linux, `"kscrash"` on Apple, `"android_posix"` on Android).
+    `"posix_fp"` on Linux, `"windows_seh"` on Windows, `"kscrash"` on Apple, `"android_posix"` on Android).
 
 Invalid or host-conflicting bridge/provider claims fail closed to unavailable and emit a bounded
 warning diagnostic. Stale generation callbacks cannot repopulate a stopped or newer runtime.
 
 - Linux: core runtime, device/OS metadata, POSIX + static `libunwind` crash handler, ELF debug
   image enumeration, next-launch recovery.
+- Windows x86_64 uses WinHTTP, PE image enumeration and next-launch crash recovery as defined
+  in [ADR 0014](decisions/0014-windows-runtime.md).
 - macOS: SwiftGodot bridge, lifecycle, Apple metadata, crash/hang backend, MetricKit where
   applicable, Mach-O image enumeration, arm64 only.
 - Android: Java Godot v2 plugin, lifecycle, metadata, JVM uncaught exceptions, ANR detector,
@@ -324,9 +327,10 @@ Observe can symbolicate native frames already represented by instruction address
 requires the SDK/backend to recover useful frames locally or a separately approved server
 prerequisite. Raw artifact arrival alone is insufficient.
 
-The export/release workflow preserves dSYMs, ELF debug files, and Android symbols, then publishes
-matching symcaches with `observe difs upload`. Tests must prove the event's debug IDs match the
-published objects.
+The export/release workflow preserves dSYMs, ELF debug files, Windows DLL companions and Android
+symbols. Use `observe difs upload` to upload the matching symbols to your Observe project. For
+Windows, include the matching engine symbols and use Observe CLI and server 0.18.1 or later.
+Tests must prove the event's debug IDs match the published objects.
 
 ## 12. Security and privacy
 

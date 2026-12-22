@@ -1,33 +1,35 @@
 # Windows export qualification
 
-The internal Windows build is isolated from packaging while ADR 0011 still
-governs release builds. Only the opt-in build enables delivery. Supplying a
-release version with `windows_candidate=yes` is an error.
+CI builds each SDK variant once with its own detached symbols. The package
+job reuses the exact DLLs loaded by the native job and verifies the symbols
+again against the files in the Windows component. The release workflow runs
+the same checks with the release version embedded.
 
 ## Running the suites
 
-Run the normal CI workflow. The Linux build verifies the two published engine
-pairs, builds the two SDK variants in separate candidate directories and
-stages each stripped DLL beside a separate directory of debug files. Neither
-candidate artifact matches the release artifact pattern. The native job
-downloads only artifacts from the same workflow run. It requires the Windows
-Crash Hooks job, including its paired debugger-suppression control, to pass.
+Run the CI workflow and use artifacts from that single run. Windows Crash
+Hooks, including its paired suppression tests, must pass before live integration.
+To run the suites on Windows Server 2025, check out that commit and extract
+the following artifacts.
 
-To reproduce the native steps on Windows Server 2025, extract the
-`windows-template-candidate` artifact into `build/engines` and the
-`windows-full-candidate` artifact into `build` in a checkout of the same commit.
-Extract `windows-wire-fixture` into `build/windows-x86_64-tests/tools` and
-`windows-cafecito-editor` into `build/windows-editor`.
+| Artifact | Destination |
+| --- | --- |
+| `windows-cafecito-editor` | `build/windows-editor` |
+| `windows-templates` | `build/engines` |
+| `windows-symbol-runtimes` | `build/windows-symbols` |
+| `windows-dll-debug-files` | `build/windows-symbols` |
+| `windows-inline` | `build/windows-inline` |
+| `windows-wire-fixture` | `build/windows-x86_64-tests/tools` |
+
 Use Git Bash, native Python 3.9 or later on PATH as `python`, and Task.
 
 Run `task integration:windows` for the complete suite. This uses the same
 nine suite names and order as `task integration`. The wire fixture, API,
 logger, attachments, metrics, tracing and demo share assertions with Linux.
-The harness requires explicit failures for a missing DLL, a text manifest
-substituted for the DLL and a server that exits before becoming ready.
-The demo starts without a Godot cache on the pinned Cafecito editor. Its
-[control project](testing-strategy.md#windows-editor-imports) contains no addons.
-First and second imports must both
+First verify rejections for a missing DLL, an invalid runtime and an
+unavailable server. The demo starts without a Godot cache on the pinned
+Cafecito editor. Its [control project](testing-strategy.md#windows-editor-imports)
+contains no addons. First and second imports must both
 succeed and register the SDK before the game starts. The other fixtures
 stage their own projects. Each suite uses temporary storage and loopback
 services. CI reports pass/fail and durations, excludes raw logs and fails

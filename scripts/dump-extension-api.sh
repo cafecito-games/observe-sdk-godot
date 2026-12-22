@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CACHE_ROOT="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
-EXPECTED_SHA256="0d82c205b7ef2abbbf09f8c92cce20e88b0d157836937929493e8acfd1fb51da"
+EXPECTED_SHA256="167b3300cfc80f7a1167f3b739bcaf3c35947296775360a5f20b9837a33250ce"
 
 GODOT_BIN="${GODOT_BIN:-godot}"
 OUTPUT_PATH="${CACHE_ROOT}/src/godot-api/extension_api.json"
@@ -21,7 +21,7 @@ usage() {
 Usage: scripts/dump-extension-api.sh [--godot <path>] [--output <path>] [--force]
 
 Generates extension_api.json using the pinned Godot editor binary, validates its
-SHA-256 against the pinned Cafecito Godot v4.7.2-20261128.1 digest, and stores it
+SHA-256 against the pinned Cafecito Godot v4.7.2-20261221.1 digest, and stores it
 in .cache/deps/src/godot-api/extension_api.json.
 EOF
 }

@@ -22,7 +22,7 @@ mkdir -p "$APPDATA" "$LOCALAPPDATA"
 
 GODOT_BIN="$(cygpath -am .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe)"
 OBSERVE_SERVER_BIN="$(cygpath -am .cache/deps/src/tools/observe/observe-server.exe)"
-OBSERVE_GDEXTENSION_BIN="$(cygpath -am build/windows-proof/template_debug/runtime/libobserve.windows.template_debug.x86_64.dll)"
+OBSERVE_GDEXTENSION_BIN="$(cygpath -am build/windows-symbols/template_debug/runtime/libobserve.windows.template_debug.x86_64.dll)"
 WINDOWS_IMPORT_EDITOR="$(cygpath -am build/windows-editor/godot.windows.editor.x86_64.exe)"
 export GODOT_BIN OBSERVE_SERVER_BIN OBSERVE_GDEXTENSION_BIN WINDOWS_IMPORT_EDITOR
 for input in "$WINDOWS_IMPORT_EDITOR" "$GODOT_BIN" "$OBSERVE_SERVER_BIN" "$OBSERVE_GDEXTENSION_BIN" build/windows-x86_64-tests/tools/observe_wire_fixture_cli.exe; do

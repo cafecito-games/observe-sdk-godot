@@ -26,7 +26,7 @@ import zlib
 from pathlib import Path
 
 PREFIX = "x86_64-w64-mingw32-"
-DEPENDENCY = "godot-windows-candidate"
+DEPENDENCY = "godot-windows-templates"
 TARGETS = ("template_debug", "template_release")
 MANIFEST = Path(__file__).with_name("deps-manifest.json")
 
@@ -268,7 +268,7 @@ def qualify(pin, cache):
     output.parent.mkdir(parents=True, exist_ok=True)
     cached = output.exists()
     if cached and (output.is_symlink() or {p.name for p in output.iterdir()} != {"archives", *TARGETS}):
-        raise ValueError(f"Stale Windows candidate directory {output}")
+        raise ValueError(f"Stale Windows templates directory {output}")
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         stage = Path(work)
         archives = (output if cached else stage) / "archives"

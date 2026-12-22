@@ -1,6 +1,6 @@
 # ADR 0005: Core Delivery Policy Over Narrow Native HTTP and POSIX Primitives
 
-- Status: accepted
+- Status: accepted, amended for Windows by [ADR 0014](0014-windows-runtime.md)
 - Date: 2026-12-11
 
 ## Context

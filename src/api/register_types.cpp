@@ -59,9 +59,7 @@ void initialize_observe_module(godot::ModuleInitializationLevel p_level) {
 	}
 	engine->register_singleton("ObserveSDK", singleton);
 
-#if !defined(OBSERVE_NOOP_RUNTIME)
 	observe::integrations::register_integrations();
-#endif
 
 	try {
 		if (should_attempt_auto_init()) {
@@ -85,9 +83,7 @@ void uninitialize_observe_module(godot::ModuleInitializationLevel p_level) {
 		return;
 	}
 
-#if !defined(OBSERVE_NOOP_RUNTIME)
 	observe::integrations::unregister_integrations();
-#endif
 
 	singleton->mark_tearing_down();
 

@@ -23,8 +23,6 @@ namespace observe::api {
 
 namespace {
 
-// A no-op runtime never writes a spool, so it has no directory to resolve or reject.
-#if !defined(OBSERVE_NOOP_RUNTIME)
 std::string redact_project_key(std::string message, std::string_view project_key) {
 	if (project_key.empty()) {
 		return message;
@@ -37,7 +35,6 @@ std::string redact_project_key(std::string message, std::string_view project_key
 	}
 	return message;
 }
-#endif
 
 ObserveSDK::ErrorCode initialize_resolved_config(core::ObserveConfig resolved) {
 	if (const core::Status validation = core::validate_config(resolved); !validation.ok()) {
@@ -52,7 +49,6 @@ ObserveSDK::ErrorCode initialize_resolved_config(core::ObserveConfig resolved) {
 			ObserveRuntimeHub::instance().initialize(resolved).code);
 	}
 
-#if !defined(OBSERVE_NOOP_RUNTIME)
 	if (resolved.enabled) {
 		const auto *os = godot::OS::get_singleton();
 		const auto user_data_dir = os ? to_std_string(os->get_user_data_dir()) : std::string{};
@@ -65,7 +61,6 @@ ObserveSDK::ErrorCode initialize_resolved_config(core::ObserveConfig resolved) {
 			return static_cast<ObserveSDK::ErrorCode>(spool_status.code);
 		}
 	}
-#endif
 
 	const bool in_editor = (godot::Engine::get_singleton() != nullptr) &&
 						   godot::Engine::get_singleton()->is_editor_hint();

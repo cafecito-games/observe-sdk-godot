@@ -53,8 +53,8 @@ class WindowsSymbols(unittest.TestCase):
         payload = self.root / "payload"
         pairs = []
         for variant in wt.TARGETS:
-            source = ROOT / f"build/windows-x86_64-{variant}-symbols/bin/libobserve.windows.{variant}.x86_64.dll"
-            self.assertTrue(source.is_file(), f"Build {variant} with windows_symbols=yes")
+            source = ROOT / f"build/windows-x86_64-{variant}/bin/libobserve.windows.{variant}.x86_64.dll"
+            self.assertTrue(source.is_file(), f"Build {variant} with debug symbols")
             binary, debug = self.extract(source, payload / variant)
             second, companion = self.extract(source, self.root / variant)
             self.assertTrue(filecmp.cmp(binary, second, shallow=False))

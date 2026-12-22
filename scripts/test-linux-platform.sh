@@ -142,7 +142,7 @@ docker run \
         echo "[step 4/6] Ensuring verified Linux Godot extension API dump"
         linux_api_dir="/workspace/.cache/deps/src/godot-api/linux"
         linux_api_file="${linux_api_dir}/extension_api.json"
-        expected_linux_api_sha="0d82c205b7ef2abbbf09f8c92cce20e88b0d157836937929493e8acfd1fb51da"
+        expected_linux_api_sha="167b3300cfc80f7a1167f3b739bcaf3c35947296775360a5f20b9837a33250ce"
         need_api_dump=1
         if [[ -f "${linux_api_file}" ]]; then
             existing_sha="$(sha256sum "${linux_api_file}" | awk "{print \$1}")"

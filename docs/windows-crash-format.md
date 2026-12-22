@@ -1,7 +1,6 @@
 # Windows x86_64 crash evidence, version 1
 
-This is an internal format for the candidate runtime in [#58](https://github.com/cafecito-games/observe-sdk-godot/issues/58).
-[ADR 0011](decisions/0011-temporary-noop-windows-build.md) still governs release builds.
+This is the internal Windows format under [ADR 0014](decisions/0014-windows-runtime.md).
 The encoder and parser share [the same limits](../src/platform/observe_windows_artifact.h).
 The healthy process prepares frozen metadata. The faulting thread writes the minimum first
 and can append a stack after that write succeeds. A healthy launch checks each block independently.

@@ -1,6 +1,6 @@
 # ADR 0006: Local Stack Unwinding Crash Backends for Observe Symbolication
 
-- Status: accepted
+- Status: accepted, amended for Windows by [ADR 0014](0014-windows-runtime.md)
 - Date: 2026-12-11
 
 ## Context

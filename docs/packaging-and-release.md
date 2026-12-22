@@ -37,8 +37,11 @@ iOS device and simulator entries both reduce to `ios.arm64`; the slice contains 
 with the required device and simulator contents. There is no selectable `ios` or separate
 `ios.simulator` slice.
 
-`windows.x86_64` holds a temporary no-op library that sends no telemetry
-([ADR 0011](decisions/0011-temporary-noop-windows-build.md)).
+`windows.x86_64` contains the two stripped MinGW SDK DLLs exercised by the
+native Windows jobs. Their matching `.dll.debug` files are published under
+`windows/x86_64/` in the separate symbols archive. Packaging checks the PE
+identities, debug links, imports and SDK source lines. Use MinGW x86_64
+binutils on the packaging host. The runtime uses system WinHTTP.
 
 ## 3. Staged packaging
 
