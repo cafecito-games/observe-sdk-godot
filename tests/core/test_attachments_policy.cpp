@@ -124,9 +124,9 @@ TEST_CASE("Attachment inputs are validated before resolving virtual paths") {
 		return root;
 	};
 	fs::path resolved;
-	for (const auto &bad :
-		 std::vector<std::string>{"", "user://../log", "res://a/../log", "user://a\\..\\log",
-								  "res://\xc0\xaf", std::string("user://a\0b", 10)}) {
+	for (const auto &bad : std::vector<std::string>{
+			 "", "logs\\..\\file", "logs/..\\file", "user://../log", "res://a/../log",
+			 "user://a\\..\\log", "res://\xc0\xaf", std::string("user://a\0b", 10)}) {
 		CHECK(observe::core::resolve_attachment_path(bad, globalize, resolved).code ==
 			  ErrorCode::PathRejected);
 		CHECK(resolved.empty());
@@ -286,6 +286,7 @@ TEST_CASE("Recent log reader tails large files cleanly without exceeding max_byt
 	CHECK(result.attachment.bytes.size() <= kMaxBytes);
 
 	const std::string tail = bytes_to_string(result.attachment.bytes);
+	CHECK(tail == content.substr(content.size() - kMaxBytes));
 	CHECK(tail.find("FINAL_TAIL_MARKER") != std::string::npos);
 	CHECK(tail.find("entry-0:") == std::string::npos);
 }
@@ -308,6 +309,7 @@ TEST_CASE("Recent log reader avoids splitting leading UTF-8 continuation bytes w
 	REQUIRE(result.ok());
 	CHECK(result.truncated);
 	CHECK(result.attachment.bytes.size() <= 15U);
+	CHECK(bytes_to_string(result.attachment.bytes) == emoji + emoji + emoji);
 	REQUIRE_FALSE(result.attachment.bytes.empty());
 	// First byte must NOT be a UTF-8 continuation byte (0x80..0xBF).
 	CHECK((result.attachment.bytes.front() & 0xC0U) != 0x80U);

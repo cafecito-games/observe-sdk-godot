@@ -566,19 +566,26 @@ Status resolve_attachment_path(std::string_view raw,
 					[](unsigned char ch) { return ch < 32 || ch == 127; })) {
 		return Status::failure(ErrorCode::PathRejected, "Invalid attachment path");
 	}
-	if (!raw.starts_with("user://") && !raw.starts_with("res://")) {
-		return platform::path_from_utf8(raw, out);
+	const bool is_virtual = raw.starts_with("user://") || raw.starts_with("res://");
+	if (is_virtual && !globalize) {
+		return Status::failure(ErrorCode::PathRejected, "Cannot resolve virtual attachment path");
 	}
 
-	// Godot treats both separators as path boundaries, even on POSIX. Prefix a dot so the
-	// virtual root itself can be configured without passing a device prefix to the OS.
-	std::string relative = "." + std::string(raw.substr(raw.find("://") + 2));
-	std::replace(relative.begin(), relative.end(), '\\', '/');
-	std::filesystem::path checked;
-	if (!globalize || !platform::path_from_utf8(relative, checked).ok()) {
-		return Status::failure(ErrorCode::PathRejected, "Invalid virtual attachment path");
+	// Godot treats both separators as path boundaries, even on POSIX. Validate that spelling
+	// before globalization, but preserve the caller's original path for the native lookup.
+	if (is_virtual || raw.find('\\') != raw.npos) {
+		std::string check(raw);
+		if (is_virtual) {
+			check.replace(0, raw.find("://") + 3, "./");
+		}
+		std::replace(check.begin(), check.end(), '\\', '/');
+		std::filesystem::path checked;
+		if (auto status = platform::path_from_utf8(check, checked); !status.ok()) {
+			return status;
+		}
 	}
-	return platform::path_from_utf8(globalize(raw), out);
+	return is_virtual ? platform::path_from_utf8(globalize(raw), out)
+					  : platform::path_from_utf8(raw, out);
 }
 
 RecentLogReadResult
