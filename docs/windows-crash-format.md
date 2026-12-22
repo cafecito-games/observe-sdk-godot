@@ -59,3 +59,17 @@ retains the fault PC. The attachment contains only the accepted bytes. A complet
 retains both blocks exactly. No process memory, stack bytes or live pointer structures are
 copied. The [portable fixtures](../tests/platform/test_windows_artifact.cpp) pin both golden
 digests and cut a complete source at every byte boundary.
+
+Only the canonical `windows-<project>-<recovery UUID>.obsraw` name is eligible. Discovery
+reads private regular files through a checked directory and compares both identities
+against the minimum. It skips the armed launch and preserves foreign or ambiguous sources.
+An abandoned empty file can be removed once the exclusive writer is gone. Invalid owned
+files move to quarantine without replacing a prior entry. A launch inspects at most 256
+directory entries, returns at most 32 records and records up to eight diagnostics.
+
+After durable acknowledgement, cleanup requires the original project, UUID and a
+fingerprint of the file identity, timestamps, size and all bytes, including a torn tail.
+A missing source is already clean. A changed file is retained. The token never supplies
+a path. On Windows, stage the cross-built binaries from the Windows Core Test Build at
+`build/windows-x86_64-tests/bin` and run `task test:windows:artifacts`. The Windows Core
+Tests job exercises the same binary as part of the complete allowlist.
