@@ -5,36 +5,17 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 0083ad9f666aa8f79f7e82dc5c962d5e71ea85fb
-          persist-credentials: false
-      - run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
-          ./scripts/fetch-deps.sh doctest
-          sed -i '/FileResult failure(const char \*operation, DWORD error = ::GetLastError()) {/a\    fprintf(stderr, "failure %s %lu\\n",operation,error);' src/platform/observe_fs_windows.cpp
-          sed -i '/^inline FileResult rejected() {/a\    fprintf(stderr, "rejected\\n");' src/platform/observe_fs_native.h
-          sed -i '/^inline FileResult changed() {/a\    fprintf(stderr, "changed\\n");' src/platform/observe_fs_native.h
-          sed -i '/^TEST_CASE(.*) {/a\    setvbuf(stdout, nullptr,_IONBF,0); fprintf(stderr, "test: %d\\n",__LINE__);' tests/platform/test_fs.cpp
-          x86_64-w64-mingw32-g++ -std=c++20 -O0 -static -Isrc -isystem .cache/deps/src/doctest/doctest tests/platform/test_fs.cpp src/platform/observe_{fs,fs_windows,random}.cpp -o diagnostic.exe -lbcrypt -ladvapi32
-      - uses: actions/upload-artifact@v4
-        with:
-          name: diagnostic
-          path: diagnostic.exe
-          retention-days: 1
   replay:
     runs-on: windows-2025
-    needs: build
     timeout-minutes: 6
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: diagnostic
+          run-id: 50946880498
+          github-token: ${{ github.token }}
       - name: Run Windows tests independently
         shell: bash
         run: |
@@ -43,12 +24,10 @@ jobs:
           import subprocess
           exe=str(Path("diagnostic.exe").resolve())
           failed=[]
-          for case in ["path conversions","one bounded","only the checked","durable writes","intervening target","discovery returns","concurrent readers","Unicode long","Windows rejects","Windows protects","Windows replacement","Windows sharing","Windows pinned"]:
-              print("RUNNING",case,flush=True)
-              try:
-                  result=subprocess.run([exe, "--test-case="+case+"*", "--success","--duration","--no-colors","--no-breaks"],timeout=9)
-                  if result.returncode: failed.append((case,result.returncode))
-              except subprocess.TimeoutExpired:
-                  failed.append((case,"timeout"))
+          for i in range(20):
+              print("Iteration",i+1,flush=True)
+              for case in ["concurrent readers","Windows replacement"]:
+                  result=subprocess.run([exe,"--test-case="+case+"*","--no-breaks","--no-colors"],timeout=12)
+                  if result.returncode: failed.append((i,case,result.returncode))
           if failed: raise SystemExit(str(failed))
           PY
