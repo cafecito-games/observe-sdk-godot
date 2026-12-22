@@ -60,7 +60,7 @@ def launch(project, endpoint, spool, mode, release, tracked=False):
     require(not any(secret.encode() in output for secret in project.keys.values()), "Token found in game output")
     print(mode, result.returncode, [l for l in output.splitlines() if l.startswith(b"QUALIFICATION_FINISHED")])
     if mode == "crash" and not b"QUALIFICATION_FAULT" in output or mode != "crash" and result.returncode:
-        print("output categories", [l[:120] for l in output.splitlines() if l.startswith((b"QUALIFICATION",b"Initialization failed"))])
+        print("output categories", [l[:620] for l in output.splitlines() if l.startswith((b"QUALIFICATION",b"Initialization failed"))])
     if mode == "crash":
         require(result.returncode & 0xffffffff in (0xc0000005,0xc000001d) and b"QUALIFICATION_FAULT" in output, "Expected fatal crash")
     else:
@@ -174,73 +174,17 @@ def link(runtime, debug, project, matched):
     return {"size": size, "debug_id":ident}
 
 
-def import_trace(editor, source):
-    import ctypes as c
-    import ctypes.wintypes as w
-    k=c.WinDLL('kernel32',use_last_error=True)
+def check_gdb(editor,source):
     log=source.parent/"trace.log"
-    p=subprocess.Popen([editor,"--headless","--disable-crash-handler","--log-file",str(log),"--import"],creationflags=2,cwd=source,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    proc=w.HANDLE(p._handle)
-    modules={}
-    e=c.create_string_buffer(256)
-    def q(a,n=8):
-        return int.from_bytes(e[a:a+n],"little")
-    def label(pc):
-        for base in reversed(sorted(modules)):
-            if 0<=pc-base<modules[base][1]:
-                return f"{modules[base][0]}+{pc-base:x}"
-        return 'unknown'
-    def read(a,n):
-        buf=c.create_string_buffer(n)
-        actual=c.c_size_t()
-        k.ReadProcessMemory(proc,c.c_void_p(a),buf,n,c.byref(actual))
-        return buf.raw[:actual.value]
-    first=True
-    for i in range(120000):
-        if not k.WaitForDebugEvent(c.byref(e),10000):
-            print("Wait",i,code,kernelerr if False else c.get_last_error(),flush=True)
-            print(log.read_bytes()[-458:] if log.exists() else 'no log')
-            p.kill()
-            break
-        code, pid, tid=struct.unpack_from("<III",e)
-        status=0x10002
-        if code in (3,6):
-            base=q(40 if code==3 else 24)
-            name=c.create_unicode_buffer(1024)
-            k.GetFinalPathNameByHandleW(w.HANDLE(q(16)),name,1024,0)
-            pe=read(base,4096)
-            if len(pe)>512:
-                size=struct.unpack_from("<I",pe,struct.unpack_from("<I",pe,60)[0]+80)[0]
-                modules[base]=[Path(name.value).name,size]
-            if q(16):
-                k.CloseHandle(w.HANDLE(q(16)))
-        if code==7 and q(16) in modules:
-            if 'observe' in modules[q(16)][0]:
-                print("Unloaded",modules[q(16)][0])
-            modules[q(16)][0]+=" (unloaded)"
-        if code==1:
-            err=q(16,4)
-            if err==0x80000003 and first:
-                first=False
-            else:
-                status=0x80010001
-                if err==0xc0000005 or not q(168,4):
-                    print("Fault",hex(err),label(q(32)),q(168,4))
-                    th=k.OpenThread(8,False,tid)
-                    ctx=c.create_string_buffer(1300)
-                    struct.pack_into("<I",ctx,48,0x100001)
-                    if k.GetThreadContext(th,c.byref(ctx)):
-                        sp=struct.unpack_from("<Q",ctx,152)[0]
-                        stack=read(sp,min(4096,4096-sp%4096))
-                        print('Module offsets',[(i,label(a[0])) for i,a in enumerate(struct.iter_unpack("<Q",stack)) if label(a[0])!='unknown'][:36])
-                    k.CloseHandle(th)
-        if not k.ContinueDebugEvent(pid,tid,status):
-            print("bad continue",pid,tid,status,c.get_last_error())
-            p.kill()
-            break
-        if code==5:
-            print("Traced import exit",q(16,4))
-            return
+    with log.open("wb") as stream:
+        try:
+            process = subprocess.run(["gdb", "-batch", "-ex","set pagination off","-ex","set debuginfod enabled off",
+                "-ex","set print thread-events off","-ex","set print frame-arguments none",
+                "-ex","run","-ex","bt 32","-ex","info sharedlibrary observe","--args",editor,
+                "--headless","--import"],stdout=stream,stderr=stream,cwd=source,timeout=90)
+        except subprocess.TimeoutExpired:
+            print("GDB timeout")
+    print(log.read_bytes()[-4300:].decode(errors="replace"))
 
 def native():
     require(sys.platform=="win32", "A native Windows runner is required")
@@ -269,21 +213,7 @@ def native():
             shutil.copyfile(image,game)
             shutil.copyfile(dll,export/libs/dll.name)
             if variant=="template_release":
-                import_trace(editor, source)
-                print("tools",shutil.which("gdb"),shutil.which("lldb"))
-                for enabled in (True,False):
-                    for reloadable in (True,False):
-                        with tempfile.TemporaryDirectory() as tmp:
-                            copy=Path(tmp)/"project"
-                            shutil.copytree(source,copy,ignore=shutil.ignore_patterns(".godot"))
-                            if not enabled:
-                                (copy/"project.godot").write_text((copy/"project.godot").read_text().split("[editor_plugins]")[0])
-                            if not reloadable:
-                                p=copy/"addons/observe/observe.gdextension"
-                                p.write_text(p.read_text().replace("reloadable = true","reloadable = false"))
-                            result=subprocess.run([editor,"--headless","--import"],cwd=copy,capture_output=True,timeout=60)
-                            print("IMPORT",enabled,reloadable,result.returncode)
-            
+                check_gdb(editor,source)
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
                 log = root/"import.log"
                 result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
@@ -291,7 +221,7 @@ def native():
                     print("Trial exit",args[0],hex(result.returncode))
                     if False:
                         print(log.read_text(encoding="utf-8",errors="replace")[-2000:])
-                    subprocess.run(["powershell","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Where-Object { $_.Message -like '*Godot*' } | Format-List Message"])
+                    if False: subprocess.run(["powershell","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Where-Object { $_.Message -like '*Godot*' } | Format-List Message"])
                 if result.returncode not in (0,0xc0000005): result.check_returncode()
             identity={}
             for tracked in (True,False):
