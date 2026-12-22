@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
 #
-# Uploads debug symbol files (.dSYM bundles, ELF .debug pairs, or directories)
+# Uploads debug symbol files (.dSYM bundles, ELF or PE .debug pairs, or directories)
 # to an Observe server using the SHA-256 verified pinned Observe CLI.
 # Never prints the upload token to stdout, stderr, or process arguments.
 
@@ -14,7 +14,7 @@ DEPS_CACHE="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/upload-difs.sh --url <observe-url> --project <project> --token <upload-token> [--release <release>] [--jobs <n>] [--json] <symbol-paths...>
+Usage: OBSERVE_DIF_UPLOAD_TOKEN=<token> scripts/upload-difs.sh --url <observe-url> --project <project> [--release <release>] [--jobs <n>] [--json] <symbol-paths...>
 
 Fetches the SHA-256 verified pinned Observe CLI (if not already cached)
 and runs `observe difs upload` with the project-scoped upload token supplied via
@@ -25,6 +25,7 @@ EOF
 OBSERVE_URL=""
 PROJECT=""
 UPLOAD_TOKEN="${OBSERVE_DIF_UPLOAD_TOKEN:-}"
+unset OBSERVE_DIF_UPLOAD_TOKEN
 RELEASE=""
 JOBS=""
 JSON_OUTPUT=0
@@ -119,15 +120,14 @@ for sym_path in "${SYMBOL_PATHS[@]}"; do
 done
 
 resolve_observe_cli() {
-    if [[ -n "${OBSERVE_CLI_BIN:-}" && -x "${OBSERVE_CLI_BIN}" ]]; then
-        printf '%s\n' "${OBSERVE_CLI_BIN}"
-        return 0
-    fi
-
-    local os_name arch_name dep_name
+    local os_name arch_name dep_name cli_name=observe
     os_name="$(uname -s)"
     arch_name="$(uname -m)"
     case "${os_name}:${arch_name}" in
+        MINGW*:x86_64|MSYS*:x86_64)
+            dep_name="observe-cli-windows-amd64"
+            cli_name="observe.exe"
+            ;;
         Darwin:arm64)
             dep_name="observe-cli-darwin-arm64"
             ;;
@@ -140,12 +140,27 @@ resolve_observe_cli() {
             ;;
     esac
 
-    "${REPO_ROOT}/scripts/fetch-deps.sh" --cache-dir "${DEPS_CACHE}" "${dep_name}" >&2
-    local cli_bin="${DEPS_CACHE}/src/tools/observe/observe"
+    local cli_bin="${OBSERVE_CLI_BIN:-}"
+    if [[ -z "${cli_bin}" ]]; then
+        "${REPO_ROOT}/scripts/fetch-deps.sh" --cache-dir "${DEPS_CACHE}" "${dep_name}" >&2 || return 1
+        cli_bin="${DEPS_CACHE}/src/tools/observe/${cli_name}"
+    fi
     if [[ ! -x "${cli_bin}" ]]; then
         echo "error: observe CLI binary not found after fetch at ${cli_bin}" >&2
         exit 1
     fi
+    # A stamp authenticates an earlier extraction. Check the file we will execute too.
+    "${SCRIPT_DIR}/run-python.sh" - "${SCRIPT_DIR}/deps-manifest.json" "${dep_name}" "${cli_bin}" <<'PYTHON' || return 1
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+manifest, dep, tool = sys.argv[1:]
+expected = json.loads(Path(manifest).read_text())["dependencies"][dep]["binary_sha256"]
+if Path(tool).is_symlink() or hashlib.sha256(Path(tool).read_bytes()).hexdigest() != expected:
+    sys.exit("error: binary does not match the pinned Observe CLI")
+PYTHON
     printf '%s\n' "${cli_bin}"
 }
 
