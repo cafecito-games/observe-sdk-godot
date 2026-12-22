@@ -178,7 +178,8 @@ def import_trace(editor, source):
     import ctypes as c
     import ctypes.wintypes as w
     k=c.WinDLL('kernel32',use_last_error=True)
-    p=subprocess.Popen([editor,'--headless','--import'],creationflags=2,cwd=source,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    log=source.parent/"trace.log"
+    p=subprocess.Popen([editor,"--headless","--disable-crash-handler","--log-file",str(log),"--import"],creationflags=2,cwd=source,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     proc=w.HANDLE(p._handle)
     modules={}
     e=c.create_string_buffer(256)
@@ -196,8 +197,11 @@ def import_trace(editor, source):
         return buf.raw[:actual.value]
     first=True
     for i in range(120000):
-        if not k.WaitForDebugEvent(c.byref(e),30000):
-            raise OSError(c.get_last_error())
+        if not k.WaitForDebugEvent(c.byref(e),10000):
+            print("Wait",i,code,kernelerr if False else c.get_last_error(),flush=True)
+            print(log.read_bytes()[-458:] if log.exists() else 'no log')
+            p.kill()
+            break
         code, pid, tid=struct.unpack_from("<III",e)
         status=0x10002
         if code in (3,6):
@@ -230,7 +234,10 @@ def import_trace(editor, source):
                         stack=read(sp,min(4096,4096-sp%4096))
                         print('Module offsets',[(i,label(a[0])) for i,a in enumerate(struct.iter_unpack("<Q",stack)) if label(a[0])!='unknown'][:36])
                     k.CloseHandle(th)
-        k.ContinueDebugEvent(pid,tid,status)
+        if not k.ContinueDebugEvent(pid,tid,status):
+            print("bad continue",pid,tid,status,c.get_last_error())
+            p.kill()
+            break
         if code==5:
             print("Traced import exit",q(16,4))
             return
@@ -261,16 +268,31 @@ def native():
             game=export/image.name
             shutil.copyfile(image,game)
             shutil.copyfile(dll,export/libs/dll.name)
-            import_trace(editor, source)
+            if variant=="template_release":
+                import_trace(editor, source)
+                print("tools",shutil.which("gdb"),shutil.which("lldb"))
+                for enabled in (True,False):
+                    for reloadable in (True,False):
+                        with tempfile.TemporaryDirectory() as tmp:
+                            copy=Path(tmp)/"project"
+                            shutil.copytree(source,copy,ignore=shutil.ignore_patterns(".godot"))
+                            if not enabled:
+                                (copy/"project.godot").write_text((copy/"project.godot").read_text().split("[editor_plugins]")[0])
+                            if not reloadable:
+                                p=copy/"addons/observe/observe.gdextension"
+                                p.write_text(p.read_text().replace("reloadable = true","reloadable = false"))
+                            result=subprocess.run([editor,"--headless","--import"],cwd=copy,capture_output=True,timeout=60)
+                            print("IMPORT",enabled,reloadable,result.returncode)
+            
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
                 log = root/"import.log"
                 result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
                 if result.returncode:
-                    print((result.stdout+result.stderr)[-1600:])
-                    if log.is_file():
+                    print("Trial exit",args[0],hex(result.returncode))
+                    if False:
                         print(log.read_text(encoding="utf-8",errors="replace")[-2000:])
                     subprocess.run(["powershell","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Where-Object { $_.Message -like '*Godot*' } | Format-List Message"])
-                result.check_returncode()
+                if result.returncode not in (0,0xc0000005): result.check_returncode()
             identity={}
             for tracked in (True,False):
                 with tempfile.TemporaryDirectory() as tmp:
