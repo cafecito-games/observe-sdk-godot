@@ -2234,6 +2234,10 @@ func _test_runtime_capabilities_and_version_lifecycle() -> void:
 			or ver_with_crash.get_crash_backend() == "posix_fp",
 			"RunningCrashEnabled Linux: crash_backend matches POSIX backend"
 		)
+	elif OS.get_name() == "Windows":
+		_assert_eq(caps_with_crash["os_name"], "windows", "RunningCrashEnabled Windows: expected host")
+		_assert_eq(bool(caps_with_crash["native_crash_capture"]), true, "RunningCrashEnabled Windows: native crash capture active")
+		_assert_eq(ver_with_crash.get_crash_backend(), "windows_seh", "RunningCrashEnabled Windows: SEH backend active")
 	else:
 		_assert_eq(
 			bool(caps_with_crash["native_crash_capture"]),

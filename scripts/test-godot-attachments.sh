@@ -150,6 +150,7 @@ manifest_path, host_os = sys.argv[1], sys.argv[2]
 preferred_keys = (
     ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
     if host_os == "Darwin"
+    else ["windows.debug.x86_64"] if sys.platform == "win32"
     else ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
 )
 in_libraries = False
@@ -283,7 +284,13 @@ with open(oversize_path, "wb") as handle:
 with open(outside_path, "wb") as handle:
     handle.write(b"outside-root-secret-data\n")
 PY
-ln -s "${outside_file}" "${escape_symlink}"
+if [[ "${OS:-}" == Windows_NT ]]; then
+    # A directory junction needs no optional symbolic-link privilege on CI.
+    MSYS2_ARG_CONV_EXCL='*' cmd.exe /D /C mklink /J "$(cygpath -aw "$escape_symlink")" "$(cygpath -aw "$outside_root")"
+    test -f "$escape_symlink/secret.txt"
+else
+    ln -s "${outside_file}" "${escape_symlink}"
+fi
 
 ingest_port="$(pick_free_port)"
 query_port="$(pick_free_port)"
@@ -345,6 +352,13 @@ printf '%s\n' "res://addons/observe/observe.gdextension" > "${stage_project}/.go
 target_lib_path="${stage_project}/${manifest_lib_rel}"
 mkdir -p "$(dirname "${target_lib_path}")"
 cp "${resolved_binary}" "${target_lib_path}"
+if [[ "${OS:-}" == Windows_NT ]]; then
+    # Generate the global script class cache for ObserveFeedbackForm.
+    if ! "$resolved_godot" --headless --path "$stage_project" --import > "$tmp_dir/godot_import.log" 2>&1; then
+        echo "error: Godot project import failed" >&2
+        exit 1
+    fi
+fi
 
 echo "[test] running headless Godot attachments & feedback UI conformance suite"
 set +e

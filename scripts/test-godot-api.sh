@@ -176,6 +176,7 @@ manifest_path, host_os = sys.argv[1], sys.argv[2]
 preferred_keys = (
     ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
     if host_os == "Darwin"
+    else ["windows.debug.x86_64"] if sys.platform == "win32"
     else ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
 )
 in_libraries = False
@@ -276,9 +277,17 @@ mkdir -p \
     "${conformance_xdg_cache}" \
     "${symlink_target_dir}"
 printf '%s\n' "not a directory" > "${unusable_file}"
-ln -s "${symlink_target_dir}" "${unusable_symlink}"
+receiver_python=python3
+if [[ "${OS:-}" == Windows_NT ]]; then
+    # Keep the background server PID attached to the Python process.
+    receiver_python=python
+    MSYS2_ARG_CONV_EXCL='*' cmd.exe /D /C mklink /J "$(cygpath -aw "$unusable_symlink")" "$(cygpath -aw "$symlink_target_dir")"
+    test -d "$unusable_symlink"
+else
+    ln -s "${symlink_target_dir}" "${unusable_symlink}"
+fi
 
-python3 - "${server_port_file}" "${server_log_file}" "${gate_release_file}" "${gate_arrived_file}" <<'PY' &
+"$receiver_python" - "${server_port_file}" "${server_log_file}" "${gate_release_file}" "${gate_arrived_file}" <<'PY' &
 import http.server
 import os
 import socketserver
@@ -518,6 +527,7 @@ run_two_launch_phase() {
         -u OBSERVE_DISTRIBUTION \
         -u OBSERVE_ENABLED \
         -u OBSERVE_DEBUG \
+        APPDATA="${two_launch_xdg_data}" \
         HOME="${two_launch_home}" \
         XDG_DATA_HOME="${two_launch_xdg_data}" \
         XDG_CONFIG_HOME="${two_launch_xdg_config}" \

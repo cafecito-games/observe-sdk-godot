@@ -239,6 +239,14 @@ jobs:
           overwrite: true
           retention-days: 1
 
+      - name: Stage native wire fixture CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-wire-fixture
+          path: build/windows-x86_64-tests/tools/observe_wire_fixture_cli.exe
+          if-no-files-found: error
+          retention-days: 1
+
   windows-core-tests:
     name: Windows Core Tests
     runs-on: windows-2025
@@ -850,9 +858,9 @@ jobs:
           if-no-files-found: error
 
   windows-live-export:
-    name: Windows Export Recovery and Symbolication
+    name: Windows Live Integration
     runs-on: windows-2025
-    needs: [windows-full-build, windows-template-candidate, windows-hooks]
+    needs: [windows-full-build, windows-template-candidate, windows-hooks, windows-core-build, windows-cafecito-editor]
     timeout-minutes: 30
     defaults:
       run:
@@ -870,10 +878,16 @@ jobs:
         with:
           name: windows-full-candidate
           path: build
-      - name: Check the inline chain and wrong-symbol control
-        run: bash scripts/test-windows-qualification.sh inline
-      - name: Recover and symbolicate real debug and release exports
-        run: bash scripts/test-windows-qualification.sh recovery
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-wire-fixture
+          path: build/windows-x86_64-tests/tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cafecito-editor
+          path: build/windows-editor
+      - name: Qualify all nine suites with native Godot, Observe and the matching exports
+        run: bash scripts/test-windows-integration.sh
 
   windows-noop-build:
     name: Windows No-Op Build (${{ matrix.build_variant }})
