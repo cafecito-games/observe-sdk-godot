@@ -52,6 +52,10 @@ def check(directory, scenario, enabled, status, marker):
     if code != (0xc0000005 if scenario=="terminate_previous" else status):
         raise ValueError("Wrong fault code")
     stack=data[size:]
+    # Both crashing threads must propagate their original dispositions. The loser
+    # can terminate the process while the writer is appending its optional block.
+    if scenario=="simultaneous" and not block(stack,b"OBWS"):
+        return "minimum"
     if scenario in ("torn","overflow","reserved"):
         if block(stack,b"OBWS") or (scenario=="torn" and not stack):
             raise ValueError("Unexpected stack")
