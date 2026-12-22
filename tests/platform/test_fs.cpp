@@ -409,6 +409,25 @@ TEST_CASE("Windows protects new directories and files without modifying the prof
 	CHECK(dir.open_private(root).status.code == ErrorCode::PathRejected);
 }
 
+TEST_CASE("Windows private tail reads still exclude a writer that permits reads") {
+	Sandbox box;
+	const auto root = box.path / "private";
+	FileDirectory dir;
+	REQUIRE(dir.open_private(root, true).ok());
+	require_write(dir.write("state", payload));
+	FileInfo expected;
+	REQUIRE(dir.inspect("state", expected).ok());
+	const HANDLE writer = ::CreateFileW((root / "state").c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+										nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	REQUIRE(writer != INVALID_HANDLE_VALUE);
+	std::vector<uint8_t> bytes{1};
+	const auto result = dir.read("state", 2, bytes, &expected, nullptr, true);
+	REQUIRE(::CloseHandle(writer));
+	CHECK(result.status.code == ErrorCode::TimedOut);
+	CHECK_FALSE(result.missing);
+	CHECK(bytes.empty());
+}
+
 TEST_CASE("Windows replacement succeeds when a reader releases its lock") {
 	using namespace std::chrono_literals;
 	Sandbox box;
