@@ -66,9 +66,7 @@ struct ScopedTempDir {
 		REQUIRE(status.ok());
 		path = std::filesystem::temp_directory_path() /
 			   (std::string(prefix) + "_" + to_hex_lower(random_bytes));
-		std::error_code ec;
-		std::filesystem::create_directories(path, ec);
-		REQUIRE(!ec);
+		REQUIRE(FileDirectory{}.open_private(path, true).ok());
 	}
 
 	~ScopedTempDir() {
@@ -476,6 +474,10 @@ TEST_CASE("spool filenames, atomic persist, quarantine, deduplication, and prior
 	{
 		std::ofstream out(tmp.path / "not_a_valid_spool_name.env", std::ios::binary);
 		out << "junk";
+	}
+	for (const auto &file : std::filesystem::directory_iterator(tmp.path)) {
+		std::filesystem::permissions(file.path(), std::filesystem::perms::owner_read |
+													  std::filesystem::perms::owner_write);
 	}
 	// Symlink pointing outside spool
 	std::filesystem::create_symlink(
@@ -918,8 +920,9 @@ TEST_CASE(
 
 	// Also plant a corrupt file and a second valid file representing crash-after-ack-before-delete.
 	{
-		std::ofstream bad(tmp.path / "2-00000000000000000099-corrupt.env", std::ios::binary);
-		bad << "corrupt";
+		REQUIRE(atomic_write_file(tmp.path / "2-00000000000000000099-corrupt.env",
+								  std::array<uint8_t, 1>{1})
+					.ok());
 	}
 
 	// Phase B: fresh DeliveryEngine recovers the spooled envelope, quarantines corrupt entry,

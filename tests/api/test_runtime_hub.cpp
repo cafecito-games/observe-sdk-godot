@@ -6,6 +6,7 @@
 
 #include "api/observe_pending_operations.h"
 #include "api/observe_runtime_hub.h"
+#include "platform/observe_fs.h"
 #include "platform/observe_platform.h"
 #include "transport/observe_delivery_engine.h"
 #include "wire/observe_envelope.h"
@@ -894,7 +895,7 @@ struct ScopedTempSpoolDir {
 		path = std::filesystem::temp_directory_path() /
 			   (prefix + "_" + std::to_string(id) + "_" +
 				std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		std::filesystem::create_directories(path);
+		REQUIRE(platform::FileDirectory{}.open_private(path, true).ok());
 	}
 
 	~ScopedTempSpoolDir() {

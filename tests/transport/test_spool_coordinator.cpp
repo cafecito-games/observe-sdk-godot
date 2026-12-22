@@ -336,7 +336,7 @@ TEST_CASE("SpoolCoordinator extracts recovered metadata, quarantines unreadable 
 		auto backend = std::make_shared<FakeSpoolBackend>();
 		SpoolEntry bad_entry;
 		bad_entry.filename = "corrupt.env";
-		backend->read_status = Status::failure(ErrorCode::IoError, "corrupt payload");
+		backend->read_status = Status::failure(ErrorCode::InvalidArgument, "corrupt payload");
 		const RecoveredEntryLoadOutcome bad_load =
 			SpoolCoordinator::load_recovered_entry(backend, bad_entry, false);
 		CHECK_FALSE(bad_load.status.ok());
@@ -448,4 +448,46 @@ TEST_CASE("SpoolCoordinator extracts recovered metadata, quarantines unreadable 
 			CHECK(post.remove_error_diagnostic->level == SeverityLevel::Error);
 		}
 	}
+}
+
+TEST_CASE("SpoolCoordinator keeps ambiguous replay failures available for a later launch") {
+	for (const auto code : {ErrorCode::IoError, ErrorCode::PathRejected, ErrorCode::TimedOut}) {
+		auto backend = std::make_shared<FakeSpoolBackend>();
+		backend->read_status = Status::failure(code, "cannot safely read");
+		SpoolEntry entry;
+		entry.filename = "pending.env";
+		const auto loaded = SpoolCoordinator::load_recovered_entry(backend, entry, false);
+		CHECK(loaded.status.code == code);
+		CHECK_FALSE(loaded.quarantined);
+		CHECK(backend->quarantined_files.empty());
+	}
+}
+
+TEST_CASE("SpoolCoordinator accounts for completed mutations even on failed startup") {
+	auto backend = std::make_shared<FakeSpoolBackend>();
+	backend->next_reconcile_result.status = Status::failure(ErrorCode::IoError, "sync failed");
+	backend->next_reconcile_result.quarantined_count = 1;
+	backend->next_reconcile_result.evicted.emplace_back();
+	SpoolCoordinator coordinator;
+	const auto outcome = coordinator.reconcile_startup(backend);
+	CHECK_FALSE(outcome.status.ok());
+	CHECK(coordinator.backend_snapshot() == nullptr);
+	CHECK(outcome.quarantined_count == 1);
+	CHECK(outcome.evicted.size() == 1);
+}
+
+TEST_CASE("SpoolCoordinator reports failure to replace a session-bearing retry") {
+	auto backend = std::make_shared<FakeSpoolBackend>();
+	SpoolEntry entry;
+	entry.filename = "session.env";
+	entry.has_session = true;
+	const auto original =
+		encode_recovery_with_session("71000000000000000000000000000002", "guarded");
+	backend->files[entry.filename] = original;
+	backend->replace_status = Status::failure(ErrorCode::TimedOut, "lock");
+	const auto load = SpoolCoordinator::load_recovered_entry(backend, entry, true);
+	CHECK(load.status.code == ErrorCode::TimedOut);
+	CHECK_FALSE(load.quarantined);
+	CHECK(load.bytes.empty());
+	CHECK(backend->files[entry.filename] == original);
 }
