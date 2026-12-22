@@ -187,11 +187,10 @@ def make_variant_objs(env, sources, obj_root, shared=False):
     return objs
 
 
-# Sources that need POSIX or only serve delivery and crash recovery, which a no-op runtime omits.
+# The no-op runtime uses its own coordinator and sink and never resolves a spool directory.
 NOOP_EXCLUDED_SOURCES = {
     "observe_crash_recovery_coordinator.cpp",
     "observe_delivery_backend_sink.cpp",
-    "observe_recovery_ledger.cpp",
     "observe_spool_directory.cpp",
 }
 

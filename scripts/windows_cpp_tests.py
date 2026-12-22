@@ -41,8 +41,8 @@ SUITES = (
     "tests/wire/test_wire_encoder.cpp",
 )
 
-# Link the portable core and Windows HTTP adapter. Attachment policy, recovery ledger
-# and spool need POSIX. Native crash handlers and the runtime stay out.
+# Link the portable core, checked storage and Windows HTTP adapter.
+# Native crash handlers and the runtime stay out.
 LIBRARY_SOURCES = (
     "src/core/observe_attachment_policy.cpp",
     "src/core/observe_capabilities.cpp",
