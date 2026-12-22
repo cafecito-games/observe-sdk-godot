@@ -260,7 +260,7 @@ config_file="${tmp_dir}/observe.yaml"
 server_log="${tmp_dir}/observe-server.log"
 godot_log="${tmp_dir}/godot_output.log"
 trace_summary="${tmp_dir}/trace_summary.json"
-mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot" "${spool_dir}"
+mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot"
 
 ingest_port="$(pick_free_port)"
 query_port="$(pick_free_port)"

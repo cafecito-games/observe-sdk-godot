@@ -270,7 +270,6 @@ gate_arrived_file="${tmp_dir}/gate.arrived"
 mkdir -p \
     "${stage_project}/addons" \
     "${stage_project}/.godot" \
-    "${spool_dir}" \
     "${conformance_home}" \
     "${conformance_xdg_data}" \
     "${conformance_xdg_config}" \

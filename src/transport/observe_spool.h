@@ -5,6 +5,7 @@
 
 #include "core/observe_config.h"
 #include "core/observe_error.h"
+#include "platform/observe_fs.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -139,7 +140,7 @@ public:
 			bool allow_eviction = true, std::string_view recovery_id = {},
 			bool has_session = false);
 
-	// Reads and validates a spooled envelope by basename without following symlinks.
+	// Reads the tracked snapshot by basename without following links. Clears output on failure.
 	[[nodiscard]] core::Status read_entry(const std::string &filename,
 										  std::vector<uint8_t> &bytes_out) const;
 
@@ -153,8 +154,8 @@ public:
 	// Atomically removes a committed spool entry and syncs the spool directory.
 	[[nodiscard]] core::Status remove(const std::string &filename);
 
-	// Quarantines an unreadable or corrupted spool entry (or removes it if non-regular/missing)
-	// and updates active spool accounting.
+	// Rechecks corruption before quarantine. Access errors and replaced files are preserved.
+	// Active accounting changes only after a committed mutation or confirmed absence.
 	[[nodiscard]] core::Status quarantine_entry(const std::string &filename);
 
 	// Returns current active entries sorted by ascending persisted sequence (FIFO replay order).
@@ -171,15 +172,28 @@ public:
 
 private:
 	[[nodiscard]] std::size_t effective_quarantine_cap() const noexcept;
-	[[nodiscard]] bool sync_directory(const std::filesystem::path &dir) const noexcept;
-	void quarantine_regular_file_locked(const std::filesystem::path &source_path,
-										std::size_t file_size);
-	void enforce_quarantine_cap_locked(std::size_t incoming_bytes);
-	[[nodiscard]] core::Status unlink_entry_file_locked(const std::string &filename);
+	struct ActiveEntry {
+		SpoolEntry entry;
+		platform::FileInfo file;
+	};
+	using Entries = std::map<std::string, ActiveEntry>;
+
+	[[nodiscard]] core::Status recheck_root_locked() const;
+	[[nodiscard]] platform::FileResult quarantine_locked(const std::string &name,
+														 const platform::FileInfo &file);
+	[[nodiscard]] platform::FileResult write_locked(const std::string &name,
+													std::span<const uint8_t> bytes,
+													const platform::FileInfo *expected,
+													platform::FileInfo &written);
+	[[nodiscard]] core::Status evict_locked(std::size_t target_bytes, const std::string &keep,
+											std::vector<SpoolEntry> &evicted);
+	void forget_locked(Entries::iterator it);
 
 	SpoolConfig config_;
 	mutable std::mutex mutex_;
-	std::map<std::string, SpoolEntry> entries_;
+	platform::FileDirectory directory_;
+	bool opened_ = false;
+	Entries entries_;
 	std::size_t current_bytes_ = 0U;
 };
 

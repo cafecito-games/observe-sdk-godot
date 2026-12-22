@@ -4,6 +4,7 @@
 #include "transport/observe_delivery_engine.h"
 
 #include "core/observe_version.h"
+#include "platform/observe_fs.h"
 #include "wire/observe_envelope.h"
 
 #include <algorithm>
@@ -76,8 +77,13 @@ core::Status DeliveryEngine::start() {
 	auth_header_value_ = wire::build_auth_header(config_.project_key, sdk_name, sdk_version);
 	user_agent_value_ = std::string(sdk_name) + "/" + std::string(sdk_version);
 
+	std::filesystem::path spool_path;
+	const auto path_status = platform::path_from_utf8(config_.spool_directory, spool_path);
+	if (!path_status.ok()) {
+		return path_status;
+	}
 	std::shared_ptr<SpoolBackend> spool_backend = create_spool_store_backend(SpoolConfig{
-		.directory = config_.spool_directory,
+		.directory = std::move(spool_path),
 		.max_spool_bytes = config_.max_spool_bytes,
 		.max_envelope_bytes = config_.max_envelope_bytes,
 		.max_quarantine_bytes = 0U,
@@ -86,15 +92,19 @@ core::Status DeliveryEngine::start() {
 	});
 	const SpoolStartupOutcome startup_outcome =
 		spool_coordinator_.reconcile_startup(std::move(spool_backend));
-	if (!startup_outcome.status.ok()) {
-		return startup_outcome.status;
-	}
 	if (startup_outcome.quarantined_count > 0U) {
 		stats_.add_quarantined(startup_outcome.quarantined_count);
 	}
 	std::vector<DeliveryOutcome> reconcile_eviction_outcomes;
 	if (!startup_outcome.evicted.empty()) {
 		reconcile_eviction_outcomes = record_evicted_entries_stats(startup_outcome.evicted);
+	}
+	if (!startup_outcome.status.ok()) {
+		lock.unlock();
+		for (auto &outcome : reconcile_eviction_outcomes) {
+			push_outcome(std::move(outcome));
+		}
+		return startup_outcome.status;
 	}
 	flush_tracker_.reset_recovery(startup_outcome.recovered_count);
 	if (startup_outcome.recovered_count > 0U) {
@@ -1314,7 +1324,17 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 				.message = {},
 			});
 		if (pre_decision == RecoveryLifecycleDecision::DropAlreadyAcknowledged) {
-			(void)spool_backend->remove(entry.filename);
+			const auto removed = spool_backend->remove(entry.filename);
+			if (!removed.ok()) {
+				push_outcome(DeliveryOutcome{
+					.kind = DeliveryOutcome::Kind::Diagnostic,
+					.error_code = removed.code,
+					.sequence = entry.sequence,
+					.event_ids = event_ids,
+					.message = "failed to remove acknowledged spool entry: " + removed.message,
+					.diagnostic_level = core::SeverityLevel::Error,
+				});
+			}
 			result.acknowledged = true;
 			return result;
 		}
@@ -1329,6 +1349,12 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 	const RecoveredEntryLoadOutcome loaded =
 		SpoolCoordinator::load_recovered_entry(spool_backend, entry, strip_session_before_send);
 	if (!loaded.status.ok()) {
+		const bool preserved =
+			!loaded.quarantined && loaded.status.code != core::ErrorCode::Unavailable;
+		const std::string message =
+			(loaded.quarantined ? "recovered spool entry unreadable and quarantined: "
+								: "recovered spool entry unreadable: ") +
+			loaded.status.message;
 		if (loaded.quarantined) {
 			stats_.add_quarantined(1U);
 		}
@@ -1339,10 +1365,10 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 				.event_id = entry.event_id,
 				.spool_filename = entry.filename,
 				.includes_crashed_session = entry.has_session,
-				.committed_on_disk = false,
+				.committed_on_disk = preserved,
+				.spool_preserved = preserved,
 				.error_code = loaded.status.code,
-				.message =
-					"recovered spool entry unreadable and quarantined: " + loaded.status.message,
+				.message = message,
 			});
 		}
 		push_outcome(DeliveryOutcome{
@@ -1351,12 +1377,18 @@ DeliveryEngine::process_recovered_entry(const SpoolEntry &entry) {
 			.http_status_code = 0,
 			.sequence = entry.sequence,
 			.event_ids = event_ids,
-			.message = "recovered spool entry unreadable and quarantined: " + loaded.status.message,
+			.message = message,
 			.discard_reason = core::DiscardReason::InvalidRecord,
 			.dropped_categories = {},
 			.diagnostic_level = core::SeverityLevel::Warning,
 			.synchronous_rejection = false,
 		});
+		if (preserved) {
+			// Fail this flush watermark without recording a discard for durable work.
+			result.permanent_failure = true;
+			result.failed_records = record_count;
+			return result;
+		}
 		if (!entry.is_client_report_only) {
 			stats_.add_permanent_failures(record_count);
 			std::vector<CategoryCount> dropped_categories = entry.categories;

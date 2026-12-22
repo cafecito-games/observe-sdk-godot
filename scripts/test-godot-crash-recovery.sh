@@ -369,8 +369,6 @@ PY
 mkdir -p \
     "${DATA_DIR}" \
     "${SYMBOLS_DIR}" \
-    "${SPOOL_TRACKED}" \
-    "${SPOOL_NOSESSION}" \
     "${PROJECT_DIR}/addons" \
     "${PROJECT_DIR}/addons/observe_test_crash_fixture/bin" \
     "${PROJECT_DIR}/.godot"

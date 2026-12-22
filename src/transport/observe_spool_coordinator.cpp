@@ -67,6 +67,8 @@ SpoolStartupOutcome SpoolCoordinator::reconcile_startup(std::shared_ptr<SpoolBac
 	}
 
 	SpoolReconcileResult reconcile_result = backend->reconcile();
+	outcome.quarantined_count = reconcile_result.quarantined_count;
+	outcome.evicted = std::move(reconcile_result.evicted);
 	if (!reconcile_result.status.ok()) {
 		backend_.reset();
 		outcome.status = std::move(reconcile_result.status);
@@ -90,9 +92,7 @@ SpoolStartupOutcome SpoolCoordinator::reconcile_startup(std::shared_ptr<SpoolBac
 	}
 
 	outcome.status = core::Status::success();
-	outcome.quarantined_count = reconcile_result.quarantined_count;
 	outcome.recovered_count = recovery_ordinal;
-	outcome.evicted = std::move(reconcile_result.evicted);
 	return outcome;
 }
 
@@ -216,9 +216,16 @@ SpoolCoordinator::load_recovered_entry(const std::shared_ptr<SpoolBackend> &back
 
 	const core::Status read_status = backend->read_entry(entry.filename, outcome.bytes);
 	if (!read_status.ok()) {
-		(void)backend->quarantine_entry(entry.filename);
 		outcome.status = read_status;
-		outcome.quarantined = true;
+		// Only confirmed bad framing is corruption. A sharing, identity or access error
+		// must leave the committed envelope available to a later healthy launch.
+		if (read_status.code == core::ErrorCode::InvalidArgument) {
+			const auto moved = backend->quarantine_entry(entry.filename);
+			outcome.quarantined = moved.ok();
+			if (!moved.ok()) {
+				outcome.status = moved;
+			}
+		}
 		return outcome;
 	}
 
@@ -227,10 +234,15 @@ SpoolCoordinator::load_recovered_entry(const std::shared_ptr<SpoolBackend> &back
 		if (std::optional<std::vector<uint8_t>> stripped =
 				strip_session_items_from_envelope(outcome.bytes);
 			stripped.has_value()) {
+			const auto replaced = backend->replace_envelope_bytes(entry.filename, *stripped,
+																  /*has_session=*/false);
+			if (!replaced.ok()) {
+				outcome.status = replaced;
+				outcome.bytes.clear();
+				return outcome;
+			}
 			outcome.bytes = std::move(*stripped);
 			outcome.effective_has_session = false;
-			(void)backend->replace_envelope_bytes(entry.filename, outcome.bytes,
-												  /*has_session=*/false);
 		}
 	}
 
@@ -305,13 +317,14 @@ PostAttemptSpoolOutcome SpoolCoordinator::finalize_after_delivery_attempt(
 	if (should_remove_spool && !preserve_spool && !spool_removed_for_session_safety &&
 		backend != nullptr && !spool_filename.empty()) {
 		const core::Status remove_status = backend->remove(spool_filename);
-		if (!remove_status.ok() && !recovery_id.empty()) {
+		if (!remove_status.ok()) {
 			outcome.final_spool_preserved = true;
 			outcome.remove_error_diagnostic = SpoolDiagnosticNotice{
 				.error_code = remove_status.code,
 				.level = core::SeverityLevel::Error,
-				.message = "failed to remove crash recovery spool file '" + spool_filename +
-						   "': " + remove_status.message,
+				.message = (recovery_id.empty() ? "failed to remove spool file '"
+												: "failed to remove crash recovery spool file '") +
+						   spool_filename + "': " + remove_status.message,
 			};
 		} else if (remove_status.ok() && session_strip_attempted && !spool_session_stripped) {
 			outcome.spool_removed_for_session_safety = true;

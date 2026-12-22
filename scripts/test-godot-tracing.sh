@@ -262,7 +262,7 @@ server_log="${tmp_dir}/observe-server.log"
 godot_log="${tmp_dir}/godot_output.log"
 result_file="${tmp_dir}/tracing_result.json"
 
-mkdir -p "${data_dir}" "${spool_dir}" "${stage_project}/addons" "${stage_project}/.godot"
+mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot"
 
 ingest_port="$(pick_free_port)"
 query_port="$(pick_free_port)"

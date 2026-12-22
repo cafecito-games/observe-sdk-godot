@@ -307,7 +307,7 @@ run_demo_smoke_suite() {
     local godot_log="${tmp_dir}/godot_demo.log"
     local result_file="${tmp_dir}/demo_result.json"
 
-    mkdir -p "${data_dir}" "${spool_dir}" "${stage_project}/addons" "${stage_project}/.godot"
+    mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot"
 
     local ingest_port query_port
     ingest_port="$(pick_free_port)"
