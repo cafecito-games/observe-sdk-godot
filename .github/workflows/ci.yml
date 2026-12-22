@@ -32,6 +32,14 @@ jobs:
             debug_fixture.exe
           retention-days: 1
           if-no-files-found: error
+      - name: Prepare controlled inline fixture
+        run: python3 scripts/test_windows_inline.py --stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inline
+          path: build/windows-inline
+          retention-days: 1
+          if-no-files-found: error
   native:
     needs: build
     runs-on: windows-2025
@@ -53,6 +61,13 @@ jobs:
         with:
           name: windows-hook-controls
           path: build/hooks
+      - uses: actions/download-artifact@v4
+        with:
+          name: inline
+          path: build/windows-inline
+      - name: Verify an actual loaded PE address with matching and mismatched IDs
+        run: |
+          OBSERVE_GIT_BASH="$(cygpath -am /usr/bin/bash.exe)" python scripts/test_windows_inline.py
       - name: Execute test controls
         run: |
           ./scripts/fetch-deps.sh godot-windows-editor
