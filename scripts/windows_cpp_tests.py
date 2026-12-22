@@ -24,6 +24,7 @@ SUITES = (
     "tests/core/test_records_scope.cpp",
     "tests/core/test_tracing_sessions.cpp",
     "tests/platform/test_apple_bridge.cpp",
+    "tests/platform/test_fs.cpp",
     "tests/platform/test_random.cpp",
     "tests/transport/test_batch_builder.cpp",
     "tests/transport/test_client_report_coordinator.cpp",
@@ -36,8 +37,8 @@ SUITES = (
     "tests/wire/test_wire_encoder.cpp",
 )
 
-# Link the portable core and Windows HTTP adapter. Attachment policy, recovery ledger,
-# filesystem and spool need POSIX. Native crash handlers and the runtime stay out.
+# Link the portable core and Windows HTTP adapter. Attachment policy, recovery ledger
+# and spool need POSIX. Native crash handlers and the runtime stay out.
 LIBRARY_SOURCES = (
     "src/core/observe_capabilities.cpp",
     "src/core/observe_config.cpp",
@@ -54,6 +55,8 @@ LIBRARY_SOURCES = (
     "src/core/observe_validation.cpp",
     "src/core/observe_version.cpp",
     "src/platform/observe_apple_bridge.cpp",
+    "src/platform/observe_fs.cpp",
+    "src/platform/observe_fs_windows.cpp",
     "src/platform/observe_platform.cpp",
     "src/platform/observe_random.cpp",
     "src/transport/observe_batch_builder.cpp",
