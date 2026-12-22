@@ -1,33 +1,77 @@
 # Copyright (c) 2026 Cafecito Games LLC
 # SPDX-License-Identifier: MIT
-name: Windows test diagnosis
+name: Windows storage verification
 on:
   workflow_dispatch:
+    inputs:
+      revision:
+        description: "Reviewed branch revision to run"
+        required: true
+        type: string
 permissions:
   contents: read
-  actions: read
+concurrency:
+  group: storage-${{ inputs.revision }}
+  cancel-in-progress: false
 jobs:
-  replay:
-    runs-on: windows-2025
-    timeout-minutes: 6
+  build:
+    name: Windows Core Test Build
+    runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix scons
+          ./scripts/fetch-deps.sh doctest
+          scons tests_only=yes platform=windows -j"$(nproc)"
+          python3 scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin --check-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diagnostic
+          path: build/windows-x86_64-tests/bin
+          retention-days: 1
+          if-no-files-found: error
+  replay:
+    name: Windows Core Tests
+    runs-on: windows-2025
+    needs: build
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: diagnostic
-          run-id: 50946880498
-          github-token: ${{ github.token }}
-      - name: Run Windows tests independently
-        shell: bash
+          path: build/windows-x86_64-tests/bin
+      - name: Run Windows tests
+        run: timeout 240 python -u scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin
+      - name: Isolate failed storage cases
+        if: failure()
         run: |
           python -u - <<'PY'
           from pathlib import Path
           import subprocess
-          exe=str(Path("diagnostic.exe").resolve())
-          failed=[]
-          for i in range(20):
-              print("Iteration",i+1,flush=True)
-              for case in ["concurrent readers","Windows replacement"]:
-                  result=subprocess.run([exe,"--test-case="+case+"*","--no-breaks","--no-colors"],timeout=12)
-                  if result.returncode: failed.append((i,case,result.returncode))
-          if failed: raise SystemExit(str(failed))
+          for exe in Path("build/windows-x86_64-tests/bin").glob("*.exe"):
+              if not any(word in exe.name for word in ("spool", "ledger", "attachment", "windows_artifact")):
+                  continue
+              listing = subprocess.check_output([exe, "--list-test-cases", "--no-colors"], text=True, timeout=8)
+              for name in listing.splitlines():
+                  if name.startswith(("[doctest]", "==")) or not name:
+                      continue
+                  print("running", exe.name, name)
+                  try:
+                      result = subprocess.run([exe, "--test-case="+name, "--no-colors", "--no-breaks"], timeout=12)
+                      if result.returncode:
+                          print("FAILED", name, result.returncode)
+                  except subprocess.TimeoutExpired:
+                      print("TIMEOUT", name)
           PY
