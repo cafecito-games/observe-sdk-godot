@@ -30,12 +30,21 @@ Base URL: `https://github.com/cafecito-games/godot/releases/download/v4.7.2-2026
 | `apple-libgodot-release.zip` | 122,083,284 | `aa2f8c65aa18c3aa34c302e66465af641acd665e345d93986b012ffb4a10122a` | Apple LibGodot SDK |
 | `SHA256SUMS.txt` | 3,038 | `1a3147afd51187b07131059b7fd862cd0ac39ea5d062ed02c4c1b88e88324fb2` | Full release manifest |
 
-### Upstream Godot Windows editor (CI only)
+### Windows editors (CI only)
 
-The Cafecito release has no Windows editor, so CI loads the no-op Windows library
-([ADR 0011](decisions/0011-temporary-noop-windows-build.md)) in upstream Godot `4.7.2-stable`,
-commit `ed1daf0bf001b61586d9930840f2f1394092c079`: `Godot_v4.7.2-stable_win64.exe.zip`, 86,013,866
-bytes, SHA-256 `731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953`.
+The Cafecito release has no Windows editor binary. For fresh imports, CI builds the
+[Cafecito Godot source](https://github.com/cafecito-games/godot/archive/a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7.tar.gz)
+at `a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7` (MIT, 72,249,371 bytes, SHA-256
+`5c26c28f0d9e9e491e2422bf807af7882b6cd99a98ece5770e6c2f28abd418b5`).
+The `godot-windows-editor-source` pin includes the
+[editor shutdown fix](https://github.com/cafecito-games/godot/commit/656c89ad96fabced8a4d3c3aa32a59e0370bc5f2)
+for deferred GDExtension documentation generation. This test editor stays outside SDK packages.
+
+Upstream Godot `4.7.2-stable` can [fail on exit after a first import](https://github.com/godotengine/godot/issues/111645).
+CI retains it for game launches with an existing extension list, spool checks and API
+documentation checks. The `godot-windows-editor` pin uses commit
+`ed1daf0bf001b61586d9930840f2f1394092c079`, `Godot_v4.7.2-stable_win64.exe.zip`,
+86,013,866 bytes, SHA-256 `731980f9608d61333e5baf54a2ef17210acc7a538446c0cb9969f002aca1e953`.
 
 ### Windows x86_64 export candidate (qualification only)
 

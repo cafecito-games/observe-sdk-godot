@@ -28,6 +28,10 @@ platforms = ["android.arm64"]
   but nothing is sent and crashes are not captured. Add it so a game loads on Windows
   without platform guards, tell the user Windows has no telemetry, and verify
   delivery on another target.
+- For fresh Windows headless imports, use an editor with the GDExtension shutdown
+  fix, such as Cafecito Godot built from `a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7`.
+  Upstream `4.7.2-stable` can exit unsuccessfully after the scan. Treat that exit as a
+  failed import.
 - Close the project before upgrading. The native extension does not support hot reload.
 - Run `gpm install`. Let gpm resolve core, the editor host and shared Android AAR,
   and generate lock and state files. A source checkout lacks the packaged binaries.

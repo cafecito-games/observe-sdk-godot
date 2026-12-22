@@ -91,7 +91,7 @@ client reports, and watermark completion.
 | Target | Build | Runtime | Export/package inspection |
 | --- | --- | --- | --- |
 | Linux x86_64 | native CI | headless and native process | ELF, handler, staged slice |
-| Windows x86_64 (no-op, ADR 0011) | MinGW cross-build | headless upstream Godot on Windows | PE32+, exports, imports, staged slice |
+| Windows x86_64 (no-op, ADR 0011) | MinGW cross-build | [Cafecito and upstream Godot](dependencies.md#windows-editors-ci-only) on Windows | PE32+, exports, imports, staged slice |
 | macOS arm64 | macOS CI | native process | Mach-O, framework embedding, arm64 only |
 | Android x86_64 | Android CI | emulator | AAR, JNI, exported APK/AAB |
 | Android arm64-v8a | cross/native build | binary inspection; device smoke before GA | AAR and APK/AAB ABI |
@@ -100,6 +100,14 @@ client reports, and watermark completion.
 
 Unsupported architectures are negative-tested: no accidental universal macOS claim, Intel slice,
 32-bit Android library, or unsupported manifest entry may appear.
+
+### Windows editor imports
+
+For each debug and release DLL, including both stripped variants, the Cafecito editor
+must import a fresh project twice and run the no-op game. The first import starts without
+a `.godot` directory. Both imports must confirm registration, leave editor initialization
+disabled and exit successfully. Run the same game in upstream `4.7.2-stable` using the
+generated extension list. Only the Cafecito editor qualifies first imports.
 
 ### Windows export template qualification
 
