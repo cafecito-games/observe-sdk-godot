@@ -127,7 +127,19 @@ def exercise(project, tracked):
             proxy.shutdown()
             thread.join()
     event_id = online["frozen_event_id"]
-    event = project.read(f"events/{event_id}")
+    for i in range(75):
+        try:
+            event = project.read(f"events/{event_id}")
+            break
+        except urllib.error.HTTPError as e:
+            if e.code!=404:
+                raise
+            if i%10==0:
+                groups=project.read("issues")["issues"]
+                print("Waiting for event",event_id,[(g.get("event_count"),g.get("last_event_id")) for g in (groups or [])])
+            time.sleep(.5)
+    else:
+        raise RuntimeError("Event absent after replay")
     require(event["event_id"] == event_id and event["release"] == release, "Wrong event")
     filename="windows-crash-"+online["recovery_id"]+".obsraw"
     headers, payload = project.fetch(f"events/{event_id}/attachments/{filename}")
@@ -174,17 +186,25 @@ def link(runtime, debug, project, matched):
     return {"size": size, "debug_id":ident}
 
 
-def check_gdb(editor,source):
-    log=source.parent/"trace.log"
-    with log.open("wb") as stream:
-        try:
-            process = subprocess.run(["gdb", "-batch", "-ex","set pagination off","-ex","set debuginfod enabled off",
-                "-ex","set print thread-events off","-ex","set print frame-arguments none",
-                "-ex","run","-ex","bt 32","-ex","info sharedlibrary observe","--args",editor,
-                "--headless","--import"],stdout=stream,stderr=stream,cwd=source,timeout=90)
-        except subprocess.TimeoutExpired:
-            print("GDB timeout")
-    print(log.read_bytes()[-4300:].decode(errors="replace"))
+def check_editor(editor,source):
+    for scenario in ('blank', 'minimal','list','again','editor','minimal-list'):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy=Path(tmp)/"test"
+            shutil.copytree(source,copy,ignore=shutil.ignore_patterns(".godot"))
+            if scenario in ('blank','minimal','minimal-list'):
+                (copy/"project.godot").write_text("config_version=5\n[application]\nconfig/name=\"check\"\n")
+                (copy/"main.gd").unlink()
+                (copy/"main.tscn").unlink()
+                shutil.rmtree(copy/"addons/check_editor")
+            if scenario=="blank":
+                shutil.rmtree(copy/"addons")
+            if 'list' in scenario:
+                (copy/".godot").mkdir()
+                (copy/".godot/extension_list.cfg").write_text("res://addons/observe/observe.gdextension\n")
+            args=["--editor","--quit-after","5"] if scenario=="editor" else ["--import"]
+            for cycle in range(2 if scenario=="again" else 1):
+                result=subprocess.run([editor,"--headless",*args],cwd=copy,capture_output=True,timeout=60)
+                print("Control",scenario,cycle,result.returncode)
 
 def native():
     require(sys.platform=="win32", "A native Windows runner is required")
@@ -213,7 +233,7 @@ def native():
             shutil.copyfile(image,game)
             shutil.copyfile(dll,export/libs/dll.name)
             if variant=="template_release":
-                check_gdb(editor,source)
+                check_editor(editor,source)
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
                 log = root/"import.log"
                 result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
