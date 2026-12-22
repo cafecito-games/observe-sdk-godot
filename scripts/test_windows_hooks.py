@@ -137,6 +137,10 @@ def main():
         for path in (project, export):
             shutil.copyfile(dll, path / "hook.dll")
             shutil.copyfile(dll.with_name("loader.dll"), path / "loader.dll")
+        run([dll.with_name("unload_fixture.exe")], export, timeout=30).check_returncode()
+        if list((export/"raw").glob("*.obsraw")):
+            raise RuntimeError("Stale crash files after unloading")
+        print("Passed four cycles with a retained handler after FreeLibrary",flush=True)
         game = export / "game.exe"
         shutil.copyfile(template, game)
         for args in (["--import"], ["--export-pack", "Windows Desktop", str(export / "game.pck")]):

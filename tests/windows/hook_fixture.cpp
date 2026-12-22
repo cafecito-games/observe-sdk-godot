@@ -219,3 +219,13 @@ observe_hook_fixture_init(GDExtensionInterfaceGetProcAddress, GDExtensionClassLi
 	init->deinitialize = deinitialize;
 	return true;
 }
+
+// The separate loader process supplies the previous handler and owns the module reference.
+extern "C" __declspec(dllexport) int observe_cycle(bool install) {
+	using namespace observe::platform;
+	if (!install)
+		return uninstall_windows_crash().ok();
+	observe::core::FrozenSessionMetadata metadata;
+	metadata.project_identity = "9876543210abcdef9876543210abcdef";
+	return install_windows_crash("raw", metadata, false, false).ok();
+}
