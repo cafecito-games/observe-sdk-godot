@@ -356,7 +356,7 @@ public:
 		// The request now owns the state. Closing it on every exit cancels pending I/O.
 		const Transfer transfer{handle.get(), *pending.release(), cancel_flag, deadline};
 		const DWORD sent = transfer.upload(request.body);
-		static int diagnostics=0; if (sent != ERROR_SUCCESS || ++diagnostics < 5) {
+		static int diagnostics=0; if (sent != ERROR_SUCCESS || ++diagnostics < 5000) {
 			WINHTTP_REQUEST_TIMES times{}; times.cTimes=WinHttpRequestTimeLast;
             DWORD bytes=sizeof times;
             auto ok=WinHttpQueryOption(handle.get(),WINHTTP_OPTION_REQUEST_TIMES,&times,&bytes);

@@ -36,4 +36,4 @@ jobs:
         with:
           name: windows-loopback
       - shell: bash
-        run: ./observe_test_http_windows.exe '--test-case=A peer disconnect*'
+        run: ./observe_test_http_windows.exe

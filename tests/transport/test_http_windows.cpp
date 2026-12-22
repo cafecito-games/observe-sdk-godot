@@ -43,7 +43,14 @@ public:
 	Socket(const Socket &) = delete;
 	Socket &operator=(const Socket &) = delete;
 	~Socket() {
-		closesocket(value_);
+		close();
+	}
+
+	void close() {
+		if (value_ != INVALID_SOCKET) {
+			closesocket(value_);
+			value_ = INVALID_SOCKET;
+		}
 	}
 
 	SOCKET get() const {
@@ -132,7 +139,7 @@ struct Loopback {
 		return Socket(accept(listener.get(), nullptr, nullptr));
 	}
 
-	void read_post(const Socket &client) const {
+	std::string read_post_prefix(const Socket &client) const {
 		std::string bytes;
 		std::size_t split;
 		while ((split = bytes.find("\r\n\r\n")) == std::string::npos) {
@@ -143,6 +150,14 @@ struct Loopback {
 		CHECK(headers.starts_with("POST /api/loopback/envelope/ HTTP/"));
 		CHECK(headers.find("X-Sentry-Auth: " + kAuth) != std::string::npos);
 		bytes.erase(0, split + 4);
+		if (bytes.empty() && !request.body.empty()) {
+			bytes = client.read();
+		}
+		return bytes;
+	}
+
+	void read_post(const Socket &client) const {
+		auto bytes = read_post_prefix(client);
 		while (bytes.size() < request.body.size()) {
 			bytes += client.read();
 		}
@@ -342,32 +357,50 @@ TEST_CASE("Precancelled requests and malformed input never reach the server") {
 	CHECK_FALSE(server.listener.readable(0));
 }
 
-TEST_CASE("Cancellation during a blocked upload does not mark a partial POST transmitted") {
+TEST_CASE("A blocked upload never marks a partial POST transmitted") {
 	Loopback server;
 	const int window = 8192;
 	REQUIRE(setsockopt(server.listener.get(), SOL_SOCKET, SO_RCVBUF,
 					   reinterpret_cast<const char *>(&window), sizeof(window)) == 0);
 	server.request.body.resize(16 * 1024 * 1024, 'x');
+	server.request.timeout_ms = 750;
+	const auto start = std::chrono::steady_clock::now();
 	auto result = server.start();
 	auto client = server.accept_client();
-	REQUIRE_FALSE(client.read().empty());
+	const auto prefix = server.read_post_prefix(client);
+	REQUIRE_FALSE(prefix.empty());
+	REQUIRE(prefix.size() < server.request.body.size());
+	CHECK(std::equal(prefix.begin(), prefix.end(), server.request.body.begin(),
+					 [](uint8_t a, uint8_t b) { return a == b; }));
 	REQUIRE(result.wait_for(100ms) == std::future_status::timeout);
-	const auto start = std::chrono::steady_clock::now();
-	server.cancel.store(true);
-	const auto response = result.get();
-	CHECK(std::chrono::steady_clock::now() - start < 250ms);
+
+	HttpResponse response;
+	SUBCASE("Cancellation") {
+		const auto cancelled = std::chrono::steady_clock::now();
+		server.cancel.store(true);
+		response = result.get();
+		CHECK(std::chrono::steady_clock::now() - cancelled < 250ms);
+		CHECK(response.cancelled);
+	}
+	SUBCASE("Timeout") {
+		response = result.get();
+		CHECK(std::chrono::steady_clock::now() - start < 1750ms);
+		CHECK(response.timed_out);
+	}
+	SUBCASE("Peer disconnect") {
+		client.close();
+		response = result.get();
+		CHECK(response.network_error);
+	}
 	check_failure(response);
-	CHECK(response.cancelled);
 	CHECK_FALSE(response.request_transmitted);
+	CHECK_FALSE(server.listener.readable(0));
 	// The close callback may still be pending while the caller releases the inputs.
 	server.request = {};
 	server.adapter.reset();
 }
 
 TEST_CASE("A peer disconnect after a multi-write upload never causes an adapter replay") {
-	for(int attempt=0; attempt<3000; ++attempt){
-	CAPTURE(attempt);
-
 	Loopback server;
 	server.request.body.resize(32769, 'x');
 	auto result = server.start();
@@ -376,12 +409,10 @@ TEST_CASE("A peer disconnect after a multi-write upload never causes an adapter 
 		server.read_post(client);
 	}
 	const auto response = result.get();
-	INFO(response.diagnostic);
 	check_failure(response);
 	CHECK(response.network_error);
 	CHECK(response.request_transmitted);
 	CHECK_FALSE(server.listener.readable(0));
-	}
 }
 
 TEST_CASE("Connection refused is a network failure before transmission") {
