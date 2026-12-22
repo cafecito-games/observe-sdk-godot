@@ -216,6 +216,16 @@ FileResult FileDirectory::sync() const {
 	return directory_ ? sync_directory(*directory_) : rejected();
 }
 
+#if defined(_WIN32)
+FileResult FileDirectory::preopen_crash(std::string_view name, void *&handle) const {
+	handle = nullptr;
+	Path path;
+	if (!directory_ || !child_path(name, path))
+		return rejected();
+	return create_crash(*directory_, path, handle);
+}
+#endif
+
 FileResult FileDirectory::inspect(std::string_view name, FileInfo &out) const {
 	out = {};
 	Path path;

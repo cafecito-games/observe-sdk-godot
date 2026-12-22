@@ -7,6 +7,7 @@
 #include "platform/observe_apple_bridge.h"
 #include "platform/observe_crash_android.h"
 #include "platform/observe_crash_linux.h"
+#include "platform/observe_crash_windows.h"
 #include "platform/observe_fs.h"
 
 #include <chrono>
@@ -41,6 +42,8 @@ std::string default_platform_crash_backend_id() {
 	return "android_posix";
 #elif defined(__APPLE__)
 	return "kscrash";
+#elif defined(_WIN32)
+	return platform::windows_crash_backend;
 #else
 	return "none";
 #endif
@@ -50,7 +53,15 @@ CrashPlatformHooks make_default_crash_platform_hooks() {
 	CrashPlatformHooks hooks{};
 	hooks.crash_backend_id = default_platform_crash_backend_id();
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(_WIN32)
+	hooks.install_handler = [](const CrashPlatformInstallRequest &request) {
+		return platform::install_windows_crash(request.raw_crash_directory, request.frozen_metadata,
+											   request.running_in_editor,
+											   request.crash_capture_in_editor);
+	};
+	hooks.uninstall_handler = platform::uninstall_windows_crash;
+	hooks.update_frozen_metadata = platform::update_windows_crash;
+#elif defined(__linux__) && !defined(__ANDROID__)
 	hooks.install_handler = [](const CrashPlatformInstallRequest &request) -> core::Status {
 		platform::LinuxCrashHandlerConfig config{};
 		config.crash_directory = request.raw_crash_directory;

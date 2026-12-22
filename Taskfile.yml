@@ -84,6 +84,11 @@ tasks:
       - python scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin --check-only
       - ./build/windows-x86_64-tests/bin/observe_test_windows_artifact.exe
 
+  test:windows:hooks:
+    desc: Compare paired Godot editor and export processes on native Windows
+    cmds:
+      - bash scripts/test-windows-hooks.sh
+
   test:windows:images:
     desc: Build and compare MinGW PE fixtures on Linux or run the staged native probe on Windows
     cmds:

@@ -1,0 +1,8 @@
+; Copyright (c) 2026 Cafecito Games LLC
+; SPDX-License-Identifier: MIT
+config_version=5
+[application]
+config/name="Observe native hook verification"
+run/main_scene="res://main.tscn"
+[rendering]
+renderer/rendering_method="gl_compatibility"

@@ -253,6 +253,17 @@ bool PeSnapshot::add(PeImage image, uint64_t base, std::string_view path) {
 	return true;
 }
 
+PeSnapshot PeSnapshot::resident_subset(uint64_t main_base, uint64_t pinned_base) const {
+	PeSnapshot subset;
+	subset.generation = generation;
+	for (const auto &module : modules_) {
+		if (module.base == main_base || module.base == pinned_base) {
+			(void)subset.add(module.image, module.base, module.name);
+		}
+	}
+	return subset;
+}
+
 bool PeSnapshot::executable(uint64_t pc) const noexcept {
 	for (const auto &module : modules_) {
 		if (pc < module.base || pc - module.base >= module.image.size) {
