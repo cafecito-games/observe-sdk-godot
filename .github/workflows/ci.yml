@@ -214,7 +214,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Test Windows selection and failure handling
-        run: python3 tests/scripts/test_windows_cpp_tests.py
+        run: |
+          python3 tests/scripts/test_windows_cpp_tests.py
+          python3 tests/scripts/test_windows_editor_import.py
 
       - name: Install MinGW-w64 cross-compiler
         run: |
