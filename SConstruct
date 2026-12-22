@@ -4,6 +4,8 @@
 import os
 import platform as py_platform
 import re
+import runpy
+import subprocess
 import sys
 
 import SCons.Defaults
@@ -60,8 +62,15 @@ if not use_libunwind and require_libunwind is True:
     Exit(2)
 
 
+MINGW_THREAD_RUNTIME = "src/platform/observe_mingw_thread_runtime.cpp"
+
+
 def collect_sources(rel_dir):
-    return sorted(Glob(os.path.join(rel_dir, "*.cpp")), key=lambda node: str(node))
+    # The MinGW startup object belongs directly in the final link, never in a platform archive.
+    return sorted(
+        (src for src in Glob(os.path.join(rel_dir, "*.cpp")) if str(src) != MINGW_THREAD_RUNTIME),
+        key=str,
+    )
 
 
 def collect_objc_sources(rel_dir):
@@ -86,7 +95,9 @@ def normalize_cpp20_flags(env):
 
 
 def apply_observe_warnings(env):
-    env.AppendUnique(CCFLAGS=["-Wall", "-Wextra", "-Werror", "-fPIC"])
+    env.AppendUnique(CCFLAGS=["-Wall", "-Wextra", "-Werror"])
+    if env.get("platform") != "windows":
+        env.AppendUnique(CCFLAGS=["-fPIC"])
 
 
 def apply_sanitizers(env):
@@ -254,7 +265,39 @@ def build_core_libraries(
     return result
 
 
-def build_doctest_suites(base_env, libs, build_root):
+def mingw_thread_runtime(env, build_root, shared=False):
+    # Match the affected Ubuntu 24.04 compiler, including its POSIX thread model.
+    version = subprocess.check_output([env["CXX"], "-dumpversion"], text=True).strip()
+    if version != "13-posix":
+        return []
+    env.AppendUnique(LINKFLAGS=["-Wl,--wrap=__emutls_get_address"])
+    return make_variant_objs(
+        env, [File(MINGW_THREAD_RUNTIME)], os.path.join(build_root, "obj"), shared=shared
+    )
+
+
+def build_windows_test_library(env, build_root, sources):
+    # Match the Windows DLL's MinGW-w64 POSIX threading model and static runtime.
+    prefix = "x86_64-w64-mingw32-"
+    env.Replace(
+        platform="windows",
+        CXX=prefix + "g++-posix",
+        LINK="$CXX",
+        AR=prefix + "ar",
+        RANLIB=prefix + "ranlib",
+        PROGSUFFIX=".exe",
+    )
+    env.AppendUnique(LINKFLAGS=["-static"], LIBS=["bcrypt"])
+    apply_observe_warnings(env)
+    lib_env = env.Clone()
+    lib_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
+    objects = make_variant_objs(lib_env, [File(path) for path in sources], os.path.join(build_root, "obj"))
+    return lib_env.StaticLibrary(
+        target=os.path.join(build_root, "lib", "observe_windows_tests"), source=objects
+    )
+
+
+def build_doctest_suites(base_env, link_libs, build_root, windows=None):
     doctest_header = os.path.join(doctest_dir, "doctest", "doctest.h")
     if not os.path.isfile(doctest_header):
         print(
@@ -266,11 +309,12 @@ def build_doctest_suites(base_env, libs, build_root):
     test_env = base_env.Clone()
     test_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
     test_env.AppendUnique(CCFLAGS=["-isystem", os.path.join(doctest_dir, "doctest")])
+    fixture_dir = windows["WIRE_DIR"] if windows else os.path.join(REPO_ROOT, "tests", "fixtures", "wire")
     test_env.AppendUnique(
         CPPDEFINES=[
             (
                 "OBSERVE_WIRE_FIXTURES_DIR",
-                '\\"{}\\"'.format(os.path.join(REPO_ROOT, "tests", "fixtures", "wire")),
+                '\\"{}\\"'.format(fixture_dir),
             )
         ]
     )
@@ -279,24 +323,17 @@ def build_doctest_suites(base_env, libs, build_root):
     obj_root = os.path.join(build_root, "obj")
     bin_dir = os.path.join(build_root, "bin")
 
-    test_files = []
-    for test_subdir in ("tests/core", "tests/wire", "tests/transport", "tests/platform", "tests/api"):
-        if os.path.isdir(os.path.join(REPO_ROOT, test_subdir)):
-            test_files.extend(
-                sorted(Glob(os.path.join(test_subdir, "test_*.cpp")), key=lambda node: str(node))
-            )
+    if windows:
+        tests = [(name, File(src)) for name, src in windows["select_suites"]().items()]
+    else:
+        tests = []
+        for test_subdir in ("tests/core", "tests/wire", "tests/transport", "tests/platform", "tests/api"):
+            if os.path.isdir(os.path.join(REPO_ROOT, test_subdir)):
+                for src in sorted(Glob(os.path.join(test_subdir, "test_*.cpp")), key=str):
+                    tests.append(("observe_" + os.path.splitext(src.name)[0], src))
 
     built_tests = []
-    # Core and platform intentionally call across their boundary (for example, recovery uses
-    # atomic filesystem helpers while platform crash code validates core IDs). Repeat the archive
-    # set so one-pass static linkers can resolve both directions without platform-specific flags.
-    base_link_libs = [libs["transport"], libs["wire"], libs["platform"], libs["core"]]
-    if libs["runtime"] is not None:
-        base_link_libs = [libs["runtime"]] + base_link_libs
-    link_libs = base_link_libs * 2
-    for test_src in test_files:
-        name = os.path.splitext(os.path.basename(test_src.abspath))[0]
-        target_name = f"observe_{name}"
+    for target_name, test_src in tests:
         objs = make_variant_objs(test_env, [test_src], obj_root)
         exe = test_env.Program(
             target=os.path.join(bin_dir, target_name),
@@ -306,7 +343,7 @@ def build_doctest_suites(base_env, libs, build_root):
 
     # Optional wire fixture CLI when present.
     wire_cli_src = os.path.join(REPO_ROOT, "tests", "wire", "wire_fixture_cli.cpp")
-    if os.path.isfile(wire_cli_src):
+    if not windows and os.path.isfile(wire_cli_src):
         cli_node = File(wire_cli_src)
         cli_objs = make_variant_objs(test_env, [cli_node], obj_root)
         cli_exe = test_env.Program(
@@ -320,7 +357,17 @@ def build_doctest_suites(base_env, libs, build_root):
 
 if tests_only:
     variant = "core-debug"
-    if use_asan:
+    windows = None
+    if ARGUMENTS.get("platform") == "windows":
+        if ARGUMENTS.get("arch", "x86_64") != "x86_64" or not parse_bool_arg("use_mingw", True):
+            print("ERROR: Windows tests require arch=x86_64 and use_mingw=yes.")
+            Exit(2)
+        if use_asan or use_tsan or not build_tests:
+            print("ERROR: Windows tests require build_tests=yes without host sanitizers.")
+            Exit(2)
+        variant = "windows-x86_64-tests"
+        windows = runpy.run_path(os.path.join(REPO_ROOT, "scripts", "windows_cpp_tests.py"))
+    elif use_asan:
         variant = "core-asan"
     elif use_tsan:
         variant = "core-tsan"
@@ -331,20 +378,27 @@ if tests_only:
     host_env.PrependENVPath("PATH", os.environ.get("PATH", ""))
     host_env.AppendUnique(CXXFLAGS=["-std=c++20"])
     host_env.AppendUnique(CCFLAGS=["-g", "-O0"])
-    configure_host_platform_flags(host_env)
-    apply_sanitizers(host_env)
-
-    libs = build_core_libraries(
-        host_env,
-        build_root,
-        include_integrations=False,
-        include_runtime=True,
-        is_apple=(sys.platform == "darwin"),
-        is_linux=sys.platform.startswith("linux"),
-    )
-    targets = [libs["core"], libs["wire"], libs["transport"], libs["platform"], libs["runtime"]]
+    if windows:
+        targets = list(build_windows_test_library(host_env, build_root, windows["LIBRARY_SOURCES"]))
+        link_libs = mingw_thread_runtime(host_env, build_root) + targets
+    else:
+        configure_host_platform_flags(host_env)
+        apply_sanitizers(host_env)
+        libs = build_core_libraries(
+            host_env,
+            build_root,
+            include_integrations=False,
+            include_runtime=True,
+            is_apple=(sys.platform == "darwin"),
+            is_linux=sys.platform.startswith("linux"),
+        )
+        targets = [libs["core"], libs["wire"], libs["transport"], libs["platform"], libs["runtime"]]
+        # Core and platform intentionally call across their boundary (for example, recovery uses
+        # atomic filesystem helpers while platform crash code validates core IDs). Repeat the archive
+        # set so one-pass static linkers can resolve both directions without platform-specific flags.
+        link_libs = [libs["runtime"], libs["transport"], libs["wire"], libs["platform"], libs["core"]] * 2
     if build_tests:
-        targets.extend(build_doctest_suites(host_env, libs, build_root))
+        targets.extend(build_doctest_suites(host_env, link_libs, build_root, windows))
 
     if compiledb:
         db = host_env.CompilationDatabase(os.path.join(build_root, "compile_commands.json"))
@@ -500,6 +554,8 @@ else:
         obj_root,
         shared=(plat != "ios"),
     )
+    if plat == "windows":
+        api_objs.extend(mingw_thread_runtime(api_env, build_root, shared=True))
     if plat in ("linux", "windows"):
         godot_cpp_nodes = [lib for lib in env.get("LIBS", []) if isinstance(lib, SCons.Node.Node)]
         if godot_cpp_nodes:
