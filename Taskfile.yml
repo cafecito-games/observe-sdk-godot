@@ -78,6 +78,12 @@ tasks:
     cmds:
       - ./scripts/run-python.sh scripts/test_windows_difs.py
 
+  test:windows:recovery:
+    desc: Check recovery across four separate Windows processes on the same private spool
+    cmds:
+      - python scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin --check-only
+      - ./build/windows-x86_64-tests/bin/observe_test_crash_recovery.exe
+
   test:windows:artifacts:
     desc: Run the staged Windows crash format and filesystem tests on native Windows
     cmds:

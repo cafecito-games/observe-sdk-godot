@@ -9,6 +9,7 @@
 #include "platform/observe_crash_linux.h"
 #include "platform/observe_crash_windows.h"
 #include "platform/observe_fs.h"
+#include "platform/observe_windows_sources.h"
 
 #include <chrono>
 #include <unordered_set>
@@ -275,6 +276,25 @@ void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig
 		active_config_ = config;
 		active_project_identity_ =
 			core::compute_project_identity(config.endpoint, config.project_id);
+#if defined(_WIN32)
+		if (!custom_hooks_configured_) {
+			hooks_.discover_artifacts =
+				[project = active_project_identity_](const auto &raw, const auto &quarantine) {
+					auto result = platform::discover_windows_sources(
+						raw, quarantine, project, platform::active_windows_crash_id());
+					PlatformArtifactDiscoveryResult out;
+					out.diagnostics = std::move(result.diagnostics);
+					for (auto &source : result.artifacts)
+						out.artifacts.push_back(
+							{std::move(source.artifact), std::move(source.source_token)});
+					return out;
+				};
+			hooks_.cleanup_source_artifact =
+				[project = active_project_identity_](const auto &raw, std::string_view token) {
+					return platform::cleanup_windows_source(raw, project, token);
+				};
+		}
+#endif
 		if (!spool.empty()) {
 			recovery_root_ = spool / "recovery";
 			raw_crash_directory_ = recovery_root_ / "raw";
@@ -1097,6 +1117,10 @@ void CrashRecoveryCoordinator::run_startup_recovery_worker(RuntimeSnapshot snaps
 	}
 }
 
+// The live callback handles Android JNI notifications. Windows only recovers at startup.
+#if defined(_WIN32)
+void CrashRecoveryCoordinator::process_live_artifact_notification(uint64_t, const std::string &) {}
+#else
 void CrashRecoveryCoordinator::process_live_artifact_notification(
 	uint64_t expected_generation, const std::string &artifact_path) {
 	if (artifact_path.empty()) {
@@ -1187,6 +1211,7 @@ void CrashRecoveryCoordinator::process_live_artifact_notification(
 		return;
 	}
 }
+#endif
 
 void CrashRecoveryCoordinator::emit_diagnostic(core::SeverityLevel level,
 											   std::string message) const {

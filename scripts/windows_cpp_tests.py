@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 SUITES = (
+    "tests/api/test_crash_recovery.cpp",
     "tests/core/test_attachments_policy.cpp",
     "tests/core/test_auto_metrics.cpp",
     "tests/core/test_foundation.cpp",
@@ -42,9 +43,17 @@ SUITES = (
     "tests/wire/test_wire_encoder.cpp",
 )
 
-# Link the portable core, checked storage and Windows HTTP adapter.
-# Native crash handlers and the runtime stay out.
+# The native tests exercise the real recovery coordinator, storage and HTTP adapter.
+# Godot-facing classes and the editor integration remain separate.
 LIBRARY_SOURCES = (
+    "src/api/observe_crash_recovery_coordinator.cpp",
+    "src/api/observe_delivery_backend_sink.cpp",
+    "src/api/observe_main_thread_dispatcher.cpp",
+    "src/api/observe_producer_pipeline.cpp",
+    "src/api/observe_runtime_hub.cpp",
+    "src/api/observe_scope_bridge.cpp",
+    "src/api/observe_session_coordinator.cpp",
+    "src/api/observe_span_collector.cpp",
     "src/core/observe_attachment_policy.cpp",
     "src/core/observe_capabilities.cpp",
     "src/core/observe_config.cpp",
@@ -61,15 +70,22 @@ LIBRARY_SOURCES = (
     "src/core/observe_trace_context.cpp",
     "src/core/observe_validation.cpp",
     "src/core/observe_version.cpp",
+    "src/platform/observe_android_jni.cpp",
     "src/platform/observe_apple_bridge.cpp",
+    "src/platform/observe_crash_windows.cpp",
+    "src/platform/observe_debug_images.cpp",
     "src/platform/observe_fs.cpp",
     "src/platform/observe_fs_windows.cpp",
+    "src/platform/observe_pe_images.cpp",
     "src/platform/observe_platform.cpp",
     "src/platform/observe_random.cpp",
     "src/platform/observe_windows_artifact.cpp",
+    "src/platform/observe_windows_filter.cpp",
     "src/platform/observe_windows_sources.cpp",
+    "src/transport/observe_attempt_runner.cpp",
     "src/transport/observe_batch_builder.cpp",
     "src/transport/observe_client_report_coordinator.cpp",
+    "src/transport/observe_delivery_engine.cpp",
     "src/transport/observe_delivery_scheduler.cpp",
     "src/transport/observe_flush_tracker.cpp",
     "src/transport/observe_http.cpp",
