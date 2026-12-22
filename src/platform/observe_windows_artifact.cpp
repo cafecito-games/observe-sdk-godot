@@ -283,6 +283,17 @@ bool decode_stack(Bytes bytes, Bytes minimum, const WindowsFault &fault, std::ve
 	return cursor == bytes.size();
 }
 
+// Classify the host and the two distributed extension names only. A loaded
+// dependency can have a perfectly valid RSDS record without being app code.
+bool in_app(std::string name) {
+	for (char &c : name) {
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+	}
+	return name.ends_with(".exe") || name == "libobserve.windows.template_debug.x86_64.dll" ||
+		   name == "libobserve.windows.template_release.x86_64.dll";
+}
+
 std::string hex(uint64_t v) {
 	char buf[16];
 	const auto end = std::to_chars(buf, buf + sizeof(buf), v, 16).ptr;
@@ -347,6 +358,7 @@ WindowsArtifact parse_windows_artifact(Bytes bytes) {
 		for (const auto &image : record.debug_images) {
 			if (*it >= image.image_address && *it - image.image_address < image.image_size) {
 				frame.package = image.code_file;
+				frame.in_app = in_app(image.code_file);
 				break;
 			}
 		}

@@ -47,6 +47,19 @@ struct Sample {
 	}
 };
 
+TEST_CASE("Version one golden bytes match the independent little-endian layout") {
+	// Calculated independently with struct.pack, zlib.crc32 and hashlib.sha256
+	// from the OBWM and OBWS layouts. Pin the complete bytes of both commits.
+	Sample s;
+	REQUIRE(s.minimum == 335);
+	REQUIRE(s.bytes.size() == 458);
+	const std::string_view bytes(reinterpret_cast<const char *>(s.bytes.data()), s.bytes.size());
+	CHECK(recovery_fingerprint(bytes.substr(0, s.minimum)) ==
+		  "c4329f4bb0a206e265eb378ad92a30ab7afe372a2a7dced2c83c92b6b166ae15");
+	CHECK(recovery_fingerprint(bytes) ==
+		  "3c692260d2afa9d5ef9bbb097aadbaec894dd5ad9b20c01b08f1ae660003eb5f");
+}
+
 TEST_CASE("Windows evidence keeps the first committed block through every interruption") {
 	Sample s;
 	CHECK(parse_windows_artifact({}).state == WindowsEvidence::Unused);
@@ -84,6 +97,28 @@ TEST_CASE("Windows evidence keeps the first committed block through every interr
 	auto [status, encoded] = serialize_crash_artifact(record);
 	REQUIRE(status.ok());
 	CHECK(deserialize_crash_artifact(encoded).second == record);
+}
+
+TEST_CASE("Windows frames identify the host and SDK without claiming system modules") {
+	Sample s;
+	for (const char *name :
+		 {"Game.EXE", "libobserve.windows.template_debug.x86_64.dll",
+		  "libobserve.windows.template_release.x86_64.dll", "KERNEL32.dll", "game.exe.dll"}) {
+		CAPTURE(name);
+		s.image.code_file = name;
+		s.bytes.resize(kWindowsArtifactLimit);
+		const auto stack = encode_windows_stack(std::span(s.bytes).subspan(s.minimum),
+												std::span(s.bytes).first(s.minimum), s.pcs,
+												std::span(&s.image, 1));
+		REQUIRE(stack > 0);
+		auto result = parse_windows_artifact(std::span(s.bytes).first(s.minimum + stack));
+		REQUIRE(result.state == WindowsEvidence::Complete);
+		const auto &frame = result.record.exceptions.at(0).frames.at(0);
+		CHECK(frame.package == name);
+		const bool app =
+			std::string_view(name) != "KERNEL32.dll" && std::string_view(name) != "game.exe.dll";
+		CHECK(frame.in_app == app);
+	}
 }
 
 void put(std::span<uint8_t> data, size_t offset, uint32_t value) {
