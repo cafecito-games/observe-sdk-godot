@@ -60,7 +60,7 @@ def launch(project, endpoint, spool, mode, release, tracked=False):
     require(not any(secret.encode() in output for secret in project.keys.values()), "Token found in game output")
     print(mode, result.returncode, [l for l in output.splitlines() if l.startswith(b"QUALIFICATION_FINISHED")])
     if mode == "crash" and not b"QUALIFICATION_FAULT" in output or mode != "crash" and result.returncode:
-        print("output categories", [l[:620] for l in output.splitlines() if l.startswith((b"QUALIFICATION",b"Initialization failed"))])
+        print("output categories", [l[:620] for l in output.splitlines() if l.startswith((b"QUALIFICATION",b"Initialization failed",b"DIAG"))])
     if mode == "crash":
         require(result.returncode & 0xffffffff in (0xc0000005,0xc000001d) and b"QUALIFICATION_FAULT" in output, "Expected fatal crash")
     else:
@@ -187,24 +187,14 @@ def link(runtime, debug, project, matched):
 
 
 def check_editor(editor,source):
-    for scenario in ('blank', 'minimal','list','again','editor','minimal-list'):
-        with tempfile.TemporaryDirectory() as tmp:
-            copy=Path(tmp)/"test"
-            shutil.copytree(source,copy,ignore=shutil.ignore_patterns(".godot"))
-            if scenario in ('blank','minimal','minimal-list'):
-                (copy/"project.godot").write_text("config_version=5\n[application]\nconfig/name=\"check\"\n")
-                (copy/"main.gd").unlink()
-                (copy/"main.tscn").unlink()
-                shutil.rmtree(copy/"addons/check_editor")
-            if scenario=="blank":
-                shutil.rmtree(copy/"addons")
-            if 'list' in scenario:
-                (copy/".godot").mkdir()
-                (copy/".godot/extension_list.cfg").write_text("res://addons/observe/observe.gdextension\n")
-            args=["--editor","--quit-after","5"] if scenario=="editor" else ["--import"]
-            for cycle in range(2 if scenario=="again" else 1):
-                result=subprocess.run([editor,"--headless",*args],cwd=copy,capture_output=True,timeout=60)
-                print("Control",scenario,cycle,result.returncode)
+    with tempfile.TemporaryDirectory() as tmp:
+        copy=Path(tmp)/"test"
+        shutil.copytree(source,copy)
+        subprocess.run(["g++","-O2","-shared","-static",str(ROOT/"tests/windows/diag_first_import.cpp"),"-o",str(copy/"trace.dll")],check=True)
+        (copy/"aaa.gdextension").write_text('[configuration]\nentry_symbol = "trace_initialization"\ncompatibility_minimum = "4.7"\n[libraries]\nwindows.x86_64 = "res://trace.dll"\n')
+        result=subprocess.run([editor,"--headless","--import"],cwd=copy,capture_output=True,timeout=60)
+        print("First import diagnostic",result.returncode)
+        print((copy/"offsets.txt").read_text()[:2100] if (copy/"offsets.txt").exists() else "missing trace")
 
 def native():
     require(sys.platform=="win32", "A native Windows runner is required")
@@ -234,6 +224,8 @@ def native():
             shutil.copyfile(dll,export/libs/dll.name)
             if variant=="template_release":
                 check_editor(editor,source)
+            (source/".godot").mkdir()
+            (source/".godot/extension_list.cfg").write_text("res://addons/observe/observe.gdextension\n")
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
                 log = root/"import.log"
                 result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
@@ -242,7 +234,7 @@ def native():
                     if False:
                         print(log.read_text(encoding="utf-8",errors="replace")[-2000:])
                     if False: subprocess.run(["powershell","-Command","Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 | Where-Object { $_.Message -like '*Godot*' } | Format-List Message"])
-                if result.returncode not in (0,0xc0000005): result.check_returncode()
+                result.check_returncode()
             identity={}
             for tracked in (True,False):
                 with tempfile.TemporaryDirectory() as tmp:
