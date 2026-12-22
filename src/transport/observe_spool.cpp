@@ -1157,6 +1157,13 @@ core::Status make_quarantine_space(const platform::FileDirectory &directory, uin
 
 } // namespace
 
+core::Status SpoolStore::recheck_root_locked() const {
+	// Keep using the pinned directory for actual I/O. Recheck the configured path as well:
+	// POSIX permits its permissions or an ancestor link to change while the handle is open.
+	platform::FileDirectory checked;
+	return checked.open_private(config_.directory).status;
+}
+
 platform::FileResult SpoolStore::quarantine_locked(const std::string &name,
 												   const platform::FileInfo &file) {
 	const auto cap = effective_quarantine_cap();
@@ -1165,6 +1172,18 @@ platform::FileResult SpoolStore::quarantine_locked(const std::string &name,
 		return directory_.remove(name, file);
 	}
 
+	// Quarantine is resolved by path. Make sure that path still refers to the pinned
+	// source before creating its child or pruning any earlier quarantined files.
+	platform::FileDirectory root;
+	const auto reopened = root.open_private(config_.directory);
+	if (!reopened.ok()) {
+		return reopened;
+	}
+	platform::FileInfo current;
+	const auto checked = root.inspect(name, current);
+	if (!checked.ok() || current != file) {
+		return checked.ok() ? platform::FileResult{changed_entry()} : checked;
+	}
 	platform::FileDirectory quarantine;
 	const auto opened = quarantine.open_private(quarantine_directory(), true);
 	if (!opened.ok()) {
@@ -1352,6 +1371,10 @@ platform::FileResult SpoolStore::write_locked(const std::string &name,
 											  std::span<const uint8_t> bytes,
 											  const platform::FileInfo *expected,
 											  platform::FileInfo &written) {
+	const auto root = recheck_root_locked();
+	if (!root.ok()) {
+		return {root};
+	}
 	// Bridge the store's snapshot to the platform's checked replacement. A new spool name must
 	// still be absent, even if an unrelated file appeared before write() inspected its target.
 	const auto check_expected = [&]() -> core::Status {
@@ -1388,6 +1411,18 @@ platform::FileResult SpoolStore::write_locked(const std::string &name,
 			result.status = checked.ok() ? changed_entry() : checked.status;
 		}
 		return result;
+	}
+	// A status-only writer or failed sync cannot establish that the current occupant is our
+	// envelope. Never roll back a file merely because its size matches.
+	if (config_.atomic_write_override || !result.ok()) {
+		std::vector<uint8_t> observed;
+		const auto read = directory_.read(name, bytes.size(), observed, &written);
+		if (!read.ok() ||
+			!std::equal(observed.begin(), observed.end(), bytes.begin(), bytes.end())) {
+			written = {};
+			result.status = read.ok() ? changed_entry() : read.status;
+			return result;
+		}
 	}
 	result.committed = true;
 	return result;
@@ -1511,6 +1546,10 @@ core::Status SpoolStore::read_entry(const std::string &filename,
 		return core::Status::failure(core::ErrorCode::PathRejected, "invalid spool filename");
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	const auto root = recheck_root_locked();
+	if (!root.ok()) {
+		return root;
+	}
 	const auto it = entries_.find(filename);
 	if (it == entries_.end()) {
 		return core::Status::failure(core::ErrorCode::Unavailable, "spool entry not found");
@@ -1545,9 +1584,18 @@ core::Status SpoolStore::remove(const std::string &filename) {
 		return core::Status::failure(core::ErrorCode::PathRejected, "invalid spool filename");
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	const auto root = recheck_root_locked();
+	if (!root.ok()) {
+		return root;
+	}
 	const auto it = entries_.find(filename);
 	if (it == entries_.end()) {
-		return {};
+		platform::FileInfo actual;
+		const auto checked = directory_.inspect(filename, actual);
+		if (checked.missing) {
+			return {};
+		}
+		return checked.ok() ? changed_entry() : checked.status;
 	}
 	const auto removed = directory_.remove(filename, it->second.file);
 	if (removed.committed || removed.missing) {
@@ -1592,6 +1640,10 @@ core::Status SpoolStore::quarantine_entry(const std::string &filename) {
 		return core::Status::failure(core::ErrorCode::PathRejected, "invalid spool filename");
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	const auto root = recheck_root_locked();
+	if (!root.ok()) {
+		return root;
+	}
 	const auto it = entries_.find(filename);
 	platform::FileInfo actual;
 	const auto checked = directory_.inspect(filename, actual);

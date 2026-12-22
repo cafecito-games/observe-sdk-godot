@@ -23,6 +23,9 @@
 #include <vector>
 #if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include "../windows/filesystem_fixture.h"
+#include "platform/observe_windows_sources.h"
 #endif
 
 namespace {
@@ -1161,10 +1164,152 @@ TEST_CASE("Default crash setup prepares private recovery storage before discover
 	}
 	SUBCASE("unsafe parent") {
 		TempDirGuard other("target");
+#if defined(_WIN32)
+		observe::test::make_junction(root, other.path);
+#else
 		std::filesystem::create_directory_symlink(other.path, root);
+#endif
 		coordinator.start_capture_and_recovery(config, {}, {}, true, 1);
 		CHECK(failed);
 		CHECK_FALSE(coordinator.is_handler_installed());
 		CHECK(std::filesystem::is_empty(other.path));
 	}
 }
+
+#if defined(_WIN32)
+namespace {
+// Run in a fresh copy of the test binary for each restart. Use the real platform
+// hooks, spool, ledger and coordinator. Only HTTP is replaced.
+void windows_recovery_phase(std::string_view phase, bool tracked) {
+	using namespace observe::platform;
+	const std::filesystem::path spool = tracked ? "tracked" : "minimal";
+	auto config = make_config(spool);
+	config.max_attempts = 1;
+	auto project = compute_project_identity(config.endpoint, config.project_id);
+	constexpr char recovery[] = "11111111-2222-4333-8444-555555555555";
+	constexpr char event[] = "0123456789abcdef0123456789abcdef";
+	constexpr char session[] = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb";
+	auto raw = spool / "recovery" / "raw";
+	auto name = windows_source_name(project, recovery);
+	FrozenSessionMetadata metadata;
+	metadata.project_identity = project;
+	metadata.common.release = "fixture@crash";
+	metadata.common.environment = "before-restart";
+	metadata.common.service = "original-service";
+	if (tracked) {
+		metadata.session_id = session;
+		metadata.session_started_seconds = 1710000000;
+	}
+	auto frozen = freeze_windows_crash(metadata, recovery, event);
+	std::vector<uint8_t> bytes(kWindowsArtifactLimit);
+	WindowsFault fault{0xc0000005, 17, 0x180000f00ULL, 1710000002000000ULL, 7};
+	auto size = encode_windows_minimum(bytes, frozen, fault);
+	REQUIRE(size > 0);
+	if (tracked) {
+		const uint64_t pcs[] = {fault.pc, 0x180000e01ULL, 0x180000b02ULL};
+		auto stack = encode_windows_stack(std::span(bytes).subspan(size),
+										  std::span(bytes).first(size), pcs, {});
+		REQUIRE(stack > 0);
+		size += stack;
+	}
+	bytes.resize(size);
+	if (phase == "offline") {
+		FileDirectory directory;
+		REQUIRE(directory.open_private(raw, true).ok());
+		REQUIRE(directory.write(name, bytes).ok());
+		REQUIRE(
+			directory.write(windows_source_name(project, session), std::span(bytes).first(5)).ok());
+		REQUIRE(directory.write(windows_source_name("unrelated", recovery), bytes).ok());
+	}
+	auto http = std::make_shared<ScriptedHttpAdapter>();
+	http->mode = phase == "offline" ? 0 : phase == "lost" ? -1 : 200;
+	ObserveRuntimeHub hub;
+	hub.set_backend_sink(create_delivery_engine_backend_sink(http));
+	REQUIRE(hub.initialize(config).ok());
+	REQUIRE(hub.wait_for_startup_recovery_for_testing(10000U));
+	(void)hub.flush(3000U);
+	REQUIRE(hub.shutdown(3000U).ok());
+	int deliveries = 0, session_posts = 0;
+	for (const auto &req : http->snapshot_requests()) {
+		const auto &body = req.body_text;
+		if (body.find(event) == std::string::npos)
+			continue;
+		++deliveries;
+		CHECK(body.find("fixture@crash") != std::string::npos);
+		CHECK(body.find("before-restart") != std::string::npos);
+		CHECK(body.find(std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size())) !=
+			  std::string::npos);
+		const auto pc = body.find("0x180000f00");
+		const auto oldest = body.find("0x180000b02");
+		CHECK(pc != std::string::npos);
+		if (tracked)
+			CHECK(oldest < body.find("0x180000e01"));
+		else
+			CHECK(oldest == std::string::npos);
+		if (body.find("\"status\":\"crashed\"") != std::string::npos) {
+			CHECK(body.find(session) != std::string::npos);
+			++session_posts;
+		}
+	}
+	const bool acknowledged = phase == "online" || phase == "clean";
+	if (phase == "clean")
+		CHECK(deliveries == 0);
+	else
+		CHECK(deliveries >= 1);
+	if (tracked && !acknowledged)
+		CHECK(session_posts == 1);
+	else
+		CHECK(session_posts == 0);
+	RecoveryLedger ledger(spool / "recovery");
+	REQUIRE(ledger.initialize().status.ok());
+	auto entry = ledger.find_entry(recovery);
+	REQUIRE(entry);
+	CHECK(entry->frozen_event_id == event);
+	CHECK((entry->state == RecoveryLedgerState::Acknowledged) == acknowledged);
+	CHECK(std::filesystem::exists(raw / name) == !acknowledged);
+	CHECK(std::filesystem::exists(raw / windows_source_name("unrelated", recovery)));
+	CHECK(std::filesystem::exists(spool / "recovery" / "quarantine" /
+								  windows_source_name(project, session)));
+	CHECK(count_env_files(spool) == (acknowledged ? 0 : 1));
+}
+} // namespace
+TEST_CASE("Windows_recovery_process") {
+	constexpr const char *phases[] = {"offline", "lost", "online", "clean"};
+	// The parent's private scratch directory is the working directory in every child.
+	if (const char *stage = std::getenv("OBSERVE_TEST_RECOVERY_PHASE")) {
+		REQUIRE(std::find(std::begin(phases), std::end(phases), std::string_view(stage)) !=
+				std::end(phases));
+		windows_recovery_phase(stage, true);
+		windows_recovery_phase(stage, false);
+		return;
+	}
+	TempDirGuard tmp("restart");
+	std::wstring executable(32768, 0);
+	auto length = GetModuleFileNameW(nullptr, executable.data(), executable.size());
+	REQUIRE(length > 0);
+	REQUIRE(length < executable.size());
+	executable.resize(length);
+	for (auto phase : phases) {
+		CAPTURE(phase);
+		STARTUPINFOW startup{};
+		startup.cb = sizeof startup;
+		PROCESS_INFORMATION child{};
+		auto line = L"\"" + executable + L"\" --test-case=Windows_recovery_process";
+		REQUIRE(SetEnvironmentVariableA("OBSERVE_TEST_RECOVERY_PHASE", phase));
+		BOOL created = CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE, 0,
+									  nullptr, tmp.path.c_str(), &startup, &child);
+		REQUIRE(SetEnvironmentVariableA("OBSERVE_TEST_RECOVERY_PHASE", nullptr));
+		REQUIRE(created);
+		CloseHandle(child.hThread);
+		auto wait = WaitForSingleObject(child.hProcess, 45000);
+		if (wait != WAIT_OBJECT_0)
+			TerminateProcess(child.hProcess, 100);
+		DWORD code = 0;
+		auto read = GetExitCodeProcess(child.hProcess, &code);
+		CloseHandle(child.hProcess);
+		REQUIRE(wait == WAIT_OBJECT_0);
+		REQUIRE(read);
+		REQUIRE(code == 0);
+	}
+}
+#endif

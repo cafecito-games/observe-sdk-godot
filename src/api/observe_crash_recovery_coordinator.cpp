@@ -465,7 +465,6 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 		emit_provider_update(make_inactive_crash_provider_update(effective_lifecycle_generation));
 	}
 
-#if !defined(_WIN32)
 	// 2. Attach live platform callbacks (for example, Android JNI recovery notifications)
 	// cleanly after verifying no stale shutdown intervened.
 	if (snapshot.hooks.attach_live_callbacks) {
@@ -491,8 +490,6 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 			}
 		}
 	}
-
-#endif
 
 	// 3. Schedule off-game-thread discovery, ledger staging, spool reconciliation, and enqueue.
 	if (snapshot.recovery_root.empty() || !snapshot.sink) {
@@ -1109,7 +1106,9 @@ void CrashRecoveryCoordinator::run_startup_recovery_worker(RuntimeSnapshot snaps
 }
 
 // The live callback handles Android JNI notifications. Windows only recovers at startup.
-#if !defined(_WIN32)
+#if defined(_WIN32)
+void CrashRecoveryCoordinator::process_live_artifact_notification(uint64_t, const std::string &) {}
+#else
 void CrashRecoveryCoordinator::process_live_artifact_notification(
 	uint64_t expected_generation, const std::string &artifact_path) {
 	if (artifact_path.empty()) {

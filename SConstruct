@@ -316,6 +316,7 @@ def mingw_thread_runtime(env, build_root, shared=False):
 
 
 def build_windows_test_library(env, build_root, sources):
+    env.AppendUnique(CPPDEFINES=["OBSERVE_WINDOWS_CANDIDATE"])
     # Match the Windows DLL's MinGW-w64 POSIX threading model and static runtime.
     prefix = "x86_64-w64-mingw32-"
     env.Replace(

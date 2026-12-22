@@ -140,7 +140,7 @@ public:
 			bool allow_eviction = true, std::string_view recovery_id = {},
 			bool has_session = false);
 
-	// Reads and validates a spooled envelope by basename without following symlinks.
+	// Reads the tracked snapshot by basename without following links. Clears output on failure.
 	[[nodiscard]] core::Status read_entry(const std::string &filename,
 										  std::vector<uint8_t> &bytes_out) const;
 
@@ -154,8 +154,8 @@ public:
 	// Atomically removes a committed spool entry and syncs the spool directory.
 	[[nodiscard]] core::Status remove(const std::string &filename);
 
-	// Quarantines an unreadable or corrupted spool entry (or removes it if non-regular/missing)
-	// and updates active spool accounting.
+	// Rechecks corruption before quarantine. Access errors and replaced files are preserved.
+	// Active accounting changes only after a committed mutation or confirmed absence.
 	[[nodiscard]] core::Status quarantine_entry(const std::string &filename);
 
 	// Returns current active entries sorted by ascending persisted sequence (FIFO replay order).
@@ -178,6 +178,7 @@ private:
 	};
 	using Entries = std::map<std::string, ActiveEntry>;
 
+	[[nodiscard]] core::Status recheck_root_locked() const;
 	[[nodiscard]] platform::FileResult quarantine_locked(const std::string &name,
 														 const platform::FileInfo &file);
 	[[nodiscard]] platform::FileResult write_locked(const std::string &name,
