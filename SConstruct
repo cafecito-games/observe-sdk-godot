@@ -41,7 +41,13 @@ def parse_bool_arg(name, default):
 
 
 tests_only = parse_bool_arg("tests_only", False)
+windows_candidate = parse_bool_arg("windows_candidate", False)
 windows_symbols = parse_bool_arg("windows_symbols", False)
+if windows_candidate:
+    if os.environ.get("OBSERVE_RELEASE_VERSION"):
+        print("ERROR: Internal Windows candidates cannot be built as release payloads.")
+        Exit(2)
+    windows_symbols = True
 if windows_symbols:
     if (
         tests_only
@@ -253,7 +259,13 @@ def build_core_libraries(
     )
     platform_lib = lib_env.StaticLibrary(
         target=os.path.join(lib_dir, "observe_platform"),
-        source=make_variant_objs(lib_env, collect_sources("src/platform"), obj_root),
+        source=make_variant_objs(
+            lib_env, [
+                node for node in collect_sources("src/platform")
+                if base_env.get("platform") != "windows"
+                or not str(node).endswith(("observe_crash_linux.cpp", "observe_crash_android.cpp"))
+            ], obj_root,
+        ),
     )
 
     result = {
@@ -488,6 +500,7 @@ else:
     for observe_only_key in (
         "tests_only",
         "windows_symbols",
+        "windows_candidate",
         "use_asan",
         "use_tsan",
         "use_libunwind",
@@ -514,6 +527,8 @@ else:
         REPO_ROOT, "build", f"{plat}-{arch}{sim_suffix}-{target_mode}"
     )
     build_root = default_build_root + ("-symbols" if windows_symbols else "")
+    if windows_candidate:
+        build_root = os.path.join(REPO_ROOT, "build", "windows-candidate", target_mode)
     SConsignFile(os.path.join(build_root, ".sconsign.dblite"))
 
     observe_env = env.Clone()
@@ -561,10 +576,14 @@ else:
     elif plat == "windows":
         if windows_symbols:
             observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id,--no-insert-timestamp"])
-        observe_env.Append(CPPDEFINES=["OBSERVE_NOOP_RUNTIME"])
+        if windows_candidate:
+            observe_env.Append(CPPDEFINES=["OBSERVE_WINDOWS_CANDIDATE"])
+            observe_env.AppendUnique(LIBS=["winhttp", "advapi32", "psapi"])
+        else:
+            observe_env.Append(CPPDEFINES=["OBSERVE_NOOP_RUNTIME"])
         observe_env.AppendUnique(LIBS=["bcrypt"])
 
-    is_noop = plat == "windows"
+    is_noop = plat == "windows" and not windows_candidate
     libs = None
     if not is_noop:
         libs = build_core_libraries(
