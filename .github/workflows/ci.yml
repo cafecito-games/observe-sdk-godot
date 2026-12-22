@@ -8,13 +8,20 @@ on:
         description: "Reviewed branch revision to run"
         required: true
         type: string
+      mode:
+        description: Which native proof to run
+        type: choice
+        options: [storage, symbols]
+        default: storage
 permissions:
+  actions: read
   contents: read
 concurrency:
   group: storage-${{ inputs.revision }}
   cancel-in-progress: false
 jobs:
   build:
+    if: inputs.mode == 'storage'
     name: Windows Core Test Build
     runs-on: ubuntu-24.04
     steps:
@@ -75,3 +82,41 @@ jobs:
                   except subprocess.TimeoutExpired:
                       print("TIMEOUT", name)
           PY
+  windows-symbol-smoke:
+    name: Windows Symbol Runtime and Native Upload
+    runs-on: windows-2025
+    timeout-minutes: 15
+    if: inputs.mode == 'symbols'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-symbol-runtimes
+          run-id: 50946433990
+          github-token: ${{ github.token }}
+          path: build/windows-symbols
+          merge-multiple: true
+      - name: Load each stripped DLL in Godot without its debug companion
+        run: |
+          ./scripts/fetch-deps.sh godot-windows-editor
+          godot=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
+          for variant in template_debug template_release; do
+            ./scripts/test-windows-noop.sh "${godot}" \
+              "build/windows-symbols/${variant}/runtime/libobserve.windows.${variant}.x86_64.dll"
+          done
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dll-debug-files
+          run-id: 50946433990
+          github-token: ${{ github.token }}
+          path: build/windows-symbols
+      - name: Verify Windows CLI against the Windows server
+        run: |
+          OBSERVE_GIT_BASH="$(cygpath -am /usr/bin/bash.exe)" python scripts/test_windows_difs.py
+
