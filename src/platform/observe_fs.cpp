@@ -1,238 +1,392 @@
 // Copyright (c) 2026 Cafecito Games LLC
 // SPDX-License-Identifier: MIT
 
-#include "platform/observe_fs.h"
-
+#include "platform/observe_fs_native.h"
 #include "platform/observe_random.h"
 
+#include <algorithm>
 #include <array>
-#include <cerrno>
-#include <cstdio>
-#include <cstring>
-#include <fcntl.h>
-#include <string>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <limits>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace observe::platform {
 
+using namespace fs_detail;
+
 namespace {
 
-std::string format_errno_message(int error_number) {
-	char buffer[128] = {};
-#if defined(_GNU_SOURCE) && !defined(__ANDROID__) && !defined(__APPLE__)
-	const char *result = ::strerror_r(error_number, buffer, sizeof(buffer));
-	if (result != nullptr && result[0] != '\0') {
-		return std::string(result);
-	}
-#else
-	if (::strerror_r(error_number, buffer, sizeof(buffer)) == 0 && buffer[0] != '\0') {
-		return std::string(buffer);
-	}
-#endif
-	return "errno " + std::to_string(error_number);
-}
-
-std::string to_lowercase_hex(std::span<const uint8_t> bytes) {
-	static constexpr char kHexDigits[] = "0123456789abcdef";
-	std::string out;
-	out.resize(bytes.size() * 2U);
-	for (std::size_t index = 0; index < bytes.size(); ++index) {
-		out[index * 2U] = kHexDigits[(bytes[index] >> 4U) & 0x0FU];
-		out[index * 2U + 1U] = kHexDigits[bytes[index] & 0x0FU];
-	}
-	return out;
-}
-
-bool sync_descriptor_durable(int fd) noexcept {
-#if defined(__APPLE__)
-	if (::fcntl(fd, F_FULLFSYNC) == 0) {
+#if defined(_WIN32)
+bool safe_component(std::wstring_view name) {
+	if (name.empty() || name == L".") {
 		return true;
 	}
-	if (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY) {
-		return ::fsync(fd) == 0;
+	if (name.back() == L'.' || name.back() == L' ' || name.size() > 255 ||
+		name.find_first_of(L"<>:\"|?*") != name.npos ||
+		std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < 32; })) {
+		return false;
 	}
-	return false;
+	auto base = name.substr(0, name.find_first_of(L". "));
+	auto matches = [base](const wchar_t *device) {
+		return ::CompareStringOrdinal(base.data(), static_cast<int>(base.size()), device, -1,
+									  TRUE) == CSTR_EQUAL;
+	};
+	if (matches(L"CON") || matches(L"PRN") || matches(L"AUX") || matches(L"NUL") ||
+		matches(L"CONIN$") || matches(L"CONOUT$")) {
+		return false;
+	}
+	if (base.size() == 4 && std::wstring_view(L"0123456789¹²³").find(base.back()) != base.npos) {
+		const auto prefix = base.substr(0, 3);
+		return ::CompareStringOrdinal(prefix.data(), 3, L"COM", 3, TRUE) != CSTR_EQUAL &&
+			   ::CompareStringOrdinal(prefix.data(), 3, L"LPT", 3, TRUE) != CSTR_EQUAL;
+	}
+	return true;
+}
 #else
-	return ::fsync(fd) == 0;
+// Strict UTF-8, independent of the process locale. Exclude overlong forms and surrogate values.
+bool valid_utf8(std::string_view value) {
+	while (!value.empty()) {
+		const auto first = static_cast<uint8_t>(value.front());
+		value.remove_prefix(1);
+		if (first < 0x80) {
+			continue;
+		}
+		const unsigned count = first < 0xe0 ? 1 : (first < 0xf0 ? 2 : 3);
+		if (first < 0xc2 || first > 0xf4 || value.size() < count) {
+			return false;
+		}
+		const auto second = static_cast<uint8_t>(value.front());
+		if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0) ||
+			(first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90)) {
+			return false;
+		}
+		for (unsigned i = 0; i < count; ++i) {
+			if ((value[i] & 0xc0) != 0x80) {
+				return false;
+			}
+		}
+		value.remove_prefix(count);
+	}
+	return true;
+}
 #endif
-}
 
-bool contains_embedded_nul(const std::filesystem::path &path) noexcept {
-	return path.native().find('\0') != std::filesystem::path::string_type::npos;
-}
-
-bool has_parent_traversal_component(const std::filesystem::path &path) {
-	for (const auto &component : path) {
-		if (component == "..") {
-			return true;
-		}
+bool safe_path(const Path &path) {
+	const auto &value = path.native();
+	if (value.empty() || value.find(Path::value_type{}) != value.npos) {
+		return false;
 	}
-	return false;
-}
-
-bool is_strictly_within_root(const std::filesystem::path &canonical_path,
-							 const std::filesystem::path &canonical_root) {
-	auto root_it = canonical_root.begin();
-	auto path_it = canonical_path.begin();
-	for (; root_it != canonical_root.end(); ++root_it, ++path_it) {
-		if (path_it == canonical_path.end()) {
-			return false;
-		}
-		if (*root_it != *path_it) {
+#if defined(_WIN32)
+	if (value.size() >= 32763 || path.has_root_name() != path.has_root_directory() ||
+		(path.has_root_name() && (value[1] != L':' || !((value[0] >= L'A' && value[0] <= L'Z') ||
+														(value[0] >= L'a' && value[0] <= L'z'))))) {
+		return false;
+	}
+	for (const auto &component : path.relative_path()) {
+		if (!safe_component(component.native())) {
 			return false;
 		}
 	}
-	return path_it != canonical_path.end();
+#else
+	if (!valid_utf8(value)) {
+		return false;
+	}
+#endif
+	return std::none_of(path.begin(), path.end(), [](const Path &part) { return part == ".."; });
+}
+
+bool child_path(std::string_view name, Path &out) {
+	return name != "." && name.find_first_of("/\\") == name.npos && path_from_utf8(name, out).ok();
+}
+
+FileResult make_temp(const Directory &directory, std::span<const uint8_t> bytes, Path &name,
+					 FileInfo &created) {
+	std::array<uint8_t, 16> random{};
+	const auto status = fill_secure_random_bytes(random);
+	if (!status.ok()) {
+		return {status};
+	}
+	std::string temp = ".tmp-";
+	constexpr char digits[] = "0123456789abcdef";
+	for (uint8_t byte : random) {
+		temp += digits[byte >> 4];
+		temp += digits[byte & 15];
+	}
+	name = temp;
+	return create_temp(directory, name, bytes, created);
+}
+
+FileResult sync_committed(const Directory &directory) {
+	auto result = sync_directory(directory);
+	result.committed = true;
+	return result;
+}
+
+bool contained(const Path &path, const Path &root) {
+	auto it = path.begin();
+	for (const auto &part : root) {
+		if (part.empty()) {
+			continue;
+		}
+		if (it == path.end() || part != *it++) {
+			return false;
+		}
+	}
+	return it != path.end();
 }
 
 } // namespace
 
-core::Status atomic_write_file(const std::filesystem::path &target_path,
-							   std::span<const uint8_t> data) {
-	if (target_path.empty() || contains_embedded_nul(target_path) || !target_path.has_filename()) {
-		return core::Status::failure(core::ErrorCode::InvalidArgument,
-									 "Target path must specify a valid file name");
+Status path_from_utf8(std::string_view input, Path &out) {
+	out.clear();
+#if defined(_WIN32)
+	if (input.empty() || input.size() > std::numeric_limits<int>::max()) {
+		return rejected().status;
 	}
-	const std::filesystem::path file_name = target_path.filename();
-	if (file_name == "." || file_name == "..") {
-		return core::Status::failure(core::ErrorCode::InvalidArgument,
-									 "Target path must not end with '.' or '..'");
+	const auto size = static_cast<int>(input.size());
+	const int count =
+		::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), size, nullptr, 0);
+	if (count <= 0 || count >= 32763) {
+		return rejected().status;
 	}
-
-	std::filesystem::path parent_dir = target_path.parent_path();
-	if (parent_dir.empty()) {
-		parent_dir = ".";
+	std::wstring value(count, 0);
+	if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), size, value.data(),
+							  count) != count) {
+		return rejected().status;
 	}
-
-	std::array<uint8_t, 16> random_bytes{};
-	const core::Status random_status = fill_secure_random_bytes(random_bytes);
-	if (!random_status.ok()) {
-		return random_status;
+	Path path(std::move(value));
+#else
+	Path path(input);
+#endif
+	if (!safe_path(path)) {
+		return rejected().status;
 	}
-
-	const std::filesystem::path temp_path = parent_dir / (".tmp-" + to_lowercase_hex(random_bytes));
-
-	const int fd =
-		::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-	if (fd < 0) {
-		return core::Status::failure(core::ErrorCode::IoError, "Failed to create temporary file: " +
-																   format_errno_message(errno));
-	}
-
-	std::size_t written = 0;
-	while (written < data.size()) {
-		const ssize_t count = ::write(fd, data.data() + written, data.size() - written);
-		if (count > 0) {
-			written += static_cast<std::size_t>(count);
-			continue;
-		}
-		if (count == -1 && errno == EINTR) {
-			continue;
-		}
-		const int saved_errno = (count == 0) ? EIO : errno;
-		::close(fd);
-		::unlink(temp_path.c_str());
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to write temporary file: " +
-										 format_errno_message(saved_errno));
-	}
-
-	if (!sync_descriptor_durable(fd)) {
-		const int saved_errno = errno;
-		::close(fd);
-		::unlink(temp_path.c_str());
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to sync temporary file: " +
-										 format_errno_message(saved_errno));
-	}
-
-	if (::close(fd) != 0) {
-		const int saved_errno = errno;
-		::unlink(temp_path.c_str());
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to close temporary file: " +
-										 format_errno_message(saved_errno));
-	}
-
-	if (::rename(temp_path.c_str(), target_path.c_str()) != 0) {
-		const int saved_errno = errno;
-		::unlink(temp_path.c_str());
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to rename temporary file into place: " +
-										 format_errno_message(saved_errno));
-	}
-
-	const int dir_fd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (dir_fd < 0) {
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to open parent directory for sync: " +
-										 format_errno_message(errno));
-	}
-
-	const bool dir_synced = sync_descriptor_durable(dir_fd);
-	const int saved_errno = errno;
-	::close(dir_fd);
-	if (!dir_synced) {
-		return core::Status::failure(core::ErrorCode::IoError,
-									 "Failed to sync parent directory: " +
-										 format_errno_message(saved_errno));
-	}
-
-	return core::Status::success();
+	out = std::move(path);
+	return {};
 }
 
-core::Status validate_contained_path(const std::filesystem::path &candidate,
-									 const std::vector<std::filesystem::path> &approved_roots,
-									 std::filesystem::path &canonical_out) {
-	canonical_out.clear();
+Status path_to_utf8(const Path &input, std::string &out) {
+	out.clear();
+	if (!safe_path(input)) {
+		return rejected().status;
+	}
+#if defined(_WIN32)
+	const int length = static_cast<int>(input.native().size());
+	const int size = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.c_str(), length,
+										   nullptr, 0, nullptr, nullptr);
+	if (!size) {
+		return rejected().status;
+	}
+	out.resize(size);
+	if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input.c_str(), length, out.data(),
+							  size, nullptr, nullptr) != size) {
+		out.clear();
+		return rejected().status;
+	}
+#else
+	out = input.native();
+#endif
+	return {};
+}
 
-	if (candidate.empty() || contains_embedded_nul(candidate)) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Candidate path is empty or contains invalid bytes");
+FileResult FileDirectory::open_impl(const Path &path, bool create, bool require_private) {
+	directory_.reset();
+	std::string checked;
+	if (!path_to_utf8(path, checked).ok()) {
+		return rejected();
 	}
-	if (approved_roots.empty()) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "No approved root directories configured");
-	}
-	if (has_parent_traversal_component(candidate)) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Candidate path contains forbidden parent traversal");
-	}
-
 	std::error_code ec;
-	const std::filesystem::path canonical_candidate = std::filesystem::canonical(candidate, ec);
-	if (ec || canonical_candidate.empty()) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Candidate path could not be canonicalized");
+	const auto absolute = std::filesystem::absolute(path, ec).lexically_normal();
+	if (ec || !absolute.is_absolute() || !safe_path(absolute)) {
+		return rejected();
 	}
+	return open_directory(absolute, create, require_private, directory_);
+}
 
-	struct stat file_stat = {};
-	if (::lstat(canonical_candidate.c_str(), &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "Candidate path must resolve to a regular file");
+FileResult FileDirectory::open(const Path &path, bool create) {
+	return open_impl(path, create, false);
+}
+
+FileResult FileDirectory::open_private(const Path &path, bool create) {
+	return open_impl(path, create, true);
+}
+
+FileResult FileDirectory::sync() const {
+	return directory_ ? sync_directory(*directory_) : rejected();
+}
+
+FileResult FileDirectory::inspect(std::string_view name, FileInfo &out) const {
+	out = {};
+	Path path;
+	if (!directory_ || !child_path(name, path)) {
+		return rejected();
 	}
+	return metadata(*directory_, path, out);
+}
 
-	for (const std::filesystem::path &root : approved_roots) {
-		if (root.empty() || contains_embedded_nul(root)) {
+FileResult FileDirectory::scan(std::size_t limit, std::vector<FileEntry> &out) const {
+	out.clear();
+	if (!directory_) {
+		return rejected();
+	}
+	std::vector<Path> names;
+	auto result = list_names(*directory_, limit, names);
+	if (!result.ok() && result.status.code != ErrorCode::SizeLimitExceeded) {
+		return result;
+	}
+	for (const auto &path : names) {
+		auto &entry = out.emplace_back();
+		entry.result =
+			path_to_utf8(path, entry.name).ok() ? inspect(entry.name, entry.info) : rejected();
+	}
+	return result;
+}
+
+FileResult FileDirectory::read(std::string_view name, std::size_t limit,
+							   std::vector<uint8_t> &bytes, const FileInfo *expected,
+							   FileInfo *actual, bool tail) const {
+	bytes.clear();
+	Path path;
+	FileInfo info;
+	std::vector<uint8_t> buffer;
+	auto result = directory_ && child_path(name, path)
+					  ? read_file(*directory_, path, expected, tail, limit, buffer, info)
+					  : rejected();
+	if (result.ok()) {
+		bytes = std::move(buffer);
+	}
+	if (actual) {
+		*actual = result.ok() ? info : FileInfo{};
+	}
+	return result;
+}
+
+FileResult FileDirectory::probe() const {
+	if (!directory_) {
+		return rejected();
+	}
+	Path temp;
+	FileInfo info;
+	auto result = make_temp(*directory_, {}, temp, info);
+	return result.ok() ? remove_file(*directory_, temp, info) : result;
+}
+
+FileResult FileDirectory::write(std::string_view name, std::span<const uint8_t> bytes,
+								const FileWriteHooks &hooks) const {
+	Path target;
+	if (!directory_ || !child_path(name, target)) {
+		return rejected();
+	}
+	FileInfo original;
+	auto before = metadata(*directory_, target, original);
+	if (!before.ok() && !before.missing) {
+		return before;
+	}
+	if (before.ok() && !original.regular) {
+		return original.directory
+				   ? FileResult{Status::failure(ErrorCode::IoError, "Target is a directory")}
+				   : rejected();
+	}
+	Path temp;
+	FileInfo info;
+	auto result = make_temp(*directory_, bytes, temp, info);
+	if (!result.ok()) {
+		return result;
+	}
+	if (hooks.before_replace) {
+		result.status = hooks.before_replace();
+	}
+	if (result.ok()) {
+		result = move_file(*directory_, temp, info, *directory_, target, &original);
+	}
+	if (!result.ok()) {
+		const auto cleanup = remove_file(*directory_, temp, info);
+		if (!cleanup.ok() && !cleanup.missing) {
+			result.status.message += " (temporary cleanup failed)";
+		}
+		return result;
+	}
+	result = sync_committed(*directory_);
+	if (result.ok() && hooks.after_replace) {
+		result.status = hooks.after_replace();
+	}
+	return result;
+}
+
+FileResult FileDirectory::move(std::string_view name, const FileInfo &expected,
+							   const FileDirectory &destination, std::string_view new_name) const {
+	Path source, target;
+	if (!directory_ || !destination.directory_ || !expected.regular || !child_path(name, source) ||
+		!child_path(new_name, target)) {
+		return rejected();
+	}
+	auto result =
+		move_file(*directory_, source, expected, *destination.directory_, target, nullptr);
+	if (!result.ok()) {
+		return result;
+	}
+	auto dest_sync = sync_committed(*destination.directory_);
+	auto source_sync = sync_committed(*directory_);
+	return dest_sync.ok() ? source_sync : dest_sync;
+}
+
+FileResult FileDirectory::remove(std::string_view name, const FileInfo &expected) const {
+	Path path;
+	if (!directory_ || expected.directory || !child_path(name, path)) {
+		return rejected();
+	}
+	auto result = remove_file(*directory_, path, expected);
+	return result.ok() ? sync_committed(*directory_) : result;
+}
+
+Status atomic_write_file(const Path &target_path, std::span<const uint8_t> data) {
+	std::string name;
+	if (!path_to_utf8(target_path.filename(), name).ok() || name == ".") {
+		return Status::failure(ErrorCode::InvalidArgument, "Target must specify a valid file name");
+	}
+	FileDirectory directory;
+	const auto result =
+		directory.open(target_path.has_parent_path() ? target_path.parent_path() : ".");
+	return result.ok() ? directory.write(name, data).status : result.status;
+}
+
+Status validate_contained_path(const Path &candidate, const std::vector<Path> &approved_roots,
+							   Path &canonical_out) {
+	canonical_out.clear();
+	std::string name;
+	if (!safe_path(candidate) || approved_roots.empty()) {
+		return rejected().status;
+	}
+	std::error_code ec;
+#if defined(_WIN32)
+	const auto resolved = std::filesystem::absolute(candidate, ec).lexically_normal();
+#else
+	const auto resolved = std::filesystem::canonical(candidate, ec);
+#endif
+	if (ec || !path_to_utf8(resolved.filename(), name).ok()) {
+		return rejected().status;
+	}
+	for (const auto &root : approved_roots) {
+		if (!safe_path(root)) {
 			continue;
 		}
-		std::error_code root_ec;
-		const std::filesystem::path canonical_root = std::filesystem::canonical(root, root_ec);
-		if (root_ec || canonical_root.empty()) {
-			continue;
-		}
-		if (!std::filesystem::is_directory(canonical_root, root_ec) || root_ec) {
-			continue;
-		}
-		if (is_strictly_within_root(canonical_candidate, canonical_root)) {
-			canonical_out = canonical_candidate;
-			return core::Status::success();
+#if defined(_WIN32)
+		const auto base = std::filesystem::absolute(root, ec).lexically_normal();
+#else
+		const auto base = std::filesystem::canonical(root, ec);
+#endif
+		if (!ec && contained(resolved, base)) {
+			FileDirectory dir;
+			FileInfo info;
+			if (dir.open(resolved.parent_path()).ok() && dir.inspect(name, info).ok() &&
+				info.regular) {
+				canonical_out = resolved;
+				return {};
+			}
 		}
 	}
-
-	return core::Status::failure(core::ErrorCode::PathRejected,
-								 "Candidate path resolves outside all approved root directories");
+	return rejected().status;
 }
 
 } // namespace observe::platform
