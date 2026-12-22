@@ -187,6 +187,14 @@ The configuration and storage suites still depend on POSIX filesystem operations
 and the automatic metrics suite needs Windows resident memory reporting.
 The normal Linux and macOS builds continue to discover all host suites.
 
+With Ubuntu 24.04's MinGW GCC `13-posix`, SCons links
+`src/platform/observe_mingw_thread_runtime.cpp` directly into both the test
+executables and the Windows SDK DLL. It registers C++ thread cleanup before
+the compiler allocates emulated thread-local storage. Otherwise, a worker can
+free that storage before its C++ destructors run. When changing the toolchain,
+exercise `observe_test_thread_runtime.exe` and `observe_test_records_scope.exe`
+repeatedly on Windows to check thread exit and concurrent scope operations.
+
 ### Windows x86_64 (temporary no-op library)
 
 Cross-compile on Ubuntu 24.04 with `g++-mingw-w64-x86-64-posix`

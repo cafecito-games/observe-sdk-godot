@@ -5,6 +5,7 @@ import os
 import platform as py_platform
 import re
 import runpy
+import subprocess
 import sys
 
 import SCons.Defaults
@@ -61,8 +62,15 @@ if not use_libunwind and require_libunwind is True:
     Exit(2)
 
 
+MINGW_THREAD_RUNTIME = "src/platform/observe_mingw_thread_runtime.cpp"
+
+
 def collect_sources(rel_dir):
-    return sorted(Glob(os.path.join(rel_dir, "*.cpp")), key=lambda node: str(node))
+    # The MinGW startup object belongs directly in the final link, never in a platform archive.
+    return sorted(
+        (src for src in Glob(os.path.join(rel_dir, "*.cpp")) if str(src) != MINGW_THREAD_RUNTIME),
+        key=str,
+    )
 
 
 def collect_objc_sources(rel_dir):
@@ -257,6 +265,17 @@ def build_core_libraries(
     return result
 
 
+def mingw_thread_runtime(env, build_root, shared=False):
+    # Match the affected Ubuntu 24.04 compiler, including its POSIX thread model.
+    version = subprocess.check_output([env["CXX"], "-dumpversion"], text=True).strip()
+    if version != "13-posix":
+        return []
+    env.AppendUnique(LINKFLAGS=["-Wl,--wrap=__emutls_get_address"])
+    return make_variant_objs(
+        env, [File(MINGW_THREAD_RUNTIME)], os.path.join(build_root, "obj"), shared=shared
+    )
+
+
 def build_windows_test_library(env, build_root, sources):
     # Match the Windows DLL's MinGW-w64 POSIX threading model and static runtime.
     prefix = "x86_64-w64-mingw32-"
@@ -269,9 +288,9 @@ def build_windows_test_library(env, build_root, sources):
         PROGSUFFIX=".exe",
     )
     env.AppendUnique(LINKFLAGS=["-static"], LIBS=["bcrypt"])
+    apply_observe_warnings(env)
     lib_env = env.Clone()
     lib_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
-    apply_observe_warnings(lib_env)
     objects = make_variant_objs(lib_env, [File(path) for path in sources], os.path.join(build_root, "obj"))
     return lib_env.StaticLibrary(
         target=os.path.join(build_root, "lib", "observe_windows_tests"), source=objects
@@ -361,7 +380,7 @@ if tests_only:
     host_env.AppendUnique(CCFLAGS=["-g", "-O0"])
     if windows:
         targets = list(build_windows_test_library(host_env, build_root, windows["LIBRARY_SOURCES"]))
-        link_libs = targets.copy()
+        link_libs = mingw_thread_runtime(host_env, build_root) + targets
     else:
         configure_host_platform_flags(host_env)
         apply_sanitizers(host_env)
@@ -535,6 +554,8 @@ else:
         obj_root,
         shared=(plat != "ios"),
     )
+    if plat == "windows":
+        api_objs.extend(mingw_thread_runtime(api_env, build_root, shared=True))
     if plat in ("linux", "windows"):
         godot_cpp_nodes = [lib for lib in env.get("LIBS", []) if isinstance(lib, SCons.Node.Node)]
         if godot_cpp_nodes:
