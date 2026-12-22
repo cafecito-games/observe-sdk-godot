@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 3c2e63927c4ceb9137622964f162569701fc4f12
+          ref: 0083ad9f666aa8f79f7e82dc5c962d5e71ea85fb
           persist-credentials: false
       - run: |
           sudo apt-get update -qq
