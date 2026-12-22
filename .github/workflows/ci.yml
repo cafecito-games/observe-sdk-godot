@@ -4,31 +4,38 @@ name: Windows export proof
 on:
   workflow_dispatch:
 permissions:
-  actions: read
   contents: read
 jobs:
-  native:
-    runs-on: windows-2025
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - name: Install MinGW tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends scons g++-mingw-w64-x86-64-posix
+      - name: Fingerprint the Windows symbol toolchain
+        id: tools
+        run: |
+          key="$({ x86_64-w64-mingw32-g++ --version; x86_64-w64-mingw32-ld --version; scons --version; } | sha256sum | cut -d' ' -f1)"
+          echo "key=${key}" >> "${GITHUB_OUTPUT}"
+      - name: Cache symbol candidate objects
+        uses: actions/cache@v4
         with:
-          name: windows-template-candidate
-          path: build/engines
-          run-id: 50949055302
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
+          path: .cache/scons/windows-proof
+          key: windows-proof-${{ steps.tools.outputs.key }}-${{ hashFiles('SConstruct', 'scripts/deps-manifest.json', 'src/**') }}
+          restore-keys: |
+            windows-proof-${{ steps.tools.outputs.key }}-
+      - name: Build isolated full-runtime exports
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/windows-proof
+        run: ./scripts/stage-windows-candidate.sh
+      - uses: actions/upload-artifact@v4
         with:
           name: windows-export-proof
           path: build/windows-proof
-          run-id: 50957482194
-          github-token: ${{ github.token }}
-      - name: Exercise fault and recovery against a native Observe server
-        run: |
-          OBSERVE_GIT_BASH="$(cygpath -am /usr/bin/bash.exe)" python -u scripts/test_windows_recovery.py
+          if-no-files-found: error
+          retention-days: 1

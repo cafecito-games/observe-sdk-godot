@@ -7,8 +7,8 @@
 #include "platform/observe_apple_bridge.h"
 #include "platform/observe_crash_android.h"
 #include "platform/observe_crash_linux.h"
-#include "platform/observe_fs.h"
 #include "platform/observe_crash_windows.h"
+#include "platform/observe_fs.h"
 #include "platform/observe_windows_sources.h"
 
 #include <chrono>
@@ -44,7 +44,7 @@ std::string default_platform_crash_backend_id() {
 #elif defined(__APPLE__)
 	return "kscrash";
 #elif defined(_WIN32)
- return platform::windows_crash_backend;
+	return platform::windows_crash_backend;
 #else
 	return "none";
 #endif
@@ -55,11 +55,13 @@ CrashPlatformHooks make_default_crash_platform_hooks() {
 	hooks.crash_backend_id = default_platform_crash_backend_id();
 
 #if defined(_WIN32)
-	hooks.install_handler=[](const CrashPlatformInstallRequest &request) {
-		return platform::install_windows_crash(request.raw_crash_directory,request.frozen_metadata,request.running_in_editor,request.crash_capture_in_editor);
+	hooks.install_handler = [](const CrashPlatformInstallRequest &request) {
+		return platform::install_windows_crash(request.raw_crash_directory, request.frozen_metadata,
+											   request.running_in_editor,
+											   request.crash_capture_in_editor);
 	};
-	hooks.uninstall_handler=platform::uninstall_windows_crash;
-	hooks.update_frozen_metadata=platform::update_windows_crash;
+	hooks.uninstall_handler = platform::uninstall_windows_crash;
+	hooks.update_frozen_metadata = platform::update_windows_crash;
 #elif defined(__linux__) && !defined(__ANDROID__)
 	hooks.install_handler = [](const CrashPlatformInstallRequest &request) -> core::Status {
 		platform::LinuxCrashHandlerConfig config{};
@@ -258,6 +260,9 @@ void CrashRecoveryCoordinator::reset_platform_hooks() {
 
 void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig &config,
 													   uint64_t generation) {
+	std::filesystem::path spool;
+	const bool valid_path = config.spool_directory.empty() ||
+							platform::path_from_utf8(config.spool_directory, spool).ok();
 	std::thread stale_worker;
 	{
 		std::lock_guard<std::mutex> lock(state_mutex_);
@@ -266,28 +271,32 @@ void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig
 		}
 		discovery_cancelled_ = false;
 		shutdown_requested_ = false;
-		context_active_ = config.enabled;
+		context_active_ = config.enabled && valid_path;
 		active_generation_ = generation;
 		active_config_ = config;
 		active_project_identity_ =
 			core::compute_project_identity(config.endpoint, config.project_id);
-		#if defined(_WIN32)
-		if(!custom_hooks_configured_) {
-			hooks_.discover_artifacts=[project=active_project_identity_](const auto &raw, const auto &quarantine) {
-				auto result=platform::discover_windows_sources(raw,quarantine,project,platform::active_windows_crash_id());
-				PlatformArtifactDiscoveryResult out;
-				out.diagnostics=std::move(result.diagnostics);
-				for(auto &source:result.artifacts)
-					out.artifacts.push_back({std::move(source.artifact),std::move(source.source_token)});
-				return out;
-			};
-			hooks_.cleanup_source_artifact=[project=active_project_identity_](const auto &raw,std::string_view token){
-				return platform::cleanup_windows_source(raw,project,token);
-			};
+#if defined(_WIN32)
+		if (!custom_hooks_configured_) {
+			hooks_.discover_artifacts =
+				[project = active_project_identity_](const auto &raw, const auto &quarantine) {
+					auto result = platform::discover_windows_sources(
+						raw, quarantine, project, platform::active_windows_crash_id());
+					PlatformArtifactDiscoveryResult out;
+					out.diagnostics = std::move(result.diagnostics);
+					for (auto &source : result.artifacts)
+						out.artifacts.push_back(
+							{std::move(source.artifact), std::move(source.source_token)});
+					return out;
+				};
+			hooks_.cleanup_source_artifact =
+				[project = active_project_identity_](const auto &raw, std::string_view token) {
+					return platform::cleanup_windows_source(raw, project, token);
+				};
 		}
 #endif
-		if (!config.spool_directory.empty()) {
-			recovery_root_ = std::filesystem::path(config.spool_directory) / "recovery";
+		if (!spool.empty()) {
+			recovery_root_ = spool / "recovery";
 			raw_crash_directory_ = recovery_root_ / "raw";
 			quarantine_directory_ = recovery_root_ / "quarantine";
 		} else {
@@ -306,6 +315,9 @@ void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig
 		std::lock_guard<std::mutex> ledger_lock(ledger_mutex_);
 		ledger_.reset();
 		ledger_root_.clear();
+	}
+	if (!valid_path) {
+		emit_diagnostic(core::SeverityLevel::Error, "Invalid spool directory for crash recovery.");
 	}
 }
 
@@ -465,7 +477,6 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 		emit_provider_update(make_inactive_crash_provider_update(effective_lifecycle_generation));
 	}
 
-#if !defined(_WIN32)
 	// 2. Attach live platform callbacks (for example, Android JNI recovery notifications)
 	// cleanly after verifying no stale shutdown intervened.
 	if (snapshot.hooks.attach_live_callbacks) {
@@ -491,8 +502,6 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 			}
 		}
 	}
-
-#endif
 
 	// 3. Schedule off-game-thread discovery, ledger staging, spool reconciliation, and enqueue.
 	if (snapshot.recovery_root.empty() || !snapshot.sink) {
@@ -1109,7 +1118,9 @@ void CrashRecoveryCoordinator::run_startup_recovery_worker(RuntimeSnapshot snaps
 }
 
 // The live callback handles Android JNI notifications. Windows only recovers at startup.
-#if !defined(_WIN32)
+#if defined(_WIN32)
+void CrashRecoveryCoordinator::process_live_artifact_notification(uint64_t, const std::string &) {}
+#else
 void CrashRecoveryCoordinator::process_live_artifact_notification(
 	uint64_t expected_generation, const std::string &artifact_path) {
 	if (artifact_path.empty()) {

@@ -72,6 +72,10 @@ struct RecoveryScanResult {
 /// Returns the stable snake_case name of `state`.
 [[nodiscard]] std::string_view recovery_ledger_state_name(RecoveryLedgerState state) noexcept;
 
+/// SHA-256 as 64 lowercase hexadecimal characters. Healthy threads only. Reads the complete
+/// caller-bounded byte string, including embedded NULs, and retains no references.
+[[nodiscard]] std::string recovery_fingerprint(std::string_view bytes);
+
 /// Computes a deterministic 32-character lowercase hexadecimal project identity from the normalized
 /// endpoint URL and project identifier. Never incorporates `project_key`. Returns an empty string
 /// if either input is empty or malformed. Thread-safe; pure function.
@@ -79,7 +83,6 @@ struct RecoveryScanResult {
 												   std::string_view project_id);
 
 /// Returns true iff `identity` is a valid non-empty project identity token.
-[[nodiscard]] std::string recovery_fingerprint(std::string_view bytes);
 [[nodiscard]] bool is_valid_project_identity(std::string_view identity) noexcept;
 
 /// Serializes `artifact` into a versioned, binary-safe container with magic header, exact payload

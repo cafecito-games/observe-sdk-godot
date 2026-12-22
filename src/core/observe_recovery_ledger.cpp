@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "core/observe_recovery_ledger.h"
+
 #include "core/observe_crc32.h"
 
 #include "platform/observe_fs.h"
@@ -262,7 +263,6 @@ constexpr std::size_t kMaxContextLines = 32U;
 	}
 	return token.find('\0') == std::string_view::npos;
 }
-
 
 [[nodiscard]] bool is_safe_recovery_id(std::string_view value) noexcept {
 	if (value.empty() || value.size() > kMaxRecoveryIdLength || value == "." || value == "..") {
