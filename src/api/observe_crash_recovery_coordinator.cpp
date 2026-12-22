@@ -248,6 +248,9 @@ void CrashRecoveryCoordinator::reset_platform_hooks() {
 
 void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig &config,
 													   uint64_t generation) {
+	std::filesystem::path spool;
+	const bool valid_path = config.spool_directory.empty() ||
+							platform::path_from_utf8(config.spool_directory, spool).ok();
 	std::thread stale_worker;
 	{
 		std::lock_guard<std::mutex> lock(state_mutex_);
@@ -256,13 +259,13 @@ void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig
 		}
 		discovery_cancelled_ = false;
 		shutdown_requested_ = false;
-		context_active_ = config.enabled;
+		context_active_ = config.enabled && valid_path;
 		active_generation_ = generation;
 		active_config_ = config;
 		active_project_identity_ =
 			core::compute_project_identity(config.endpoint, config.project_id);
-		if (!config.spool_directory.empty()) {
-			recovery_root_ = std::filesystem::path(config.spool_directory) / "recovery";
+		if (!spool.empty()) {
+			recovery_root_ = spool / "recovery";
 			raw_crash_directory_ = recovery_root_ / "raw";
 			quarantine_directory_ = recovery_root_ / "quarantine";
 		} else {
@@ -281,6 +284,9 @@ void CrashRecoveryCoordinator::prepare_runtime_context(const core::ObserveConfig
 		std::lock_guard<std::mutex> ledger_lock(ledger_mutex_);
 		ledger_.reset();
 		ledger_root_.clear();
+	}
+	if (!valid_path) {
+		emit_diagnostic(core::SeverityLevel::Error, "Invalid spool directory for crash recovery.");
 	}
 }
 

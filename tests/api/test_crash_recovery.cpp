@@ -119,7 +119,7 @@ ObserveConfig make_config(const std::filesystem::path &spool_dir,
 	cfg.endpoint = "https://ingest.observe.example.com";
 	cfg.project_id = std::move(project_id);
 	cfg.project_key = "obs_test_secret_key_0123456789";
-	cfg.spool_directory = spool_dir.string();
+	REQUIRE(observe::platform::path_to_utf8(spool_dir, cfg.spool_directory).ok());
 	cfg.auto_session_tracking = false;
 	cfg.native_crash_capture_enabled = true;
 	cfg.flush_interval_ms = 50U;
@@ -184,6 +184,34 @@ std::size_t count_env_files(const std::filesystem::path &spool_dir) {
 }
 
 } // namespace
+
+TEST_CASE("Crash recovery uses the UTF-8 spool root and refuses invalid paths before install") {
+	TempDirGuard tmp("utf8");
+	const auto spool = tmp.path / u8"保存-🌲";
+	auto config = make_config(spool);
+	std::filesystem::path installed;
+	std::string diagnostic;
+	CrashRecoveryCoordinator coordinator(
+		[&](SeverityLevel, std::string message) { diagnostic = std::move(message); });
+	CrashPlatformHooks hooks{};
+	hooks.install_handler = [&](const CrashPlatformInstallRequest &req) {
+		installed = req.raw_crash_directory;
+		return Status::success();
+	};
+	coordinator.set_platform_hooks(hooks);
+	SUBCASE("Unicode path") {
+		coordinator.prepare_runtime_context(config, 1);
+		coordinator.start_capture_and_recovery(config, nullptr, std::nullopt, false, 1);
+		CHECK(installed == spool / "recovery" / "raw");
+	}
+	SUBCASE("Malformed path is not treated as an empty in-memory path") {
+		config.spool_directory += "/\xff";
+		coordinator.prepare_runtime_context(config, 1);
+		coordinator.start_capture_and_recovery(config, nullptr, std::nullopt, false, 1);
+		CHECK(installed.empty());
+		CHECK_FALSE(diagnostic.empty());
+	}
+}
 
 TEST_CASE("CrashRecoveryCoordinator respects disabled/editor/debugger policies, rolls back failed "
 		  "installs, and prevents duplicate callbacks across reinitialization") {
