@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${OBSERVE_BUILD_DIR:-${REPO_ROOT}/build/core-debug}"
-FIXTURE_CLI="${BUILD_DIR}/bin/observe_wire_fixture_cli"
+FIXTURE_CLI="${BUILD_DIR}/bin/observe_wire_fixture_cli.exe"
 DEPS_CACHE="${OBSERVE_DEPS_CACHE:-${REPO_ROOT}/.cache/deps}"
 
 usage() {
@@ -178,8 +178,8 @@ fi
 # Offset timestamp 15s into the past so the 10-second metric rollup bucket closes
 # promptly while remaining within the default query window and current day partition.
 LIVE_TIMESTAMP="$(python3 -c 'import time; print(f"{time.time() - 15.0:.2f}")')"
-AUTH_HEADER="$("${FIXTURE_CLI}" --auth-header --project-key "${PROJECT_KEY}")"
-ENVELOPE_PATH="$("${FIXTURE_CLI}" --envelope-path --project-id "${PROJECT_ID}")"
+AUTH_HEADER="$("${FIXTURE_CLI}" --auth-header --project-key "${PROJECT_KEY}" | tr -d '\r')"
+ENVELOPE_PATH="$("${FIXTURE_CLI}" --envelope-path --project-id "${PROJECT_ID}" | tr -d '\r')"
 "${FIXTURE_CLI}" --emit-dir "${ENVELOPE_DIR}" --timestamp "${LIVE_TIMESTAMP}"
 
 ENVELOPES=(

@@ -150,6 +150,7 @@ manifest_path, host_os = sys.argv[1], sys.argv[2]
 preferred_keys = (
     ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
     if host_os == "Darwin"
+    else ["windows.debug.x86_64"] if sys.platform=="win32"
     else ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
 )
 in_libraries = False
@@ -283,7 +284,8 @@ with open(oversize_path, "wb") as handle:
 with open(outside_path, "wb") as handle:
     handle.write(b"outside-root-secret-data\n")
 PY
-ln -s "${outside_file}" "${escape_symlink}"
+MSYS2_ARG_CONV_EXCL='*' cmd.exe /D /C mklink /J "$(cygpath -aw "$escape_symlink")" "$(cygpath -aw "$outside_root")"
+test -f "$escape_symlink/secret.txt"
 
 ingest_port="$(pick_free_port)"
 query_port="$(pick_free_port)"

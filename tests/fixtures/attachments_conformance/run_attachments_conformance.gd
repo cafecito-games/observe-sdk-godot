@@ -191,7 +191,7 @@ func _test_attachment_rejections(allowed_root: String, outside_file: String) -> 
 	# Symlink escape outside approved root
 	var symlink_ev := ObserveEvent.create_message("symlink escape test", ObserveSDK.LEVEL_ERROR)
 	symlink_ev.add_attachment(
-		ObserveAttachment.from_file(allowed_root.path_join("escape_symlink.txt"), "escape.txt")
+		ObserveAttachment.from_file(allowed_root.path_join("escape_symlink.txt/secret.txt"), "escape.txt")
 	)
 	var symlink_res: ObserveCaptureResult = ObserveSDK.capture_event(symlink_ev)
 	_assert_true(not symlink_res.is_accepted(), "symlink escape attachment rejected")

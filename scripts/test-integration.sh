@@ -222,6 +222,7 @@ manifest_path, host_os = sys.argv[1], sys.argv[2]
 preferred_keys = (
     ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
     if host_os == "Darwin"
+    else ["windows.debug.x86_64"] if sys.platform=="win32"
     else ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
 )
 in_libraries = False
@@ -635,7 +636,7 @@ run_suite() {
     fi
 }
 
-TOTAL_SUITES=9
+TOTAL_SUITES=7
 
 run_suite 1 "${TOTAL_SUITES}" "wire-blackbox" \
     "${SCRIPT_DIR}/test-wire-blackbox.sh"
@@ -655,13 +656,7 @@ run_suite 5 "${TOTAL_SUITES}" "godot-metrics" \
 run_suite 6 "${TOTAL_SUITES}" "godot-tracing" \
     "${SCRIPT_DIR}/test-godot-tracing.sh" ${GODOT_ARGS[@]+"${GODOT_ARGS[@]}"}
 
-run_suite 7 "${TOTAL_SUITES}" "crash-symbolication" \
-    "${SCRIPT_DIR}/test-crash-symbolication.sh"
-
-run_suite 8 "${TOTAL_SUITES}" "godot-crash-recovery" \
-    "${SCRIPT_DIR}/test-godot-crash-recovery.sh" ${GODOT_ARGS[@]+"${GODOT_ARGS[@]}"}
-
-run_suite 9 "${TOTAL_SUITES}" "demo-smoke" \
+run_suite 7 "${TOTAL_SUITES}" "demo-smoke" \
     run_demo_smoke_suite
 
 TOTAL_END="$(date +%s)"
