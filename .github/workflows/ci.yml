@@ -768,6 +768,21 @@ jobs:
           OBSERVE_SCONS_CACHE: .cache/scons/windows/${{ matrix.build_variant }}
         run: scons platform=windows arch=x86_64 target="${{ matrix.build_variant }}" -j"$(nproc)"
 
+      - name: Build isolated Godot spool path probe
+        if: matrix.build_variant == 'template_debug'
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/windows/template_debug
+        run: scons platform=windows arch=x86_64 target=template_debug -j"$(nproc)" spool_probe
+
+      - name: Upload test-only spool path probe
+        if: matrix.build_variant == 'template_debug'
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-spool-path-probe
+          path: build/windows-x86_64-template_debug/probe/libspool_probe.dll
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Stage windows-x86_64 ${{ matrix.build_variant }} artifact
         run: |
           source_dir="build/windows-x86_64-${{ matrix.build_variant }}/bin"
@@ -816,6 +831,18 @@ jobs:
             ./scripts/test-windows-noop.sh "${godot}" \
               "build/windows-x86_64-${variant}/bin/libobserve.windows.${variant}.x86_64.dll"
           done
+
+      - name: Download test-only spool path probe
+        uses: actions/download-artifact@v4
+        with:
+          name: godot-spool-path-probe
+          path: build/spool-path-probe
+
+      - name: Verify Unicode spool directories in Godot
+        run: |
+          ./scripts/test-godot-spool-paths.sh \
+            .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe \
+            build/spool-path-probe/libspool_probe.dll
 
       - name: Compare registered API with checked-in docs
         if: ${{ !cancelled() && steps.godot.outcome == 'success' }}

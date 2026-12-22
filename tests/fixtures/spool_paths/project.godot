@@ -1,0 +1,9 @@
+; Copyright (c) 2026 Cafecito Games LLC
+; SPDX-License-Identifier: MIT
+
+config_version=5
+
+[application]
+
+config/name="Observe-保存-🌲"
+config/features=PackedStringArray("4.7")

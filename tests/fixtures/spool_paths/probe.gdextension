@@ -1,0 +1,10 @@
+; Copyright (c) 2026 Cafecito Games LLC
+; SPDX-License-Identifier: MIT
+
+[configuration]
+entry_symbol = "observe_spool_probe_init"
+compatibility_minimum = "4.7"
+
+[libraries]
+windows.x86_64 = "res://libspool_probe.dll"
+linux.x86_64 = "res://libspool_probe.so"
