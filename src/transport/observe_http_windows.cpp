@@ -93,7 +93,7 @@ void set_failure(HttpResponse &response, const HttpRequest &request, const char 
 // The caller may return before a cancelled operation completes. Everything WinHTTP can
 // still reference, including pending read and write buffers, lives here.
 struct RequestState {
-    std::atomic<DWORD> samples[6]{}; std::atomic<DWORD> sent_bytes{}, sent_count{}, written{}, async_result{};
+    std::atomic<DWORD> receiving{}, received{}, sending{}; std::atomic<DWORD> samples[6]{}; std::atomic<DWORD> sent_bytes{}, sent_count{}, written{}, async_result{};
 	std::unique_ptr<void, decltype(&CloseHandle)> event{
 		CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
 	std::array<uint8_t, 8192> buffer{};
@@ -108,7 +108,10 @@ struct RequestState {
 			// WinHTTP guarantees this is the final notification for the request.
 			delete state;
 			return;
-		case WINHTTP_CALLBACK_STATUS_REQUEST_SENT: {
+		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: state->sending++; return;
+        case WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE: state->receiving++; return;
+        case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED: state->received++; return;
+        case WINHTTP_CALLBACK_STATUS_REQUEST_SENT: {
             state->sent_bytes += *static_cast<DWORD *>(info);
             auto i=state->sent_count++; if(i<6) state->samples[i]=*static_cast<DWORD *>(info);
             return;
@@ -139,7 +142,7 @@ struct RequestState {
 			WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
 			WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE |
 			WINHTTP_CALLBACK_FLAG_DATA_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
-			WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE | WINHTTP_CALLBACK_STATUS_REQUEST_SENT;
+			WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE | WINHTTP_CALLBACK_STATUS_REQUEST_SENT | WINHTTP_CALLBACK_STATUS_SENDING_REQUEST | WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE | WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED;
 		return event &&
 			   WinHttpSetOption(handle, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) &&
 			   WinHttpSetStatusCallback(handle, notify, notifications, 0) !=
@@ -373,13 +376,13 @@ public:
 		// The request now owns the state. Closing it on every exit cancels pending I/O.
 		const Transfer transfer{handle.get(), *pending.release(), cancel_flag, deadline};
 		const DWORD sent = transfer.upload(request.body);
-		static int diagnostics=0; if (sent != ERROR_SUCCESS || ++diagnostics < 5) {
+		static int diagnostics=0; if (sent != ERROR_SUCCESS || ++diagnostics < 15) {
 			WINHTTP_REQUEST_TIMES times{}; times.cTimes=WinHttpRequestTimeLast;
             DWORD bytes=sizeof times;
             auto ok=WinHttpQueryOption(handle.get(),WINHTTP_OPTION_REQUEST_TIMES,&times,&bytes);
             auto &st=transfer.state;
             fprintf(stderr,"ERROR %lu req_sent=%lu calls=%lu written=%lu result=%lu times=%d end=%llu\n",sent,st.sent_bytes.load(),st.sent_count.load(),st.written.load(),st.async_result.load(),ok,times.rgullTimes[WinHttpSendRequestEnd]);
-            for(auto &x:st.samples){ fprintf(stderr,"%lu,",x.load()); } fprintf(stderr,"\n"); if(sent!=ERROR_SUCCESS)return fail("send", sent);
+            fprintf(stderr,"recv=%lu received=%lu sending=%lu",st.receiving.load(),st.received.load(),st.sending.load()); fprintf(stderr,"\n"); if(sent!=ERROR_SUCCESS)return fail("send", sent);
 		}
 		response.request_transmitted = true;
 		const DWORD received =
@@ -411,7 +414,7 @@ std::shared_ptr<HttpTransportAdapter> create_windows_http_adapter() {
 	if (!session) {
 		return nullptr;
 	}
-    BOOL a=TRUE; if(!WinHttpSetOption(session.get(),WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS,&a,sizeof a)) return nullptr;
+    
 	return std::make_shared<WindowsHttpTransportAdapter>(std::move(session));
 }
 
