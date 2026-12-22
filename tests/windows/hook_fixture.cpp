@@ -109,6 +109,10 @@ void run() {
 	SetUnhandledExceptionFilter(previous);
 	if (result != 50)
 		ExitProcess(83);
+	// Stop this control after observing the debugger inside the editor. Project
+	// importing and normal editor teardown are covered by the clean control.
+	if (editor && scenario == "debugger")
+		TerminateProcess(GetCurrentProcess(), 95);
 }
 
 void initialize(void *, GDExtensionInitializationLevel level) {

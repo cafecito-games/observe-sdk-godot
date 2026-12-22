@@ -20,7 +20,7 @@ def run(command, cwd, env=None, timeout=45):
 
 def baseline(host, program, directory):
     controls = {
-        "debugger": 0, "clean": 0, "handled": 0, "resume": 0, "kill_after_resume": 94, "terminate_previous": 93,
+        "debugger": 95 if host == "editor" else 0, "clean": 0, "handled": 0, "resume": 0, "kill_after_resume": 94, "terminate_previous": 93,
         "av": 0xc0000005, "worker": 0xc0000005, "overflow": (0xc00000fd, 0xc0000005), "reserved": 0xc00000fd,
         "trap": 0xc000001d, "abort": 3, "terminate": 3, "fastfail": 0xc0000409,
     }
@@ -34,7 +34,7 @@ def baseline(host, program, directory):
             command = [program, "--headless", *args]
             if scenario == "debugger":
                 command = [ROOT / "build/hooks/debug_fixture.exe", program, host]
-            result = run(command, directory, env, timeout=115)
+            result = run(command, directory, env, timeout=60)
         except subprocess.TimeoutExpired:
             failed.append((host,scenario,"timeout"))
             continue
