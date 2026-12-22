@@ -259,7 +259,7 @@ CONFIG_FILE="${TMP_DIR}/observe.yaml"
 SERVER_LOG="${TMP_DIR}/observe-server.log"
 GODOT_LOG="${TMP_DIR}/godot_output.log"
 RESULTS_FILE="${TMP_DIR}/results.json"
-mkdir -p "${DATA_DIR}" "${STAGE_PROJECT}/addons" "${STAGE_PROJECT}/.godot" "${SPOOL_DIR}"
+mkdir -p "${DATA_DIR}" "${STAGE_PROJECT}/addons" "${STAGE_PROJECT}/.godot"
 
 INGEST_PORT="$(pick_free_port)"
 QUERY_PORT="$(pick_free_port)"

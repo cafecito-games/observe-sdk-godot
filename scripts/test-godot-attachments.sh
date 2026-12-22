@@ -264,7 +264,7 @@ server_log="${tmp_dir}/observe-server.log"
 godot_log="${tmp_dir}/godot_output.log"
 result_json="${tmp_dir}/conformance_result.json"
 
-mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot" "${spool_dir}" "${allowed_root}" "${outside_root}"
+mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot" "${allowed_root}" "${outside_root}"
 
 # Create deterministic sandbox files for positive and negative attachment tests.
 disk_payload_file="${allowed_root}/disk_payload.bin"
