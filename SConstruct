@@ -216,7 +216,8 @@ def build_core_libraries(
     transport_sources = [
         node
         for node in collect_sources("src/transport")
-        if is_linux or not str(node).endswith("observe_http_linux.cpp")
+        if (is_linux or not str(node).endswith("observe_http_linux.cpp"))
+        and (base_env.get("platform") == "windows" or not str(node).endswith("observe_http_windows.cpp"))
     ]
     if is_apple:
         transport_sources = transport_sources + collect_objc_sources("src/transport")
@@ -287,7 +288,7 @@ def build_windows_test_library(env, build_root, sources):
         RANLIB=prefix + "ranlib",
         PROGSUFFIX=".exe",
     )
-    env.AppendUnique(LINKFLAGS=["-static"], LIBS=["bcrypt"])
+    env.AppendUnique(LINKFLAGS=["-static"], LIBS=["bcrypt", "winhttp", "ws2_32", "secur32", "crypt32"])
     apply_observe_warnings(env)
     lib_env = env.Clone()
     lib_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
@@ -330,6 +331,8 @@ def build_doctest_suites(base_env, link_libs, build_root, windows=None):
         for test_subdir in ("tests/core", "tests/wire", "tests/transport", "tests/platform", "tests/api"):
             if os.path.isdir(os.path.join(REPO_ROOT, test_subdir)):
                 for src in sorted(Glob(os.path.join(test_subdir, "test_*.cpp")), key=str):
+                    if src.name == "test_http_windows.cpp":
+                        continue
                     tests.append(("observe_" + os.path.splitext(src.name)[0], src))
 
     built_tests = []
@@ -584,7 +587,7 @@ else:
         ios_transport_sources = [
             node
             for node in collect_sources("src/transport")
-            if not str(node).endswith("observe_http_linux.cpp")
+            if not str(node).endswith(("observe_http_linux.cpp", "observe_http_windows.cpp"))
         ] + collect_objc_sources("src/transport")
         all_ios_objs = api_objs + make_variant_objs(
             libs["lib_env"],
