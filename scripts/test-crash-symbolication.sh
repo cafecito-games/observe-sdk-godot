@@ -129,7 +129,7 @@ CONFIG_FILE="${TMP_DIR}/observe.yaml"
 SERVER_LOG="${TMP_DIR}/observe-server.log"
 FIXTURE_SRC="${TMP_DIR}/crash_fixture.cpp"
 FIXTURE_BIN="${TMP_DIR}/observe_crash_fixture"
-mkdir -p "${DATA_DIR}" "${SYMBOL_DIR}" "${RECOVERY_DIR}" "${SPOOL_BASE}"
+mkdir -p "${DATA_DIR}" "${SYMBOL_DIR}" "${SPOOL_BASE}"
 
 cat > "${FIXTURE_SRC}" <<'CPP'
 // Copyright (c) 2026 Cafecito Games LLC

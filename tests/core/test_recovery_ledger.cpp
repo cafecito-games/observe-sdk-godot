@@ -10,32 +10,43 @@
 #include "platform/observe_fs.h"
 #include "wire/observe_envelope.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
+#if defined(_WIN32)
+#include <windows.h>
+
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
 using namespace observe::core;
 using namespace observe::platform;
 
+#if defined(_WIN32)
+constexpr auto kBlockedFile = ErrorCode::TimedOut;
+#else
+constexpr auto kBlockedFile = ErrorCode::IoError;
+#endif
+
 class ScopedTempDir {
 public:
 	ScopedTempDir() {
 		const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-		path_ =
-			std::filesystem::temp_directory_path() /
-			("observe-recovery-test-" + std::to_string(::getpid()) + "-" + std::to_string(now_ns));
-		std::filesystem::create_directories(path_);
+		path_ = std::filesystem::temp_directory_path() /
+				("observe-recovery-test-" + std::to_string(now_ns));
+		FileDirectory directory;
+		REQUIRE(directory.open_private(path_, true).ok());
 	}
 
 	~ScopedTempDir() {
@@ -55,13 +66,7 @@ private:
 };
 
 void write_raw_file(const std::filesystem::path &path, const std::vector<uint8_t> &data) {
-	std::ofstream out(path, std::ios::binary | std::ios::trunc);
-	REQUIRE(out.good());
-	if (!data.empty()) {
-		out.write(reinterpret_cast<const char *>(data.data()),
-				  static_cast<std::streamsize>(data.size()));
-	}
-	REQUIRE(out.good());
+	REQUIRE(atomic_write_file(path, data).ok());
 }
 
 [[nodiscard]] std::size_t directory_total_bytes(const std::filesystem::path &dir) {
@@ -162,13 +167,16 @@ void write_raw_file(const std::filesystem::path &path, const std::vector<uint8_t
 	return artifact;
 }
 
+#if !defined(_WIN32)
 void anchor_symbol_for_debug_image_lookup() {
 	volatile int anchor = 1;
 	(void)anchor;
 }
 
+#endif
 } // namespace
 
+#if !defined(_WIN32)
 TEST_CASE("ELF build ID and Mach-O UUID formatting match Observe debug-ID contract") {
 	// Rejects build IDs shorter than 16 bytes (never zero-pads).
 	const std::array<uint8_t, 15> short_id = {
@@ -231,6 +239,8 @@ TEST_CASE("enumerate_loaded_debug_images finds current executable image with val
 	CHECK(self_img.type == "elf");
 #endif
 }
+
+#endif
 
 TEST_CASE("CrashArtifactRecord serialization validates magic, checksum, size bounds, and schema") {
 	const CrashArtifactRecord original = make_sample_artifact();
@@ -517,6 +527,7 @@ TEST_CASE("RecoveryLedger rejects and quarantines traversal, symlinks, FIFOs, ov
 		CHECK(std::filesystem::exists(outside_secret));
 	}
 
+#if !defined(_WIN32)
 	// 2. Symlink inside artifacts/ pointing outside is rejected & unlinked without reading target.
 	{
 		const std::filesystem::path link_path = ledger.artifacts_directory() / "evil_link.crash";
@@ -544,6 +555,7 @@ TEST_CASE("RecoveryLedger rejects and quarantines traversal, symlinks, FIFOs, ov
 		CHECK_FALSE(std::filesystem::exists(fifo_path));
 	}
 
+#endif
 	// 4. Oversized artifact (> max_artifact_bytes) is rejected and quarantined within byte cap.
 	{
 		const std::filesystem::path big_path = ledger.artifacts_directory() / "oversized.crash";
@@ -599,18 +611,7 @@ TEST_CASE("RecoveryLedger enforces default 10 MiB artifact cap and survives corr
 
 	// Also place an artifact strictly over the 10 MiB default cap.
 	const std::filesystem::path over_10mib = tmp.path() / "artifacts" / "over10mib.crash";
-	{
-		std::ofstream out(over_10mib, std::ios::binary | std::ios::trunc);
-		REQUIRE(out.good());
-		const std::vector<uint8_t> block(1024U * 1024U, 0x5AU);
-		for (int mib = 0; mib < 10; ++mib) {
-			out.write(reinterpret_cast<const char *>(block.data()),
-					  static_cast<std::streamsize>(block.size()));
-		}
-		const uint8_t extra = 0x5AU;
-		out.write(reinterpret_cast<const char *>(&extra), 1);
-		REQUIRE(out.good());
-	}
+	write_raw_file(over_10mib, std::vector<uint8_t>(10U * 1024U * 1024U + 1U, 0x5AU));
 
 	RecoveryLedger recovered(tmp.path());
 	const RecoveryScanResult scan = recovered.initialize();
@@ -921,3 +922,423 @@ TEST_CASE("RecoveryLedger fails closed on foreign project identity and mismatche
 	CHECK(valid_prep.batch.events.size() == 1U);
 	CHECK(valid_prep.batch.sessions.size() == 1U);
 }
+
+TEST_CASE("RecoveryLedger never deletes a foreign replacement on repeated ack or restart") {
+	ScopedTempDir tmp;
+	RecoveryLedger ledger(tmp.path());
+	auto artifact = make_sample_artifact();
+	artifact.frozen_metadata.project_identity =
+		compute_project_identity("https://project.test", "1");
+	const auto [status, entry] = ledger.stage_artifact(artifact);
+	REQUIRE(status.ok());
+	REQUIRE(ledger.mark_acknowledged(entry.recovery_id).ok());
+	artifact.frozen_metadata.project_identity =
+		compute_project_identity("https://project.test", "2");
+	const auto [encoded, bytes] = serialize_crash_artifact(artifact);
+	REQUIRE(encoded.ok());
+	const auto path = ledger.artifacts_directory() / entry.artifact_filename;
+	write_raw_file(path, bytes);
+	SUBCASE("explicit retry") {
+		CHECK(ledger.mark_acknowledged(entry.recovery_id).code == ErrorCode::InvalidProjectId);
+	}
+	SUBCASE("restart") {
+		RecoveryLedger restart(tmp.path());
+		auto scan = restart.initialize();
+		CHECK(scan.status.code == ErrorCode::InvalidProjectId);
+		CHECK(scan.acknowledged_leftovers_removed == 0);
+	}
+	CHECK(std::filesystem::exists(path));
+}
+
+TEST_CASE("RecoveryLedger only publishes durable source tokens and quarantine decisions") {
+	ScopedTempDir tmp;
+	bool fail = false;
+	RecoveryLedgerHooks hooks;
+	hooks.atomic_write_override = [&](const auto &path, std::span<const uint8_t> bytes) {
+		return fail ? Status::failure(ErrorCode::IoError, "injected write failure")
+					: atomic_write_file(path, bytes);
+	};
+	RecoveryLedger ledger(tmp.path(), {}, hooks);
+	const auto artifact = make_sample_artifact();
+	const auto [status, entry] = ledger.stage_artifact(artifact);
+	REQUIRE(status.ok());
+	fail = true;
+	SUBCASE("source token") {
+		CHECK(ledger.stage_artifact(artifact, "sample.obsraw").first.code == ErrorCode::IoError);
+	}
+	SUBCASE("quarantine") {
+		CHECK(ledger.quarantine_entry(entry.recovery_id, "bad").code == ErrorCode::IoError);
+	}
+	CHECK(ledger.find_entry(entry.recovery_id) == entry);
+	CHECK(ledger.load_artifact(entry.recovery_id).first.ok());
+	RecoveryLedger restart(tmp.path());
+	REQUIRE(restart.initialize().status.ok());
+	REQUIRE(restart.list_pending().size() == 1);
+	CHECK(restart.list_pending().front().source_token.empty());
+}
+
+TEST_CASE("RecoveryLedger retries discovery after interrupted staging without replacing evidence") {
+	ScopedTempDir tmp;
+	RecoveryLedgerHooks hooks;
+	hooks.atomic_write_override = [](const auto &, auto) {
+		return Status::failure(ErrorCode::IoError, "no ledger write");
+	};
+	RecoveryLedger ledger(tmp.path(), {}, hooks);
+	auto artifact = make_sample_artifact();
+	const auto original = artifact;
+	REQUIRE(ledger.stage_artifact(artifact).first.code == ErrorCode::IoError);
+	CHECK(ledger.list_all().empty());
+	RecoveryLedger retry(tmp.path());
+	artifact.message = "different event data";
+	REQUIRE(retry.stage_artifact(artifact, "source.obsraw").first.ok());
+	CHECK(retry.load_artifact(artifact.recovery_id).second == original);
+	CHECK(retry.initialize().newly_discovered.empty());
+	CHECK(retry.list_pending().size() == 1);
+}
+
+TEST_CASE("RecoveryLedger keeps original and committed bytes across failed discovery") {
+	ScopedTempDir tmp;
+	RecoveryLedgerHooks hooks;
+	hooks.atomic_write_override = [](const auto &, auto) {
+		return Status::failure(ErrorCode::IoError, "no ledger write");
+	};
+	RecoveryLedger ledger(tmp.path(), {}, hooks);
+	REQUIRE(ledger.initialize().status.ok());
+	auto [status, bytes] = serialize_crash_artifact(make_sample_artifact());
+	REQUIRE(status.ok());
+	const auto original = tmp.path() / "import.crash";
+	write_raw_file(original, bytes);
+	CHECK(ledger.discover_artifact_file(original).first.code == ErrorCode::IoError);
+	CHECK(std::filesystem::exists(original));
+	CHECK(ledger.list_pending().empty());
+}
+
+TEST_CASE("RecoveryLedger refuses invalid roots and linked parents before creating children") {
+	ScopedTempDir tmp;
+	auto linked = tmp.path() / "link";
+	ScopedTempDir other;
+#if defined(_WIN32)
+	const auto command =
+		L"cmd.exe /d /c mklink /J \"" + linked.native() + L"\" \"" + other.path().native() + L"\"";
+	REQUIRE(::_wsystem(command.c_str()) == 0);
+	CHECK(RecoveryLedger(L"\\\\.\\NUL").initialize().status.code == ErrorCode::PathRejected);
+#else
+	std::filesystem::create_directory_symlink(other.path(), linked);
+	CHECK(RecoveryLedger(tmp.path() / "\xff").initialize().status.code == ErrorCode::PathRejected);
+#endif
+	CHECK(RecoveryLedger(linked / "sub").initialize().status.code == ErrorCode::PathRejected);
+	CHECK_FALSE(std::filesystem::exists(other.path() / "sub"));
+#if defined(_WIN32)
+	REQUIRE(::RemoveDirectoryW(linked.c_str()));
+#else
+	REQUIRE(std::filesystem::remove(linked));
+#endif
+	CHECK(RecoveryLedger(tmp.path() / "bad" / "..").initialize().status.code ==
+		  ErrorCode::PathRejected);
+	CHECK_FALSE(std::filesystem::exists(tmp.path() / "bad"));
+}
+
+TEST_CASE("RecoveryLedger retries a denied read without quarantining committed bytes") {
+	ScopedTempDir tmp;
+	const auto root = tmp.path() / u8"résumé-日本";
+	RecoveryLedger ledger(root);
+	const auto artifact = make_sample_artifact();
+	const auto [status, entry] = ledger.stage_artifact(artifact);
+	REQUIRE(status.ok());
+	const auto staged = ledger.artifacts_directory() / entry.artifact_filename;
+	auto target = staged;
+	SUBCASE("ledger") {
+		target = ledger.ledger_file_path();
+	}
+	SUBCASE("artifact") {}
+#if defined(_WIN32)
+	// Hold a writer: the platform's read handle explicitly refuses write sharing.
+	const auto lock =
+		::CreateFileW((L"\\\\?\\" + target.native()).c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+					  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	REQUIRE(lock != INVALID_HANDLE_VALUE);
+#else
+	if (::geteuid() == 0) {
+		return;
+	}
+	REQUIRE(::chmod(target.c_str(), 0000) == 0);
+#endif
+	RecoveryLedger retry(root);
+	CHECK(retry.initialize().status.code == kBlockedFile);
+	if (target == staged) {
+		CHECK(ledger.begin_delivery_intent(entry.recovery_id, make_test_config()).status.code ==
+			  kBlockedFile);
+	}
+#if defined(_WIN32)
+	REQUIRE(::CloseHandle(lock));
+#else
+	REQUIRE(::chmod(target.c_str(), 0600) == 0);
+#endif
+	REQUIRE(retry.initialize().status.ok());
+	REQUIRE(retry.list_pending().size() == 1U);
+	CHECK(retry.load_artifact(entry.recovery_id).second == artifact);
+	CHECK(std::filesystem::is_empty(ledger.quarantine_directory()));
+}
+
+TEST_CASE("RecoveryLedger retries blocked cleanup after ack without resending") {
+	ScopedTempDir tmp;
+	RecoveryLedger ledger(tmp.path());
+	const auto [status, entry] = ledger.stage_artifact(make_sample_artifact());
+	REQUIRE(status.ok());
+	const auto staged = ledger.artifacts_directory() / entry.artifact_filename;
+#if defined(_WIN32)
+	const auto lock = ::CreateFileW(staged.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+									OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	REQUIRE(lock != INVALID_HANDLE_VALUE);
+#else
+	if (::geteuid() == 0) {
+		return;
+	}
+	REQUIRE(::chmod(ledger.artifacts_directory().c_str(), 0500) == 0);
+#endif
+	CHECK(ledger.mark_acknowledged(entry.recovery_id).code == kBlockedFile);
+	CHECK(ledger.list_pending().empty());
+	CHECK(std::filesystem::exists(staged));
+	RecoveryLedger retry(tmp.path());
+	CHECK(retry.initialize().status.code == kBlockedFile);
+	CHECK(retry.list_pending().empty());
+#if defined(_WIN32)
+	REQUIRE(::CloseHandle(lock));
+#else
+	REQUIRE(::chmod(ledger.artifacts_directory().c_str(), 0700) == 0);
+#endif
+	auto scan = retry.initialize();
+	CHECK(scan.status.ok());
+	CHECK(scan.acknowledged_leftovers_removed == 1U);
+	CHECK(retry.list_pending().empty());
+	CHECK_FALSE(std::filesystem::exists(staged));
+}
+
+TEST_CASE("RecoveryLedger binds cleanup to the file seen before acknowledgement") {
+	ScopedTempDir tmp;
+	RecoveryLedgerHooks hooks;
+	bool swap = false;
+	const auto artifact = make_sample_artifact();
+	const auto path = tmp.path() / "artifacts" / "crash-001.crash";
+	hooks.atomic_write_override = [&](const auto &file, std::span<const uint8_t> bytes) {
+		if (swap) {
+			write_raw_file(path, serialize_crash_artifact(artifact).second);
+		}
+		return atomic_write_file(file, bytes);
+	};
+	RecoveryLedger ledger(tmp.path(), {}, hooks);
+	REQUIRE(ledger.stage_artifact(artifact).first.ok());
+	swap = true;
+	CHECK(ledger.mark_acknowledged(artifact.recovery_id).code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::exists(path));
+	CHECK(ledger.list_pending().empty());
+}
+
+TEST_CASE("RecoveryLedger never publishes more pending entries than it can reload") {
+	ScopedTempDir tmp;
+	RecoveryLedgerLimits limits;
+	limits.max_ledger_entries = 1;
+	RecoveryLedger ledger(tmp.path(), limits);
+	REQUIRE(ledger.stage_artifact(make_sample_artifact("first")).first.ok());
+	CHECK(ledger.stage_artifact(make_sample_artifact("second")).first.code ==
+		  ErrorCode::SizeLimitExceeded);
+	CHECK(ledger.list_pending().size() == 1U);
+	RecoveryLedger restart(tmp.path(), limits);
+	REQUIRE(restart.initialize().status.ok());
+	REQUIRE(restart.list_pending().size() == 1U);
+	CHECK(restart.list_pending().front().recovery_id == "first");
+}
+
+TEST_CASE("RecoveryLedger will not overwrite a collision or unlink the source on a failed move") {
+	ScopedTempDir tmp;
+	RecoveryLedgerHooks hooks;
+	hooks.random_fill = [](std::span<uint8_t> bytes) {
+		std::fill(bytes.begin(), bytes.end(), 0);
+		return Status::success();
+	};
+	RecoveryLedger ledger(tmp.path(), {}, hooks);
+	REQUIRE(ledger.initialize().status.ok());
+	const auto existing = ledger.quarantine_directory() / "q-0000000000000000.bad";
+	write_raw_file(existing, {1});
+	const auto staged = ledger.artifacts_directory() / "junk.crash";
+	write_raw_file(staged, {2, 3});
+	CHECK(ledger.initialize().status.code == ErrorCode::IoError);
+	CHECK(std::filesystem::file_size(existing) == 1);
+	CHECK(std::filesystem::exists(staged));
+	RecoveryLedger retry(tmp.path());
+	CHECK(retry.initialize().status.ok());
+	CHECK_FALSE(std::filesystem::exists(staged));
+}
+
+TEST_CASE("RecoveryLedger distinguishes ledger failures before and after replacement") {
+	for (const bool committed : {false, true}) {
+		CAPTURE(committed);
+		ScopedTempDir tmp;
+		bool fail = false;
+		RecoveryLedgerHooks hooks;
+		auto fault = [&] {
+			return fail ? Status::failure(ErrorCode::IoError, "injected persistence failure")
+						: Status::success();
+		};
+		(committed ? hooks.ledger_write_hooks.after_replace
+				   : hooks.ledger_write_hooks.before_replace) = fault;
+		RecoveryLedger ledger(tmp.path(), {}, hooks);
+		const auto [status, entry] = ledger.stage_artifact(make_sample_artifact(), "raw.obsraw");
+		REQUIRE(status.ok());
+		fail = true;
+		CHECK(ledger.mark_acknowledged(entry.recovery_id).code == ErrorCode::IoError);
+		CHECK(ledger.list_pending().empty() == committed);
+		CHECK(std::filesystem::exists(ledger.artifacts_directory() / entry.artifact_filename));
+		RecoveryLedger restart(tmp.path());
+		const auto scan = restart.initialize();
+		REQUIRE(scan.status.ok());
+		CHECK(restart.list_pending().empty() == committed);
+		CHECK(scan.orphan_temp_removed == 0);
+		CHECK(scan.acknowledged_leftovers_removed == (committed ? 1 : 0));
+		REQUIRE(restart.find_entry(entry.recovery_id).has_value());
+		CHECK(restart.find_entry(entry.recovery_id)->source_token == "raw.obsraw");
+	}
+}
+
+TEST_CASE("RecoveryLedger reloads version 2 producer bytes and all persisted states") {
+	// Generated by stage_artifact on 02078017 with the record and clock below.
+	const std::vector<uint8_t> bytes = {
+		0x4f, 0x42, 0x53, 0x56, 0x43, 0x52, 0x53, 0x48, 0x02, 0x00, 0x00, 0x00, 0xa2, 0x00,
+		0x00, 0x00, 0xc7, 0xab, 0x76, 0x65, 0x06, 0x00, 0x00, 0x00, 0x63, 0x61, 0x73, 0x65,
+		0x2d, 0x31, 0x20, 0x00, 0x00, 0x00, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
+		0x32, 0x32, 0x32, 0x32, 0x34, 0x33, 0x33, 0x33, 0x38, 0x34, 0x34, 0x34, 0x35, 0x35,
+		0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x70, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+	const std::string json =
+		"{\"version\":2,\"entries\":[{\"recovery_id\":\"case-1\",\"project_identity\":\"proj"
+		"ect\",\"frozen_event_id\":\"11111111222243338444555555555555\",\"frozen_sessio"
+		"n_id\":\"\",\"state\":\"discovered\",\"crashed_session_emitted\":false,\"attempt_c"
+		"ount\":0,\"discovered_timestamp_seconds\":123.500000,\"updated_timestamp_sec"
+		"onds\":123.500000,\"artifact_filename\":\"case-1.crash\",\"source_token\":\"raw."
+		"obsraw\",\"quarantine_reason\":\"\"}]}\n";
+	for (const auto state : {RecoveryLedgerState::Discovered, RecoveryLedgerState::Accepted,
+							 RecoveryLedgerState::Acknowledged, RecoveryLedgerState::Quarantined}) {
+		CAPTURE(state);
+		ScopedTempDir tmp;
+		RecoveryLedgerHooks hooks;
+		hooks.wall_clock_seconds = [] { return 123.5; };
+		RecoveryLedger writer(tmp.path(), {}, hooks);
+		CrashArtifactRecord artifact;
+		artifact.recovery_id = "case-1";
+		artifact.frozen_metadata.project_identity = "project";
+		artifact.frozen_event_id = "11111111222243338444555555555555";
+		const auto [status, entry] = writer.stage_artifact(artifact, "raw.obsraw");
+		REQUIRE(status.ok());
+		FileDirectory directory;
+		std::vector<uint8_t> observed;
+		REQUIRE(directory.open_private(tmp.path()).ok());
+		REQUIRE(directory.read("ledger.json", json.size(), observed).ok());
+		CHECK(std::string(observed.begin(), observed.end()) == json);
+		REQUIRE(directory.open_private(writer.artifacts_directory()).ok());
+		REQUIRE(directory.read(entry.artifact_filename, bytes.size(), observed).ok());
+		CHECK(observed == bytes);
+		if (state == RecoveryLedgerState::Accepted) {
+			REQUIRE(writer.commit_delivery_intent(entry.recovery_id, "one.env", false).ok());
+		} else if (state == RecoveryLedgerState::Acknowledged) {
+			REQUIRE(writer.mark_acknowledged(entry.recovery_id).ok());
+		} else if (state == RecoveryLedgerState::Quarantined) {
+			REQUIRE(writer.quarantine_entry(entry.recovery_id, "bad").ok());
+		}
+		RecoveryLedger reader(tmp.path());
+		REQUIRE(reader.initialize().status.ok());
+		REQUIRE(reader.list_all().size() == 1);
+		CHECK(reader.list_all().front() == writer.list_all().front());
+		CHECK(reader.list_all().front().state == state);
+		if (!reader.list_pending().empty()) {
+			CHECK(reader.load_artifact(entry.recovery_id).second == artifact);
+		}
+	}
+}
+
+TEST_CASE("RecoveryLedger rejects a different recovery ID under a pending name") {
+	ScopedTempDir tmp;
+	RecoveryLedger ledger(tmp.path());
+	const auto [status, entry] = ledger.stage_artifact(make_sample_artifact());
+	REQUIRE(status.ok());
+	const auto path = ledger.artifacts_directory() / entry.artifact_filename;
+	const auto other = make_sample_artifact("other");
+	write_raw_file(path, serialize_crash_artifact(other).second);
+	CHECK(ledger.mark_acknowledged(entry.recovery_id).code == ErrorCode::InvalidArgument);
+	RecoveryLedger restart(tmp.path());
+	CHECK(restart.initialize().status.code == ErrorCode::InvalidArgument);
+	CHECK(restart.list_pending().size() == 1);
+	CHECK_FALSE(restart.find_entry(other.recovery_id).has_value());
+	CHECK(std::filesystem::exists(path));
+}
+
+TEST_CASE("RecoveryLedger refuses an unsafe generated filename instead of removing its own copy") {
+	ScopedTempDir tmp;
+	RecoveryLedger ledger(tmp.path());
+	const auto artifact = make_sample_artifact("trailing.");
+	CHECK(ledger.stage_artifact(artifact).first.code == ErrorCode::PathRejected);
+	CHECK(ledger.list_pending().empty());
+	REQUIRE(ledger.initialize().status.ok());
+	const auto path = ledger.artifacts_directory() / "trailing..crash";
+	write_raw_file(path, serialize_crash_artifact(artifact).second);
+	CHECK(ledger.discover_artifact_file(path).first.code == ErrorCode::PathRejected);
+	CHECK(std::filesystem::exists(path));
+}
+
+TEST_CASE("RecoveryLedger rejects an externally replaced ledger and never follows a NUL suffix") {
+	ScopedTempDir tmp;
+	RecoveryLedger ledger(tmp.path());
+	const auto [status, entry] = ledger.stage_artifact(make_sample_artifact());
+	REQUIRE(status.ok());
+	auto path = ledger.ledger_file_path().native();
+	path.push_back(0);
+	path.push_back('x');
+	CHECK(ledger.discover_artifact_file(path).first.code == ErrorCode::PathRejected);
+	CHECK(ledger.discover_artifact_file(ledger.ledger_file_path()).first.code ==
+		  ErrorCode::PathRejected);
+	RecoveryLedger other(tmp.path());
+	REQUIRE(other.initialize().status.ok());
+	REQUIRE(other.stage_artifact(make_sample_artifact("other")).first.ok());
+	CHECK(ledger.mark_acknowledged(entry.recovery_id).code == ErrorCode::PathRejected);
+	REQUIRE(ledger.initialize().status.ok());
+	CHECK(ledger.list_pending().size() == 2);
+}
+
+TEST_CASE("RecoveryLedger preserves a cleanup obligation when terminal eviction is blocked") {
+	ScopedTempDir tmp;
+	RecoveryLedgerLimits limits;
+	limits.max_ledger_entries = 1;
+	RecoveryLedger ledger(tmp.path(), limits);
+	const auto artifact = make_sample_artifact();
+	const auto [status, entry] = ledger.stage_artifact(artifact);
+	REQUIRE(status.ok());
+	REQUIRE(ledger.mark_acknowledged(entry.recovery_id).ok());
+	write_raw_file(ledger.artifacts_directory() / entry.artifact_filename,
+				   serialize_crash_artifact(artifact).second);
+	const auto next = make_sample_artifact("a-new-event");
+	CHECK(ledger.stage_artifact(next).first.code == ErrorCode::SizeLimitExceeded);
+	CHECK_FALSE(std::filesystem::exists(ledger.artifacts_directory() / "a-new-event.crash"));
+	REQUIRE(ledger.initialize().status.ok());
+	CHECK(ledger.list_pending().empty());
+	CHECK(ledger.stage_artifact(next).first.ok());
+}
+
+#if defined(_WIN32)
+TEST_CASE("RecoveryLedger recognizes an alternate spelling of its staged directory") {
+	ScopedTempDir tmp;
+	RecoveryLedger ledger(tmp.path());
+	const auto artifact = make_sample_artifact();
+	const auto [status, entry] = ledger.stage_artifact(artifact);
+	REQUIRE(status.ok());
+	const auto alternate = tmp.path() / "ARTIFACTS" / entry.artifact_filename;
+	REQUIRE(ledger.discover_artifact_file(alternate).first.ok());
+	CHECK(ledger.load_artifact(entry.recovery_id).second == artifact);
+	CHECK(std::filesystem::is_empty(ledger.quarantine_directory()));
+}
+#endif

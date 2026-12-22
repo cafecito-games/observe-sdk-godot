@@ -7,6 +7,7 @@
 #include "platform/observe_apple_bridge.h"
 #include "platform/observe_crash_android.h"
 #include "platform/observe_crash_linux.h"
+#include "platform/observe_fs.h"
 
 #include <chrono>
 #include <unordered_set>
@@ -339,6 +340,24 @@ void CrashRecoveryCoordinator::start_capture_and_recovery(
 		emit_provider_update(make_inactive_crash_provider_update(effective_lifecycle_generation));
 		finish_startup_recovery(generation);
 		return;
+	}
+
+	// Native installation creates raw/ before ledger startup. Create its SDK-owned parent and
+	// the shared quarantine privately first, without changing any consumer directory permissions.
+	if (!custom_hooks) {
+		platform::FileDirectory directory;
+		for (const auto &path : {snapshot.recovery_root, snapshot.quarantine_directory}) {
+			const auto opened = directory.open_private(path, true);
+			if (!opened.ok()) {
+				emit_provider_update(
+					make_inactive_crash_provider_update(effective_lifecycle_generation));
+				emit_diagnostic(core::SeverityLevel::Error,
+								"Failed to prepare private recovery storage: " +
+									opened.status.message);
+				finish_startup_recovery(generation);
+				return;
+			}
+		}
 	}
 
 	// 1. Arm native crash handler subject to editor/debugger policy.

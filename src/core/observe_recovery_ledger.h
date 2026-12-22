@@ -8,6 +8,7 @@
 #include "core/observe_ids.h"
 #include "core/observe_records.h"
 #include "core/observe_recovery_types.h"
+#include "platform/observe_fs.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +46,7 @@ struct RecoveryLedgerHooks {
 	RandomFillFn random_fill;
 	std::function<Status(const std::filesystem::path &, std::span<const uint8_t>)>
 		atomic_write_override;
+	platform::FileWriteHooks ledger_write_hooks;
 };
 
 /// Result of preparing a two-phase durable recovery delivery intent prior to spool commit.
@@ -130,8 +132,8 @@ public:
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
 	stage_artifact(const CrashArtifactRecord &artifact, std::string_view source_token = {});
 
-	/// Validates a specific artifact path using lstat (rejecting symlinks and non-regular files)
-	/// and `platform::validate_contained_path` (rejecting traversal and root escapes), checks size
+	/// Validates a specific artifact path in private recovery storage (rejecting traversal,
+	/// symlinks, reparse points, and non-regular files), checks size
 	/// bounds before reading, deserializes and verifies CRC32, and either records a `Discovered`
 	/// entry with frozen IDs or quarantines the bad input.
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
@@ -225,28 +227,31 @@ public:
 
 private:
 	[[nodiscard]] double now_epoch_seconds() const;
-	[[nodiscard]] Status ensure_directories_locked() const;
+	[[nodiscard]] Status open_locked();
 	[[nodiscard]] Status load_ledger_locked();
-	[[nodiscard]] Status persist_ledger_locked() const;
-	void prune_terminal_entries_locked();
+	[[nodiscard]] Status store_entry_locked(const RecoveryLedgerEntry &entry);
+	[[nodiscard]] Status check_capacity_locked(std::string *evict = nullptr) const;
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
-	discover_path_locked(const std::filesystem::path &artifact_path, bool allow_outside_quarantine,
-						 std::string_view source_token = {});
+	discover_locked(const platform::FileDirectory &source, const platform::FileEntry &file,
+					std::string_view source_token = {},
+					const CrashArtifactRecord *expected = nullptr);
 	[[nodiscard]] std::pair<Status, CrashArtifactRecord>
-	load_and_validate_entry_artifact_locked(RecoveryLedgerEntry &entry);
-	void record_quarantined_entry_locked(const std::string &recovery_id,
-										 const std::string &artifact_filename,
-										 const std::string &reason,
-										 RecoveryLedgerEntry *entry_out = nullptr);
-	void quarantine_regular_file_locked(const std::filesystem::path &source_path,
-										std::size_t file_size, std::string_view reason);
-	void enforce_quarantine_cap_locked(std::size_t incoming_bytes);
-	[[nodiscard]] Status remove_staged_artifact_locked(const std::string &artifact_filename) const;
+	read_staged_locked(const RecoveryLedgerEntry &entry, platform::FileEntry &file) const;
+	[[nodiscard]] std::pair<Status, CrashArtifactRecord>
+	load_and_validate_entry_artifact_locked(const RecoveryLedgerEntry &entry);
+	[[nodiscard]] Status quarantine_file_locked(const platform::FileDirectory &source,
+												const platform::FileEntry &file,
+												std::string_view reason);
+	[[nodiscard]] Status enforce_quarantine_cap_locked(std::size_t incoming_bytes);
 	[[nodiscard]] std::string generate_safe_random_hex(std::size_t byte_count) const;
 
 	std::filesystem::path recovery_dir_;
 	RecoveryLedgerLimits limits_;
 	RecoveryLedgerHooks hooks_;
+	platform::FileDirectory root_;
+	platform::FileDirectory artifacts_;
+	platform::FileDirectory quarantine_;
+	std::optional<platform::FileInfo> ledger_info_;
 	mutable std::mutex mutex_;
 	std::map<std::string, RecoveryLedgerEntry> entries_;
 	bool initialized_ = false;

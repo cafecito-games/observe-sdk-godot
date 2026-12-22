@@ -1139,3 +1139,32 @@ TEST_CASE("HTTP 429 retains crashed session across retry while failed spool stri
 	}
 #endif
 }
+
+TEST_CASE("Default crash setup prepares private recovery storage before discovery") {
+	TempDirGuard tmp("private-storage");
+	const auto root = tmp.path / "recovery";
+	const auto config = make_config(tmp.path);
+	bool failed = false;
+	CrashRecoveryCoordinator coordinator([&](SeverityLevel level, const std::string &message) {
+		if (level == SeverityLevel::Error &&
+			message.find("recovery storage") != std::string::npos) {
+			failed = true;
+		}
+	});
+	coordinator.prepare_runtime_context(config, 1);
+	SUBCASE("first launch") {
+		coordinator.start_capture_and_recovery(config, {}, {}, true, 1);
+		CHECK_FALSE(failed);
+		observe::platform::FileDirectory directory;
+		CHECK(directory.open_private(root).ok());
+		CHECK(directory.open_private(root / "quarantine").ok());
+	}
+	SUBCASE("unsafe parent") {
+		TempDirGuard other("target");
+		std::filesystem::create_directory_symlink(other.path, root);
+		coordinator.start_capture_and_recovery(config, {}, {}, true, 1);
+		CHECK(failed);
+		CHECK_FALSE(coordinator.is_handler_installed());
+		CHECK(std::filesystem::is_empty(other.path));
+	}
+}
