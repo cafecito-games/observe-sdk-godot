@@ -3,12 +3,13 @@
 
 #pragma once
 #if defined(_WIN32)
+#include "platform/observe_pe_images.h"
 #include "platform/observe_windows_artifact.h"
 #include <atomic>
 #include <windows.h>
 
 namespace observe::platform::windows_filter {
-enum class State { Idle, Armed, Writing, Draining };
+enum class State { Idle, Armed, Writing, Draining, Spent };
 struct Metadata {
 	size_t length;
 	uint8_t bytes[kWindowsMetadataLimit];
@@ -30,6 +31,7 @@ struct Storage {
 #endif
 };
 extern Storage storage;
+extern PeSnapshot resident;
 LONG WINAPI filter(EXCEPTION_POINTERS *fault) noexcept;
 } // namespace observe::platform::windows_filter
 #endif

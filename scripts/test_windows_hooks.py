@@ -32,7 +32,7 @@ def check(directory, scenario, enabled, status, marker):
     files = list((directory/"raw").glob("*.obsraw"))
     bodies = [p.read_bytes() for p in files if p.stat().st_size]
     if not enabled or scenario in ("debugger", "clean", "cycle", "replacement", "handled", "resume",
-                                    "kill_after_resume", "disabled", "abort", "terminate", "fastfail"):
+                                    "kill_after_resume", "nested", "shutdown", "disabled", "abort", "terminate", "fastfail"):
         return "empty" if not bodies else "unexpected evidence"
     if scenario == "overflow" and not bodies:
         return "unreserved overflow missed"
@@ -47,7 +47,7 @@ def check(directory, scenario, enabled, status, marker):
         raise ValueError("Invalid minimum or stale metadata")
     code, thread, pc=struct.unpack_from("<IIQ", data, 12)
     base,tid,*_=marker.read_text().split()
-    if (thread==int(tid,16))==(scenario=="worker"):
+    if scenario!="simultaneous" and (thread==int(tid,16))==(scenario=="worker"):
         raise ValueError("Incorrect crashed thread")
     if code != (0xc0000005 if scenario=="terminate_previous" else status):
         raise ValueError("Wrong fault code")
@@ -57,7 +57,7 @@ def check(directory, scenario, enabled, status, marker):
             raise ValueError("Unexpected stack")
         return "minimum"
     if not block(stack,b"OBWS"):
-        raise ValueError("Missing or invalid stack")
+        raise ValueError(f"Missing or invalid stack gen={struct.unpack_from('<Q',data,36)[0]} stack_bytes={len(stack)}")
     count,=struct.unpack_from("<I",stack,24)
     pcs=struct.unpack_from(f"<{count}Q",stack,32)
     if pc!=pcs[0] or count<3:
@@ -74,7 +74,7 @@ def check(directory, scenario, enabled, status, marker):
 def qualify(host, program, directory):
     controls = {
         "debugger": 95 if host == "editor" else 0, "clean": 0, "cycle": 0, "replacement": 0,
-        "handled": 0, "resume": 0, "kill_after_resume": 94, "terminate_previous": 93,
+        "handled": 0, "resume": 0, "nested": 0, "shutdown": 0, "simultaneous": 0xc0000005, "contention": 0xc0000005, "kill_after_resume": 94, "terminate_previous": 93,
         "av": 0xc0000005, "worker": 0xc0000005, "overflow": (0xc00000fd, 0xc0000005),
         "reserved": 0xc00000fd, "partial": 0xc0000005, "torn": 0xc0000005,
         "trap": 0xc000001d, "abort": 3, "terminate": 3, "fastfail": 0xc0000409,
@@ -132,6 +132,7 @@ def main():
         shutil.copytree(ROOT / "tests/fixtures/windows_hooks", project)
         for path in (project, export):
             shutil.copyfile(dll, path / "hook.dll")
+            shutil.copyfile(dll.with_name("loader.dll"), path / "loader.dll")
         game = export / "game.exe"
         shutil.copyfile(template, game)
         for args in (["--import"], ["--export-pack", "Windows Desktop", str(export / "game.pck")]):

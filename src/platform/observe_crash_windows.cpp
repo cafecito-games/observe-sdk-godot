@@ -12,6 +12,7 @@
 #include <mutex>
 
 namespace observe::platform {
+PeSnapshot windows_filter::resident;
 using namespace windows_filter;
 using core::ErrorCode;
 using core::Status;
@@ -46,7 +47,7 @@ std::string active_windows_crash_id() {
 Status update_windows_crash(const core::FrozenSessionMetadata &metadata) {
 	std::lock_guard guard(lifecycle);
 	auto current = storage.state.load();
-	if (current == State::Idle || current == State::Draining)
+	if (current != State::Armed && current != State::Writing)
 		return Status::failure(ErrorCode::NotInitialized, "Windows crash capture inactive");
 	return publish(metadata);
 }
@@ -87,6 +88,13 @@ Status install_windows_crash(const std::filesystem::path &directory,
 	if (!start_pe_image_monitor())
 		return Status::failure(ErrorCode::Unavailable, "Could not snapshot Windows images");
 	try {
+		auto snapshot = acquire_pe_images();
+		if (!snapshot) {
+			stop_pe_image_monitor();
+			return Status::failure(ErrorCode::Unavailable, "Windows images changed during setup");
+		}
+		resident = snapshot->resident_subset(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)),
+											 reinterpret_cast<uintptr_t>(module));
 		auto created = raw.preopen_crash(name, storage.file);
 		if (!created.ok()) {
 			stop_pe_image_monitor();
@@ -126,6 +134,8 @@ Status uninstall_windows_crash() {
 			ok =
 				SetFileInformationByHandle(storage.file, FileDispositionInfo, &erase, sizeof erase);
 			ok = CloseHandle(storage.file) && ok;
+		} else if (current == State::Spent) {
+			storage.state.store(State::Idle);
 		} else if (current == State::Writing) {
 			if (!storage.state.compare_exchange_strong(current, State::Draining))
 				continue;

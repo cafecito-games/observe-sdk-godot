@@ -17,3 +17,4 @@ x86_64-w64-mingw32-g++ -Wl,--wrap=__emutls_get_address,--build-id,--no-insert-ti
 x86_64-w64-mingw32-g++ "${flags[@]}" -municode -static tests/windows/debug_fixture.cpp -o "$out/debug_fixture.exe"
 x86_64-w64-mingw32-objdump -p "$out/hook.dll" | awk '$1=="ImageBase"{print $2}' > "$out/map.txt"
 x86_64-w64-mingw32-nm -nC "$out/hook.dll" | grep -E 'fault_(leaf|middle|outer)\(\)$' >> "$out/map.txt"
+x86_64-w64-mingw32-g++ "${flags[@]}" -shared -static tests/windows/loader_fixture.cpp -o "$out/loader.dll"

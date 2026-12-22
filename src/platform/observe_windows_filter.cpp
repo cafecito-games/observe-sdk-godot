@@ -39,7 +39,22 @@ template <class T> bool checked_copy(T &out, const T *ptr) noexcept {
 		   read == sizeof out;
 }
 
-size_t walk(PeSnapshotStore::Lease &images) noexcept {
+struct Images {
+	PeSnapshotStore::Lease lease;
+	const PeSnapshot *value;
+	// Godot can load symbol libraries while reporting a signal before UEF. Only
+	// the pinned DLL and process image are safe to retain across a loader change.
+	Images() noexcept
+		: lease(acquire_pe_images()),
+		  value(lease && lease.current() ? lease.operator->() : &resident) {}
+	bool current() const noexcept {
+		return value == &resident || lease.current();
+	}
+	const PeSnapshot *operator->() const noexcept {
+		return value;
+	}
+};
+size_t walk(Images &images) noexcept {
 	auto &context = storage.context;
 	ULONG_PTR low = 0, high = 0;
 	GetCurrentThreadStackLimits(&low, &high);
@@ -75,9 +90,9 @@ void capture(EXCEPTION_POINTERS *fault) noexcept {
 	if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
 		code != EXCEPTION_STACK_OVERFLOW)
 		return;
-	auto images = acquire_pe_images();
+	Images images;
 	WindowsFault data{code, GetCurrentThreadId(), storage.context.Rip, timestamp(),
-					  images && images.current() ? images->generation : 0};
+					  images.current() ? images->generation : 0};
 	auto *slot = storage.published.load();
 	storage.reading.store(slot);
 	if (!slot || slot != storage.published.load()) {
@@ -123,7 +138,11 @@ LONG WINAPI filter(EXCEPTION_POINTERS *fault) noexcept {
 	if (reusable && storage.state.compare_exchange_strong(expected, State::Armed))
 		return disposition;
 	CloseHandle(storage.file);
-	storage.state.store(State::Idle);
+	// A previous owner may continue outside the process-level exception filter.
+	// Keep the installation in a disarmable state until healthy lifecycle teardown.
+	expected = State::Writing;
+	if (!storage.state.compare_exchange_strong(expected, State::Spent))
+		storage.state.store(State::Idle);
 	return disposition;
 }
 } // namespace observe::platform::windows_filter

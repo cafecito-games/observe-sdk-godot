@@ -28,6 +28,12 @@ volatile int *volatile bad_address = nullptr;
 volatile int result = 0;
 std::string_view scenario;
 bool editor;
+bool enabled;
+std::atomic<unsigned> nested{0};
+bool resumable() {
+	return scenario == "resume" || scenario == "kill_after_resume" || scenario == "nested" ||
+		   scenario == "shutdown";
+}
 
 [[gnu::noinline, gnu::optimize("no-optimize-sibling-calls")]] int exhaust(unsigned depth) {
 	volatile unsigned char page[4096];
@@ -51,7 +57,7 @@ bool editor;
 		std::terminate();
 	if (scenario == "fastfail")
 		asm volatile("int $0x29" : : "c"(FAST_FAIL_FATAL_APP_EXIT));
-	if (scenario == "handled" || scenario == "resume" || scenario == "kill_after_resume") {
+	if (scenario == "handled" || resumable()) {
 		RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
 		return 1;
 	}
@@ -68,6 +74,13 @@ bool editor;
 }
 
 LONG WINAPI resume(EXCEPTION_POINTERS *fault) {
+	if (enabled && scenario == "shutdown" && !observe::platform::uninstall_windows_crash().ok())
+		ExitProcess(65);
+	if (enabled && scenario == "nested" && !nested.fetch_add(1)) {
+		if (observe::platform::windows_filter::filter(fault) != EXCEPTION_CONTINUE_EXECUTION ||
+			nested.load() != 2)
+			ExitProcess(66);
+	}
 	return fault->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION
 			   ? EXCEPTION_CONTINUE_EXECUTION
 			   : EXCEPTION_CONTINUE_SEARCH;
@@ -87,7 +100,7 @@ void run() {
 		ExitProcess(88);
 	auto previous = SetUnhandledExceptionFilter(nullptr);
 	SetUnhandledExceptionFilter(previous);
-	if (scenario == "resume" || scenario == "kill_after_resume")
+	if (resumable())
 		SetUnhandledExceptionFilter(resume);
 	if (scenario == "terminate_previous")
 		SetUnhandledExceptionFilter(terminate_previous);
@@ -95,7 +108,7 @@ void run() {
 	if (scenario == "handled" && !vehicle)
 		ExitProcess(81);
 	using namespace observe::platform;
-	const bool enabled = std::getenv("OBSERVE_TEST_ACTIVE") != nullptr;
+	enabled = std::getenv("OBSERVE_TEST_ACTIVE") != nullptr;
 	auto before = SetUnhandledExceptionFilter(previous);
 	SetUnhandledExceptionFilter(before);
 	observe::core::FrozenSessionMetadata metadata;
@@ -133,7 +146,30 @@ void run() {
 	std::fprintf(out, "%llx %lx %d %d\n", reinterpret_cast<uint64_t>(&__ImageBase),
 				 GetCurrentThreadId(), editor, IsDebuggerPresent() ? 1 : 0);
 	std::fclose(out);
-	if (scenario == "worker") {
+	if (scenario == "contention") {
+		auto ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!ready ||
+			!SetEnvironmentVariableW(L"OBSERVE_TEST_EVENT",
+									 std::to_wstring(reinterpret_cast<uintptr_t>(ready)).c_str()))
+			ExitProcess(63);
+		std::thread loader([] { (void)LoadLibraryW(L".\\loader.dll"); });
+		if (WaitForSingleObject(ready, 10000) != WAIT_OBJECT_0)
+			ExitProcess(64);
+		result = fault_outer();
+		loader.join();
+		CloseHandle(ready);
+	} else if (scenario == "simultaneous") {
+		std::atomic<int> ready{0};
+		auto fail = [&] {
+			ready.fetch_add(1);
+			while (ready.load() != 2)
+				SwitchToThread();
+			(void)fault_outer();
+		};
+		std::thread worker(fail);
+		fail();
+		worker.join();
+	} else if (scenario == "worker") {
 		std::thread worker([] { result = fault_outer(); });
 		worker.join();
 	} else {
