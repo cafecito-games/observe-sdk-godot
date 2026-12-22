@@ -78,6 +78,12 @@ tasks:
     cmds:
       - ./scripts/run-python.sh scripts/test_windows_difs.py
 
+  test:windows:artifacts:
+    desc: Run the staged Windows crash format and filesystem tests on native Windows
+    cmds:
+      - python scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin --check-only
+      - ./build/windows-x86_64-tests/bin/observe_test_windows_artifact.exe
+
   test:windows:images:
     desc: Build and compare MinGW PE fixtures on Linux or run the staged native probe on Windows
     cmds:

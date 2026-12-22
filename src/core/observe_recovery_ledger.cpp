@@ -3,6 +3,8 @@
 
 #include "core/observe_recovery_ledger.h"
 
+#include "core/observe_crc32.h"
+
 #include "platform/observe_fs.h"
 
 #include <algorithm>
@@ -260,18 +262,6 @@ constexpr std::size_t kMaxContextLines = 32U;
 		return false;
 	}
 	return token.find('\0') == std::string_view::npos;
-}
-
-[[nodiscard]] uint32_t compute_crc32(std::span<const uint8_t> data) noexcept {
-	uint32_t crc = 0xFFFFFFFFU;
-	for (const uint8_t byte : data) {
-		crc ^= static_cast<uint32_t>(byte);
-		for (int bit = 0; bit < 8; ++bit) {
-			const uint32_t mask = (crc & 1U) != 0U ? 0xEDB88320U : 0U;
-			crc = (crc >> 1U) ^ mask;
-		}
-	}
-	return ~crc;
 }
 
 [[nodiscard]] bool is_safe_recovery_id(std::string_view value) noexcept {
@@ -1368,11 +1358,15 @@ std::string compute_project_identity(std::string_view endpoint, std::string_view
 	combined.push_back('\n');
 	combined.append(project_id);
 
-	const std::array<uint8_t, 32> digest = compute_sha256_bytes(combined);
+	return recovery_fingerprint(combined).substr(0, 32);
+}
+
+std::string recovery_fingerprint(std::string_view bytes) {
+	const auto digest = compute_sha256_bytes(bytes);
 	static constexpr char kHex[] = "0123456789abcdef";
 	std::string out;
-	out.resize(32U);
-	for (std::size_t idx = 0U; idx < 16U; ++idx) {
+	out.resize(2 * digest.size());
+	for (std::size_t idx = 0U; idx < digest.size(); ++idx) {
 		out[idx * 2U] = kHex[(digest[idx] >> 4U) & 0x0FU];
 		out[idx * 2U + 1U] = kHex[digest[idx] & 0x0FU];
 	}
