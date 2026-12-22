@@ -152,6 +152,9 @@ platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
 gpm install
 ```
 
+When upgrading Observe, close the project before running `gpm install` and reopen it
+afterward. The native extension does not support hot reload.
+
 | Slice | Contents |
 | --- | --- |
 | `core` *(always installed)* | Partitioned `observe.gdextension`, `plugin.cfg`, editor plugin, `ObserveFeedbackForm`, generated XML docs, third-party notices |
@@ -263,6 +266,9 @@ recovery ledger and `observe difs upload` symbolication.
 > **Windows `x86_64` is a temporary no-op build.** It registers the same classes and reports
 > success, including `delivery_succeeded`, but discards all telemetry and captures no crashes
 > ([ADR 0011](docs/decisions/0011-temporary-noop-windows-build.md)).
+> For a fresh Windows `--headless --import`, use an editor with the
+> [GDExtension shutdown fix](docs/dependencies.md#windows-editors-ci-only).
+> Upstream Godot `4.7.2-stable` can exit unsuccessfully after completing the scan.
 
 Web, Intel macOS, 32-bit architectures (`armeabi-v7a`, `x86`), Linux `arm64`, and
 consoles are **not** release targets. Unsupported targets fail explicitly rather than silently

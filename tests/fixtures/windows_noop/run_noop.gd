@@ -51,7 +51,21 @@ func _test_attachments(root: String) -> void:
 	_check(DirAccess.remove_absolute(root) == OK, "attachment directory released")
 
 
+func _expect_delivery(result: ObserveCaptureResult, label: String) -> void:
+	_check(result.is_accepted(), label + " accepted")
+	var event_id := result.get_event_id()
+	_check(not event_id.is_empty(), label + " returns an event ID")
+	_check(not _delivered_ids.has(event_id), label + " defers the delivery signal")
+	for _frame in DELIVERY_FRAME_LIMIT:
+		if _delivered_ids.has(event_id):
+			break
+		await process_frame
+	_check(_delivered_ids.has(event_id), label + " emits delivery_succeeded on the singleton")
+	_check(_failed_ids.is_empty(), "delivery_failed never fires")
+
+
 func _run() -> void:
+	_check(Engine.get_singleton("ObserveSDK") == ObserveSDK, "ObserveSDK singleton registered")
 	var capabilities := ObserveSDK.get_platform_capabilities()
 	_check(capabilities["os_name"] == "windows", "host reports windows")
 	_check(not capabilities["native_http"], "no native HTTP capability")
@@ -68,17 +82,13 @@ func _run() -> void:
 		func(id: String, _code: int, _message: String) -> void: _failed_ids.append(id)
 	)
 
-	var result := ObserveSDK.capture_message("discarded on Windows")
-	_check(result.is_accepted(), "capture_message is accepted")
-	_check(not result.get_event_id().is_empty(), "capture_message returns an event ID")
-	_check(_delivered_ids.is_empty(), "delivery signal does not fire inside the capture call")
-
-	for _frame in DELIVERY_FRAME_LIMIT:
-		if _delivered_ids.has(result.get_event_id()):
-			break
-		await process_frame
-	_check(_delivered_ids.has(result.get_event_id()), "delivery_succeeded fires for the event")
-	_check(_failed_ids.is_empty(), "delivery_failed never fires")
+	# ClassDB can construct other instances. Neither construction nor destruction
+	# should take the registered singleton's main-thread signal callback.
+	var temporary: Object = ClassDB.instantiate("ObserveSDK")
+	_check(temporary != null and temporary != ObserveSDK, "created temporary SDK instance")
+	await _expect_delivery(ObserveSDK.capture_message("discarded on Windows"), "capture_message")
+	if temporary != null and temporary != ObserveSDK:
+		temporary.free()
 
 	_check(_capture_file("res://project.godot") == ObserveSDK.ERROR_PATH_REJECTED, "no configured roots")
 	var payload := PackedByteArray([0, 255])
@@ -87,7 +97,7 @@ func _run() -> void:
 	_check(attachment.get_bytes() == PackedByteArray([0, 255]), "in-memory bytes copied")
 	var event := ObserveEvent.create_message("bytes attachment")
 	event.add_attachment(attachment)
-	_check(ObserveSDK.capture_event(event).is_accepted(), "in-memory attachment needs no root")
+	await _expect_delivery(ObserveSDK.capture_event(event), "in-memory attachment without a root")
 
 	var flush := ObserveSDK.flush(1000)
 	if not flush.is_done():

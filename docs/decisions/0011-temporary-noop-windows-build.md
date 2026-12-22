@@ -32,6 +32,8 @@ needs a native HTTP adapter, durable spool, and crash backend that do not exist 
   `delivery_succeeded` and delivery statistics are not evidence that Observe received anything.
 - Documentation and consumer skills must state that Windows sends no telemetry.
 - The library is cross-compiled with MinGW-w64 GCC, with its C++ runtime linked statically.
-- Windows CI loads the library in upstream Godot `4.7.2-stable`, because the pinned Cafecito
-  Godot release has no Windows editor, and compares the registered API with the checked-in docs.
+- Windows CI builds a [pinned Cafecito editor](../dependencies.md#windows-editors-ci-only)
+  for fresh and repeat imports because upstream `4.7.2-stable` can fail during editor shutdown
+  after discovering a GDExtension. Both editors run the game. The upstream editor also
+  compares the registered API with the checked-in docs.
 - Full Windows support removes `OBSERVE_NOOP_RUNTIME`, `src/noop/`, and the no-op sink.

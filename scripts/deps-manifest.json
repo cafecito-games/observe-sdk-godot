@@ -98,6 +98,16 @@
         "windows-template_release.zip": "d44e04519446c59def27754de253ee4c8839b276d92ffe71306adf56f118873a"
       }
     },
+    "godot-windows-editor-source": {
+      "version": "v4.7.2-20261221.1",
+      "commit": "a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7",
+      "url": "https://github.com/cafecito-games/godot/archive/a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7.tar.gz",
+      "filename": "godot-a410bfc7d2.tar.gz",
+      "sha256": "5c26c28f0d9e9e491e2422bf807af7882b6cd99a98ece5770e6c2f28abd418b5",
+      "license": "MIT",
+      "extract_dir": "godot-windows-editor-source",
+      "strip_components": 1
+    },
     "godot-windows-editor": {
       "version": "4.7.2-stable",
       "commit": "ed1daf0bf001b61586d9930840f2f1394092c079",

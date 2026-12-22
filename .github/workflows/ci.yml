@@ -602,6 +602,52 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  windows-cafecito-editor:
+    name: Windows Cafecito Editor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install MinGW-w64 POSIX and SCons
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix scons
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+      - name: Fingerprint the editor source and toolchain
+        id: editor
+        shell: bash
+        run: |
+          pin="$(python3 scripts/dependency_fingerprint.py godot-windows-editor-source)"
+          tools="$({
+            x86_64-w64-mingw32-g++ --version
+            x86_64-w64-mingw32-ld --version
+            scons --version
+          } | sha256sum | cut -d' ' -f1)"
+          echo "key=${pin}-${tools}" >> "${GITHUB_OUTPUT}"
+      - name: Cache the Windows console editor
+        id: editor-cache
+        uses: actions/cache@v4
+        with:
+          path: build/windows-editor
+          key: windows-cafecito-editor-${{ steps.editor.outputs.key }}-${{ hashFiles('scripts/build-windows-editor.sh') }}
+      - name: Build the pinned editor for first imports
+        if: steps.editor-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build-windows-editor.sh
+      - name: Verify the built or restored editor
+        working-directory: build/windows-editor
+        # Consume the checksum written by scripts/build-windows-editor.sh:23.
+        run: sha256sum --check godot.windows.editor.x86_64.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cafecito-editor
+          path: build/windows-editor/godot.windows.editor.x86_64.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   windows-sdk-symbols:
     name: Windows SDK Symbols and Upload
     runs-on: ubuntu-24.04
@@ -653,7 +699,9 @@ jobs:
     name: Windows Symbol Runtime and Native Upload
     runs-on: windows-2025
     timeout-minutes: 15
-    needs: windows-sdk-symbols
+    needs:
+      - windows-sdk-symbols
+      - windows-cafecito-editor
     defaults:
       run:
         shell: bash
@@ -666,12 +714,16 @@ jobs:
           pattern: windows-symbol-runtimes
           path: build/windows-symbols
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cafecito-editor
+          path: build/windows-editor
       - name: Load each stripped DLL in Godot without its debug companion
         run: |
           ./scripts/fetch-deps.sh godot-windows-editor
-          godot=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
+          upstream=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
           for variant in template_debug template_release; do
-            ./scripts/test-windows-noop.sh "${godot}" \
+            ./scripts/test-windows-noop.sh build/windows-editor/godot.windows.editor.x86_64.exe "${upstream}" \
               "build/windows-symbols/${variant}/runtime/libobserve.windows.${variant}.x86_64.dll"
           done
       - uses: actions/download-artifact@v4
@@ -842,6 +894,7 @@ jobs:
     runs-on: windows-2025
     needs:
       - windows-noop-build
+      - windows-cafecito-editor
     defaults:
       run:
         shell: bash
@@ -859,15 +912,20 @@ jobs:
           path: .
           merge-multiple: true
 
-      - name: Fetch pinned Windows Godot editor
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cafecito-editor
+          path: build/windows-editor
+
+      - name: Fetch pinned upstream Windows Godot editor
         id: godot
         run: ./scripts/fetch-deps.sh godot-windows-editor
 
-      - name: Verify no-op runtime behavior
+      - name: Verify fresh imports and no-op behavior
         run: |
-          godot=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
+          upstream=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
           for variant in template_debug template_release; do
-            ./scripts/test-windows-noop.sh "${godot}" \
+            ./scripts/test-windows-noop.sh build/windows-editor/godot.windows.editor.x86_64.exe "${upstream}" \
               "build/windows-x86_64-${variant}/bin/libobserve.windows.${variant}.x86_64.dll"
           done
 

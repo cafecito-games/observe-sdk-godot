@@ -6,6 +6,10 @@ config_version=5
 config/name="ObserveWindowsNoop"
 config/features=PackedStringArray("4.7")
 
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/observe_import_check/plugin.cfg")
+
 [observe]
 
 config/enabled=true
