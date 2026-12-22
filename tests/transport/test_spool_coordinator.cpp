@@ -336,7 +336,7 @@ TEST_CASE("SpoolCoordinator extracts recovered metadata, quarantines unreadable 
 		auto backend = std::make_shared<FakeSpoolBackend>();
 		SpoolEntry bad_entry;
 		bad_entry.filename = "corrupt.env";
-		backend->read_status = Status::failure(ErrorCode::IoError, "corrupt payload");
+		backend->read_status = Status::failure(ErrorCode::InvalidArgument, "corrupt payload");
 		const RecoveredEntryLoadOutcome bad_load =
 			SpoolCoordinator::load_recovered_entry(backend, bad_entry, false);
 		CHECK_FALSE(bad_load.status.ok());
@@ -447,5 +447,18 @@ TEST_CASE("SpoolCoordinator extracts recovered metadata, quarantines unreadable 
 			REQUIRE(post.remove_error_diagnostic.has_value());
 			CHECK(post.remove_error_diagnostic->level == SeverityLevel::Error);
 		}
+	}
+}
+
+TEST_CASE("SpoolCoordinator keeps ambiguous replay failures available for a later launch") {
+	for (const auto code : {ErrorCode::IoError, ErrorCode::PathRejected, ErrorCode::TimedOut}) {
+		auto backend = std::make_shared<FakeSpoolBackend>();
+		backend->read_status = Status::failure(code, "cannot safely read");
+		SpoolEntry entry;
+		entry.filename = "pending.env";
+		const auto loaded = SpoolCoordinator::load_recovered_entry(backend, entry, false);
+		CHECK(loaded.status.code == code);
+		CHECK_FALSE(loaded.quarantined);
+		CHECK(backend->quarantined_files.empty());
 	}
 }

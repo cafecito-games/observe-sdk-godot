@@ -5,6 +5,7 @@
 
 #include "core/observe_config.h"
 #include "core/observe_error.h"
+#include "platform/observe_fs.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -171,15 +172,27 @@ public:
 
 private:
 	[[nodiscard]] std::size_t effective_quarantine_cap() const noexcept;
-	[[nodiscard]] bool sync_directory(const std::filesystem::path &dir) const noexcept;
-	void quarantine_regular_file_locked(const std::filesystem::path &source_path,
-										std::size_t file_size);
-	void enforce_quarantine_cap_locked(std::size_t incoming_bytes);
-	[[nodiscard]] core::Status unlink_entry_file_locked(const std::string &filename);
+	struct ActiveEntry {
+		SpoolEntry entry;
+		platform::FileInfo file;
+	};
+	using Entries = std::map<std::string, ActiveEntry>;
+
+	[[nodiscard]] platform::FileResult quarantine_locked(const std::string &name,
+														 const platform::FileInfo &file);
+	[[nodiscard]] platform::FileResult write_locked(const std::string &name,
+													std::span<const uint8_t> bytes,
+													const platform::FileInfo *expected,
+													platform::FileInfo &written);
+	[[nodiscard]] core::Status evict_locked(std::size_t target_bytes, const std::string &keep,
+											std::vector<SpoolEntry> &evicted);
+	void forget_locked(Entries::iterator it);
 
 	SpoolConfig config_;
 	mutable std::mutex mutex_;
-	std::map<std::string, SpoolEntry> entries_;
+	platform::FileDirectory directory_;
+	bool opened_ = false;
+	Entries entries_;
 	std::size_t current_bytes_ = 0U;
 };
 

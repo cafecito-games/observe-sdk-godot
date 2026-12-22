@@ -186,7 +186,7 @@ public:
 	[[nodiscard]] static RecoveredEntryMetadata
 	extract_recovered_entry_metadata(const SpoolEntry &entry);
 
-	// Reads a recovered entry from storage, quarantining it on read failure, and optionally
+	// Reads a recovered entry from storage, quarantining only verified corruption, and optionally
 	// strips crashed session items before the first send attempt. Invoke outside engine mutex.
 	[[nodiscard]] static RecoveredEntryLoadOutcome
 	load_recovered_entry(const std::shared_ptr<SpoolBackend> &backend, const SpoolEntry &entry,

@@ -216,9 +216,16 @@ SpoolCoordinator::load_recovered_entry(const std::shared_ptr<SpoolBackend> &back
 
 	const core::Status read_status = backend->read_entry(entry.filename, outcome.bytes);
 	if (!read_status.ok()) {
-		(void)backend->quarantine_entry(entry.filename);
 		outcome.status = read_status;
-		outcome.quarantined = true;
+		// Only confirmed bad framing is corruption. A sharing, identity or access error
+		// must leave the committed envelope available to a later healthy launch.
+		if (read_status.code == core::ErrorCode::InvalidArgument) {
+			const auto moved = backend->quarantine_entry(entry.filename);
+			outcome.quarantined = moved.ok();
+			if (!moved.ok()) {
+				outcome.status = moved;
+			}
+		}
 		return outcome;
 	}
 
@@ -305,13 +312,14 @@ PostAttemptSpoolOutcome SpoolCoordinator::finalize_after_delivery_attempt(
 	if (should_remove_spool && !preserve_spool && !spool_removed_for_session_safety &&
 		backend != nullptr && !spool_filename.empty()) {
 		const core::Status remove_status = backend->remove(spool_filename);
-		if (!remove_status.ok() && !recovery_id.empty()) {
+		if (!remove_status.ok()) {
 			outcome.final_spool_preserved = true;
 			outcome.remove_error_diagnostic = SpoolDiagnosticNotice{
 				.error_code = remove_status.code,
 				.level = core::SeverityLevel::Error,
-				.message = "failed to remove crash recovery spool file '" + spool_filename +
-						   "': " + remove_status.message,
+				.message = (recovery_id.empty() ? "failed to remove spool file '"
+												: "failed to remove crash recovery spool file '") +
+						   spool_filename + "': " + remove_status.message,
 			};
 		} else if (remove_status.ok() && session_strip_attempted && !spool_session_stripped) {
 			outcome.spool_removed_for_session_safety = true;

@@ -10,15 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
-#include <cstdio>
-#include <cstring>
-#include <dirent.h>
-#include <fcntl.h>
+#include <limits>
 #include <set>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace observe::transport {
 namespace {
@@ -329,131 +323,17 @@ constexpr std::size_t kDefaultMaxQuarantineBytes = std::size_t{4} * 1024U * 1024
 	return normalized;
 }
 
-[[nodiscard]] core::Status normalize_spool_root_path(const std::filesystem::path &directory,
-													 std::string &normalized_out) {
+[[nodiscard]] core::Status check_root(const std::filesystem::path &directory) {
 	if (directory.empty()) {
 		return core::Status::failure(core::ErrorCode::InvalidConfiguration,
 									 "spool directory must not be empty");
 	}
-	const std::string raw_path = directory.string();
-	if (raw_path.find('\0') != std::string::npos) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "spool directory contains embedded NUL byte");
-	}
-	for (const std::filesystem::path &component : directory) {
-		if (component == "..") {
-			return core::Status::failure(core::ErrorCode::PathRejected,
-										 "spool directory must not contain parent traversal");
-		}
-	}
-
-	std::string text = directory.lexically_normal().string();
-	while (true) {
-		while (text.size() > 1U && text.back() == '/') {
-			text.pop_back();
-		}
-		if (text.size() >= 2U && text[text.size() - 2U] == '/' && text.back() == '.') {
-			text.resize(text.size() - 2U);
-			if (text.empty()) {
-				text = "/";
-			}
-			continue;
-		}
-		break;
-	}
-	if (text.empty() || text == "." || text == "..") {
+	if (directory.lexically_normal() == ".") {
 		return core::Status::failure(core::ErrorCode::PathRejected,
 									 "spool directory must resolve to a concrete directory path");
 	}
-	normalized_out = std::move(text);
-	return core::Status::success();
-}
-
-[[nodiscard]] core::Status validate_or_create_spool_root(const std::filesystem::path &directory,
-														 bool verify_writable) {
-	std::string normalized_root;
-	const core::Status normalize_status = normalize_spool_root_path(directory, normalized_root);
-	if (!normalize_status.ok()) {
-		return normalize_status;
-	}
-
-	struct stat root_stat = {};
-	bool created_directory = false;
-	if (::lstat(normalized_root.c_str(), &root_stat) == 0) {
-		if (S_ISLNK(root_stat.st_mode)) {
-			return core::Status::failure(core::ErrorCode::PathRejected,
-										 "spool directory must not be a symlink");
-		}
-		if (!S_ISDIR(root_stat.st_mode)) {
-			return core::Status::failure(core::ErrorCode::PathRejected,
-										 "spool directory path is not a directory");
-		}
-	} else if (errno == ENOENT) {
-		std::error_code create_error;
-		std::filesystem::create_directories(std::filesystem::path(normalized_root), create_error);
-		if (create_error) {
-			return core::Status::failure(core::ErrorCode::IoError,
-										 "failed to create spool directory");
-		}
-		if (::lstat(normalized_root.c_str(), &root_stat) != 0) {
-			return core::Status::failure(core::ErrorCode::IoError,
-										 "failed to verify created spool directory");
-		}
-		if (S_ISLNK(root_stat.st_mode) || !S_ISDIR(root_stat.st_mode)) {
-			return core::Status::failure(core::ErrorCode::PathRejected,
-										 "created spool path is not a regular directory");
-		}
-		created_directory = true;
-	} else if (errno == ENOTDIR || errno == ELOOP) {
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "spool directory parent path is invalid");
-	} else {
-		return core::Status::failure(core::ErrorCode::IoError, "failed to inspect spool directory");
-	}
-
-	if (created_directory) {
-		::chmod(normalized_root.c_str(), 0700);
-	}
-
-	if (verify_writable) {
-		std::array<uint8_t, 8> random_bytes{};
-		std::string probe_suffix;
-		if (platform::fill_secure_random_bytes(random_bytes).ok()) {
-			probe_suffix = to_hex_lower(random_bytes);
-		} else {
-			probe_suffix = std::to_string(static_cast<uint64_t>(::getpid()));
-		}
-		const std::filesystem::path probe_path =
-			std::filesystem::path(normalized_root) / (".tmp-probe-" + probe_suffix);
-		const int probe_fd =
-			::open(probe_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-		if (probe_fd < 0) {
-			return core::Status::failure(core::ErrorCode::IoError,
-										 "spool directory is not writable");
-		}
-		const bool closed = (::close(probe_fd) == 0);
-		const bool unlinked = (::unlink(probe_path.c_str()) == 0);
-		if (!closed || !unlinked) {
-			return core::Status::failure(core::ErrorCode::IoError,
-										 "spool directory writability probe failed");
-		}
-	}
-
-	return core::Status::success();
-}
-
-[[nodiscard]] bool sync_descriptor(int fd) noexcept {
-#if defined(__APPLE__)
-	if (::fcntl(fd, F_FULLFSYNC) == 0) {
-		return true;
-	}
-	if (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY) {
-		return ::fsync(fd) == 0;
-	}
-	return false;
-#else
-	return ::fsync(fd) == 0;
-#endif
+	std::string checked;
+	return platform::path_to_utf8(directory, checked);
 }
 
 // Minimal recursive-descent JSON validator used to check envelope and item header lines.
@@ -775,51 +655,6 @@ category_from_item_type(std::string_view item_type) noexcept {
 	return std::nullopt;
 }
 
-[[nodiscard]] core::Status read_regular_file_bounded(const std::filesystem::path &path,
-													 std::size_t max_bytes,
-													 std::vector<uint8_t> &bytes_out) {
-	bytes_out.clear();
-	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
-		return core::Status::failure(core::ErrorCode::IoError, "failed to open spool file");
-	}
-
-	struct stat st = {};
-	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-		::close(fd);
-		return core::Status::failure(core::ErrorCode::PathRejected,
-									 "spool path is not a regular file");
-	}
-	if (st.st_size <= 0) {
-		::close(fd);
-		return core::Status::failure(core::ErrorCode::InvalidArgument, "spool file is empty");
-	}
-	const auto file_size = static_cast<uint64_t>(st.st_size);
-	if (file_size > static_cast<uint64_t>(max_bytes)) {
-		::close(fd);
-		return core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-									 "spool file exceeds maximum envelope byte cap");
-	}
-
-	bytes_out.resize(static_cast<std::size_t>(file_size));
-	std::size_t offset = 0U;
-	while (offset < bytes_out.size()) {
-		const ssize_t count = ::read(fd, bytes_out.data() + offset, bytes_out.size() - offset);
-		if (count > 0) {
-			offset += static_cast<std::size_t>(count);
-			continue;
-		}
-		if (count == -1 && errno == EINTR) {
-			continue;
-		}
-		::close(fd);
-		bytes_out.clear();
-		return core::Status::failure(core::ErrorCode::IoError, "failed to read spool file");
-	}
-	::close(fd);
-	return core::Status::success();
-}
-
 [[nodiscard]] bool candidate_priority_order_less(const SpoolEntry &lhs,
 												 const SpoolEntry &rhs) noexcept {
 	const int lhs_rank = priority_rank(lhs.priority);
@@ -851,14 +686,8 @@ SpoolDirectoryResult derive_default_spool_directory(const std::filesystem::path 
 													std::string_view endpoint,
 													std::string_view project_id) {
 	SpoolDirectoryResult result;
-	if (base_root.empty()) {
-		result.status = core::Status::failure(core::ErrorCode::InvalidConfiguration,
-											  "base spool root directory must not be empty");
-		return result;
-	}
-	if (base_root.string().find('\0') != std::string::npos) {
-		result.status = core::Status::failure(
-			core::ErrorCode::PathRejected, "base spool root directory contains embedded NUL byte");
+	result.status = check_root(base_root);
+	if (!result.ok()) {
 		return result;
 	}
 	if (endpoint.empty()) {
@@ -894,51 +723,15 @@ SpoolDirectoryResult derive_default_spool_directory(const std::filesystem::path 
 	const std::array<uint8_t, 32> digest = compute_sha256(hash_input);
 	const std::string destination_hash = to_hex_lower(std::span<const uint8_t>(digest.data(), 16U));
 
-	// Reject symlinks or non-directories along the managed default path beneath base_root so
-	// initialization cannot redirect writes outside the user-data root.
-	std::string normalized_base;
-	const core::Status base_status = normalize_spool_root_path(base_root, normalized_base);
-	if (!base_status.ok()) {
-		result.status = base_status;
+	// Check every existing ancestor without creating any part of the default path.
+	const auto candidate = base_root.lexically_normal() / "observe" / "spool" / destination_hash;
+	platform::FileDirectory directory;
+	const auto checked = directory.open_private(candidate);
+	if (!checked.ok() && !checked.missing) {
+		result.status = checked.status;
 		return result;
 	}
-	const std::filesystem::path base_path(normalized_base);
-	const std::array<std::filesystem::path, 4> managed_chain = {
-		base_path,
-		base_path / "observe",
-		base_path / "observe" / "spool",
-		base_path / "observe" / "spool" / destination_hash,
-	};
-	for (const std::filesystem::path &candidate : managed_chain) {
-		struct stat candidate_stat = {};
-		if (::lstat(candidate.c_str(), &candidate_stat) == 0) {
-			if (S_ISLNK(candidate_stat.st_mode)) {
-				result.status =
-					core::Status::failure(core::ErrorCode::PathRejected,
-										  "default spool path must not traverse a symlink");
-				return result;
-			}
-			if (!S_ISDIR(candidate_stat.st_mode)) {
-				result.status =
-					core::Status::failure(core::ErrorCode::PathRejected,
-										  "default spool path component is not a directory");
-				return result;
-			}
-		} else if (errno == ENOENT) {
-			break;
-		} else if (errno == ENOTDIR || errno == ELOOP) {
-			result.status = core::Status::failure(core::ErrorCode::PathRejected,
-												  "default spool path parent is invalid");
-			return result;
-		} else {
-			result.status = core::Status::failure(core::ErrorCode::IoError,
-												  "failed to inspect default spool path");
-			return result;
-		}
-	}
-
-	result.path = base_path / "observe" / "spool" / destination_hash;
-	result.status = core::Status::success();
+	result.path = candidate;
 	return result;
 }
 
@@ -1296,353 +1089,306 @@ std::size_t SpoolStore::effective_quarantine_cap() const noexcept {
 	return std::min(bounded, std::max(config_.max_spool_bytes, kDefaultMinQuarantineBytes));
 }
 
-bool SpoolStore::sync_directory(const std::filesystem::path &dir) const noexcept {
-	const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0) {
-		return false;
+namespace {
+
+// Bound startup and quarantine enumeration independently of the byte cap (empty files exist).
+// A partial scan must never select deduplication or eviction winners.
+constexpr std::size_t kMaxDirectoryEntries = 262144U;
+
+core::Status scan_checked(const platform::FileDirectory &directory,
+						  std::vector<platform::FileEntry> &files) {
+	const auto scanned = directory.scan(kMaxDirectoryEntries, files);
+	if (!scanned.ok()) {
+		return scanned.status;
 	}
-	const bool synced = sync_descriptor(fd);
-	::close(fd);
-	return synced;
+	for (const auto &file : files) {
+		if (!file.result.ok()) {
+			return file.result.status;
+		}
+	}
+	return {};
 }
 
-void SpoolStore::enforce_quarantine_cap_locked(std::size_t incoming_bytes) {
-	const std::size_t cap = effective_quarantine_cap();
-	const std::filesystem::path qdir = quarantine_directory();
+core::Status changed_entry() {
+	return core::Status::failure(core::ErrorCode::PathRejected, "spool entry changed");
+}
 
-	const int qdir_fd = ::open(qdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (qdir_fd < 0) {
-		return;
+core::Status make_quarantine_space(const platform::FileDirectory &directory, uint64_t available) {
+	std::vector<platform::FileEntry> files;
+	auto status = scan_checked(directory, files);
+	if (!status.ok()) {
+		return status;
 	}
-	const int scan_fd = ::dup(qdir_fd);
-	if (scan_fd < 0) {
-		::close(qdir_fd);
-		return;
-	}
-	DIR *dir = ::fdopendir(scan_fd);
-	if (dir == nullptr) {
-		::close(scan_fd);
-		::close(qdir_fd);
-		return;
-	}
-
-	struct QuarantineFile {
-		std::string name;
-		std::size_t size = 0U;
-		time_t mtime = 0;
-	};
-	std::vector<QuarantineFile> files;
-	std::size_t total_size = 0U;
-
-	while (struct dirent *ent = ::readdir(dir)) {
-		const std::string name(ent->d_name);
-		if (name == "." || name == "..") {
+	uint64_t total = 0;
+	for (const auto &file : files) {
+		if (!file.info.regular) {
 			continue;
 		}
-		struct stat st = {};
-		if (::fstatat(qdir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-			continue;
+		if (file.info.size > std::numeric_limits<uint64_t>::max() - total) {
+			return core::Status::failure(core::ErrorCode::SizeLimitExceeded,
+										 "quarantine byte count overflow");
 		}
-		if (!S_ISREG(st.st_mode)) {
-			(void)::unlinkat(qdir_fd, name.c_str(), 0);
-			continue;
-		}
-		const auto sz = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0U;
-		total_size += sz;
-		files.push_back(QuarantineFile{.name = name, .size = sz, .mtime = st.st_mtime});
+		total += file.info.size;
 	}
-	::closedir(dir);
-
-	if (total_size + incoming_bytes <= cap) {
-		::close(qdir_fd);
-		return;
+	if (total <= available) {
+		return {};
 	}
-
-	std::sort(files.begin(), files.end(), [](const QuarantineFile &a, const QuarantineFile &b) {
-		if (a.mtime != b.mtime) {
-			return a.mtime < b.mtime;
+	std::sort(files.begin(), files.end(), [](const auto &a, const auto &b) {
+		if (a.info.modified_seconds != b.info.modified_seconds) {
+			return a.info.modified_seconds < b.info.modified_seconds;
 		}
 		return a.name < b.name;
 	});
+	for (const auto &file : files) {
+		if (!file.info.regular || !file.name.starts_with("q-") || !file.name.ends_with(".bad")) {
+			continue;
+		}
+		const auto removed = directory.remove(file.name, file.info);
+		if (!removed.ok()) {
+			return removed.status;
+		}
+		total -= file.info.size;
+		if (total <= available) {
+			return {};
+		}
+	}
+	return core::Status::failure(core::ErrorCode::SizeLimitExceeded, "quarantine is full");
+}
 
-	for (const QuarantineFile &file : files) {
-		if (total_size + incoming_bytes <= cap) {
+} // namespace
+
+platform::FileResult SpoolStore::quarantine_locked(const std::string &name,
+												   const platform::FileInfo &file) {
+	const auto cap = effective_quarantine_cap();
+	if (!file.regular || file.size > cap) {
+		// Never follow a link or read an oversized entry.
+		return directory_.remove(name, file);
+	}
+
+	platform::FileDirectory quarantine;
+	const auto opened = quarantine.open_private(quarantine_directory(), true);
+	if (!opened.ok()) {
+		return opened;
+	}
+	std::array<uint8_t, 8> random{};
+	const auto generated = platform::fill_secure_random_bytes(random);
+	if (!generated.ok()) {
+		return {generated};
+	}
+	const auto space = make_quarantine_space(quarantine, cap - file.size);
+	if (!space.ok()) {
+		return {space};
+	}
+	return directory_.move(name, file, quarantine, "q-" + to_hex_lower(random) + ".bad");
+}
+
+void SpoolStore::forget_locked(Entries::iterator it) {
+	current_bytes_ -= it->second.entry.size_bytes;
+	entries_.erase(it);
+}
+
+core::Status SpoolStore::evict_locked(std::size_t target_bytes, const std::string &keep,
+									  std::vector<SpoolEntry> &evicted) {
+	if (current_bytes_ <= target_bytes) {
+		return {};
+	}
+	std::vector<Entries::iterator> victims;
+	for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+		if (it->first != keep) {
+			victims.push_back(it);
+		}
+	}
+	std::sort(victims.begin(), victims.end(), [](const auto &a, const auto &b) {
+		const auto &left = a->second.entry;
+		const auto &right = b->second.entry;
+		if (left.priority != right.priority) {
+			return priority_rank(left.priority) > priority_rank(right.priority);
+		}
+		return replay_order_less(left, right);
+	});
+	for (auto victim : victims) {
+		const auto removed = directory_.remove(victim->first, victim->second.file);
+		if (removed.committed) {
+			evicted.push_back(victim->second.entry);
+			forget_locked(victim);
+		}
+		if (!removed.ok()) {
+			return removed.status;
+		}
+		if (current_bytes_ <= target_bytes) {
 			break;
 		}
-		(void)::unlinkat(qdir_fd, file.name.c_str(), 0);
-		total_size = total_size >= file.size ? total_size - file.size : 0U;
 	}
-	::close(qdir_fd);
-}
-
-void SpoolStore::quarantine_regular_file_locked(const std::filesystem::path &source_path,
-												std::size_t file_size) {
-	const std::size_t cap = effective_quarantine_cap();
-	if (file_size > cap) {
-		// Oversized entry cannot fit inside the bounded quarantine cap; remove without delivering.
-		::unlink(source_path.c_str());
-		return;
-	}
-
-	const std::filesystem::path qdir = quarantine_directory();
-	struct stat qstat = {};
-	if (::lstat(qdir.c_str(), &qstat) == 0) {
-		if (S_ISLNK(qstat.st_mode) || !S_ISDIR(qstat.st_mode)) {
-			// Refuse to follow a symlinked or non-directory quarantine path; remove corrupt entry
-			// locally without touching any external target.
-			::unlink(source_path.c_str());
-			return;
-		}
-	} else if (errno == ENOENT) {
-		if (::mkdir(qdir.c_str(), 0700) != 0 && errno != EEXIST) {
-			::unlink(source_path.c_str());
-			return;
-		}
-	} else {
-		::unlink(source_path.c_str());
-		return;
-	}
-
-	const int qdir_fd = ::open(qdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (qdir_fd < 0) {
-		::unlink(source_path.c_str());
-		return;
-	}
-	(void)::fchmod(qdir_fd, 0700);
-
-	enforce_quarantine_cap_locked(file_size);
-
-	std::array<uint8_t, 8> random_bytes{};
-	std::string suffix;
-	if (platform::fill_secure_random_bytes(random_bytes).ok()) {
-		suffix = to_hex_lower(random_bytes);
-	} else {
-		suffix = std::to_string(file_size);
-	}
-	const std::string dest_name = "q-" + suffix + ".bad";
-	if (::renameat(AT_FDCWD, source_path.c_str(), qdir_fd, dest_name.c_str()) != 0) {
-		::close(qdir_fd);
-		::unlink(source_path.c_str());
-		return;
-	}
-	(void)sync_descriptor(qdir_fd);
-	::close(qdir_fd);
-	(void)sync_directory(config_.directory);
-}
-
-core::Status SpoolStore::unlink_entry_file_locked(const std::string &filename) {
-	const std::filesystem::path target = config_.directory / filename;
-	if (::unlink(target.c_str()) != 0 && errno != ENOENT) {
-		return core::Status::failure(core::ErrorCode::IoError, "failed to remove spool file");
-	}
-	(void)sync_directory(config_.directory);
-	return core::Status::success();
+	return {};
 }
 
 SpoolReconcileResult SpoolStore::reconcile() {
 	std::lock_guard<std::mutex> lock(mutex_);
 	SpoolReconcileResult result;
-	entries_.clear();
-	current_bytes_ = 0U;
-
-	const core::Status root_status =
-		validate_or_create_spool_root(config_.directory, /*verify_writable=*/true);
-	if (!root_status.ok()) {
-		result.status = root_status;
+	result.status = check_root(config_.directory);
+	if (!result.status.ok()) {
+		return result;
+	}
+	platform::FileDirectory root;
+	result.status = root.open_private(config_.directory, true).status;
+	if (!result.status.ok()) {
+		return result;
+	}
+	result.status = root.probe().status;
+	if (!result.status.ok()) {
+		return result;
+	}
+	platform::FileDirectory quarantine;
+	const auto checked = quarantine.open_private(quarantine_directory());
+	if (!checked.ok() && !checked.missing) {
+		result.status = checked.status;
 		return result;
 	}
 
-	std::string normalized_root;
-	const core::Status normalize_status =
-		normalize_spool_root_path(config_.directory, normalized_root);
-	if (!normalize_status.ok()) {
-		result.status = normalize_status;
+	std::vector<platform::FileEntry> files;
+	result.status = scan_checked(root, files);
+	if (!result.status.ok()) {
 		return result;
 	}
-	const int dir_fd =
-		::open(normalized_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (dir_fd < 0) {
-		const core::ErrorCode code = (errno == ELOOP || errno == ENOTDIR)
-										 ? core::ErrorCode::PathRejected
-										 : core::ErrorCode::IoError;
-		result.status = core::Status::failure(code, "failed to open spool directory");
-		return result;
-	}
+	std::sort(files.begin(), files.end(),
+			  [](const auto &a, const auto &b) { return a.name < b.name; });
 
-	struct stat quarantine_stat = {};
-	if (::fstatat(dir_fd, "quarantine", &quarantine_stat, AT_SYMLINK_NOFOLLOW) == 0) {
-		if (S_ISLNK(quarantine_stat.st_mode) || !S_ISDIR(quarantine_stat.st_mode)) {
-			::close(dir_fd);
-			result.status = core::Status::failure(
-				core::ErrorCode::PathRejected,
-				"spool quarantine entry must be a regular directory, not a symlink");
+	// Resolve every read before mutating the directory. An inaccessible or changed file is
+	// neither evidence of corruption nor permission to evict another candidate.
+	std::vector<ActiveEntry> candidates;
+	std::vector<const platform::FileEntry *> invalid;
+	for (const auto &file : files) {
+		const auto &name = file.name;
+		if (file.info.directory) {
+			continue;
+		}
+		if (!file.info.regular || name.starts_with(".tmp-")) {
+			invalid.push_back(&file);
+			continue;
+		}
+		auto parsed = parse_spool_filename(name);
+		if (!parsed || file.info.size == 0 || file.info.size > config_.max_envelope_bytes) {
+			invalid.push_back(&file);
+			continue;
+		}
+		std::vector<uint8_t> payload;
+		const auto read = root.read(name, config_.max_envelope_bytes, payload, &file.info);
+		if (!read.ok()) {
+			result.status = read.status;
 			return result;
 		}
-	} else if (errno != ENOENT) {
-		::close(dir_fd);
-		result.status = core::Status::failure(core::ErrorCode::IoError,
-											  "failed to inspect spool quarantine directory");
-		return result;
-	}
-	DIR *dir = ::fdopendir(dir_fd);
-	if (dir == nullptr) {
-		::close(dir_fd);
-		result.status =
-			core::Status::failure(core::ErrorCode::IoError, "failed to enumerate spool directory");
-		return result;
-	}
-
-	std::vector<std::string> names;
-	while (struct dirent *ent = ::readdir(dir)) {
-		const std::string name(ent->d_name);
-		if (name == "." || name == ".." || name == "quarantine") {
-			continue;
-		}
-		names.push_back(name);
-	}
-	::closedir(dir);
-
-	std::sort(names.begin(), names.end());
-
-	std::vector<SpoolEntry> candidates;
-	for (const std::string &name : names) {
-		const std::filesystem::path full_path = config_.directory / name;
-		struct stat st = {};
-		if (::lstat(full_path.c_str(), &st) != 0) {
-			continue;
-		}
-
-		// Clean up orphaned temporary writes from interrupted atomic_write_file calls.
-		if (name.rfind(".tmp-", 0U) == 0U) {
-			if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
-				if (::unlink(full_path.c_str()) == 0) {
-					++result.orphan_temp_removed;
-				}
-			}
-			continue;
-		}
-
-		// Reject symlinks and non-regular files without following them.
-		if (S_ISLNK(st.st_mode) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
-			::unlink(full_path.c_str());
-			++result.quarantined_count;
-			continue;
-		}
-		if (S_ISDIR(st.st_mode)) {
-			// Unexpected subdirectory in spool root; never follow or deliver.
-			continue;
-		}
-
-		const auto file_size = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0U;
-
-		const std::optional<SpoolEntry> parsed = parse_spool_filename(name);
-		if (!parsed.has_value()) {
-			quarantine_regular_file_locked(full_path, file_size);
-			++result.quarantined_count;
-			continue;
-		}
-
-		if (file_size == 0U || file_size > config_.max_envelope_bytes) {
-			quarantine_regular_file_locked(full_path, file_size);
-			++result.quarantined_count;
-			continue;
-		}
-
-		std::vector<uint8_t> payload;
-		const core::Status read_status =
-			read_regular_file_bounded(full_path, config_.max_envelope_bytes, payload);
-		if (!read_status.ok()) {
-			quarantine_regular_file_locked(full_path, file_size);
-			++result.quarantined_count;
-			continue;
-		}
-
-		std::vector<CategoryCount> categories;
-		bool has_client_report = false;
-		bool is_client_report_only = false;
-		std::string recovery_id;
-		bool has_session = false;
+		parsed->size_bytes = payload.size();
 		if (!validate_envelope_structure(
-				payload, config_.max_envelope_bytes, &categories, &has_client_report,
-				&is_client_report_only,
-				parsed->priority == core::PriorityClass::Crash ? &recovery_id : nullptr,
-				&has_session)) {
-			quarantine_regular_file_locked(full_path, file_size);
-			++result.quarantined_count;
+				payload, config_.max_envelope_bytes, &parsed->categories,
+				&parsed->has_client_report, &parsed->is_client_report_only,
+				parsed->priority == core::PriorityClass::Crash ? &parsed->recovery_id : nullptr,
+				&parsed->has_session)) {
+			invalid.push_back(&file);
 			continue;
 		}
-
-		SpoolEntry valid_entry = *parsed;
-		valid_entry.size_bytes = payload.size();
-		valid_entry.categories = std::move(categories);
-		valid_entry.has_client_report = has_client_report;
-		valid_entry.is_client_report_only = is_client_report_only;
-		valid_entry.recovery_id = std::move(recovery_id);
-		valid_entry.has_session = has_session;
-		candidates.push_back(std::move(valid_entry));
+		candidates.push_back({std::move(*parsed), file.info});
 	}
 
-	std::sort(candidates.begin(), candidates.end(), candidate_priority_order_less);
+	directory_ = std::move(root);
+	opened_ = true;
+	for (const auto *file : invalid) {
+		const bool temp = file->name.starts_with(".tmp-");
+		const auto removed = temp ? directory_.remove(file->name, file->info)
+								  : quarantine_locked(file->name, file->info);
+		if (removed.committed) {
+			if (temp) {
+				++result.orphan_temp_removed;
+			} else {
+				++result.quarantined_count;
+			}
+		}
+		if (!removed.ok()) {
+			result.status = removed.status;
+			return result;
+		}
+	}
 
-	// Deduplicate colliding sequence numbers or colliding valid 32-hex event IDs.
+	std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+		return candidate_priority_order_less(a.entry, b.entry);
+	});
 	std::set<uint64_t> seen_sequences;
 	std::set<std::string> seen_event_ids;
-	std::vector<SpoolEntry> unique_entries;
-	unique_entries.reserve(candidates.size());
-
-	for (SpoolEntry &entry : candidates) {
-		const bool duplicate_seq = !seen_sequences.insert(entry.sequence).second;
-		bool duplicate_event_id = false;
-		if (!duplicate_seq && core::is_valid_event_id(entry.event_id)) {
-			duplicate_event_id = !seen_event_ids.insert(entry.event_id).second;
-		}
-		if (duplicate_seq || duplicate_event_id) {
-			quarantine_regular_file_locked(config_.directory / entry.filename, entry.size_bytes);
-			++result.quarantined_count;
+	Entries unique;
+	std::size_t total = 0;
+	for (auto &candidate : candidates) {
+		const auto &entry = candidate.entry;
+		if (!seen_sequences.insert(entry.sequence).second ||
+			(core::is_valid_event_id(entry.event_id) &&
+			 !seen_event_ids.insert(entry.event_id).second)) {
+			const auto moved = quarantine_locked(entry.filename, candidate.file);
+			if (moved.committed) {
+				++result.quarantined_count;
+			}
+			if (!moved.ok()) {
+				result.status = moved.status;
+				return result;
+			}
 			continue;
 		}
-		unique_entries.push_back(std::move(entry));
+		total += entry.size_bytes;
+		unique.try_emplace(entry.filename, std::move(candidate));
 	}
-
-	// Register unique valid entries, then enforce max_spool_bytes by evicting lowest priority,
-	// oldest sequence first.
-	for (const SpoolEntry &entry : unique_entries) {
-		entries_.emplace(entry.filename, entry);
-		current_bytes_ += entry.size_bytes;
+	entries_ = std::move(unique);
+	current_bytes_ = total;
+	result.status = evict_locked(config_.max_spool_bytes, {}, result.evicted);
+	if (!result.status.ok()) {
+		return result;
 	}
-
-	while (current_bytes_ > config_.max_spool_bytes && !entries_.empty()) {
-		auto victim_it = entries_.end();
-		for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-			if (victim_it == entries_.end()) {
-				victim_it = it;
-				continue;
-			}
-			const int cand_rank = priority_rank(it->second.priority);
-			const int best_rank = priority_rank(victim_it->second.priority);
-			if (cand_rank > best_rank ||
-				(cand_rank == best_rank && it->second.sequence < victim_it->second.sequence)) {
-				victim_it = it;
-			}
-		}
-		if (victim_it == entries_.end()) {
-			break;
-		}
-		SpoolEntry evicted = victim_it->second;
-		(void)unlink_entry_file_locked(evicted.filename);
-		current_bytes_ =
-			current_bytes_ >= evicted.size_bytes ? current_bytes_ - evicted.size_bytes : 0U;
-		entries_.erase(victim_it);
-		result.evicted.push_back(std::move(evicted));
-	}
-
 	result.recovered.reserve(entries_.size());
-	for (const auto &[filename, entry] : entries_) {
-		(void)filename;
-		result.recovered.push_back(entry);
+	for (const auto &[name, active] : entries_) {
+		result.recovered.push_back(active.entry);
 	}
 	std::sort(result.recovered.begin(), result.recovered.end(), replay_order_less);
-	result.status = core::Status::success();
+	return result;
+}
+
+platform::FileResult SpoolStore::write_locked(const std::string &name,
+											  std::span<const uint8_t> bytes,
+											  const platform::FileInfo *expected,
+											  platform::FileInfo &written) {
+	// Bridge the store's snapshot to the platform's checked replacement. A new spool name must
+	// still be absent, even if an unrelated file appeared before write() inspected its target.
+	const auto check_expected = [&]() -> core::Status {
+		platform::FileInfo actual;
+		const auto checked = directory_.inspect(name, actual);
+		if (!checked.ok()) {
+			return checked.missing && !expected ? core::Status::success() : checked.status;
+		}
+		return expected && actual == *expected ? core::Status::success() : changed_entry();
+	};
+
+	platform::FileResult result;
+	if (config_.atomic_write_override) {
+		// Legacy test writers return only a status, including after an injected sync failure.
+		result.status = check_expected();
+		if (!result.ok()) {
+			return result;
+		}
+		result.status = config_.atomic_write_override(config_.directory / name, bytes);
+	} else {
+		platform::FileWriteHooks hooks;
+		hooks.before_replace = check_expected;
+		result = directory_.write(name, bytes, hooks);
+		if (!result.committed) {
+			return result;
+		}
+	}
+
+	const auto checked = directory_.inspect(name, written);
+	if (!checked.ok() || !written.regular || written.size != bytes.size() ||
+		(expected && written == *expected)) {
+		written = {};
+		if (result.ok()) {
+			result.status = checked.ok() ? changed_entry() : checked.status;
+		}
+		return result;
+	}
+	result.committed = true;
 	return result;
 }
 
@@ -1651,9 +1397,8 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 									   std::vector<CategoryCount> categories, bool allow_eviction,
 									   std::string_view recovery_id, bool has_session) {
 	SpoolPersistResult result;
-	if (config_.directory.empty()) {
-		result.status = core::Status::failure(core::ErrorCode::InvalidConfiguration,
-											  "spool directory must not be empty");
+	result.status = check_root(config_.directory);
+	if (!result.status.ok()) {
 		return result;
 	}
 	if (bytes.empty()) {
@@ -1666,222 +1411,139 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 											  "envelope exceeds maximum envelope byte cap");
 		return result;
 	}
-	if (bytes.size() > config_.max_spool_bytes) {
-		result.rejected_due_to_cap = true;
-		result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-											  "envelope exceeds total spool byte cap");
+	const auto filename = format_spool_filename(priority, sequence, event_id);
+	auto parsed = parse_spool_filename(filename);
+	if (!parsed || parsed->priority != priority) {
+		result.status = core::Status::failure(core::ErrorCode::InvalidArgument,
+											  "invalid spool priority or filename");
 		return result;
 	}
 
 	std::lock_guard<std::mutex> lock(mutex_);
-
-	const core::Status root_status =
-		validate_or_create_spool_root(config_.directory, /*verify_writable=*/false);
-	if (!root_status.ok()) {
-		result.status = root_status;
+	if (!opened_) {
+		result.status = directory_.open_private(config_.directory, true).status;
+		if (!result.status.ok()) {
+			return result;
+		}
+		opened_ = true;
+	}
+	const auto existing = entries_.find(filename);
+	const auto *previous = existing == entries_.end() ? nullptr : &existing->second;
+	const std::size_t remaining = current_bytes_ - (previous ? previous->entry.size_bytes : 0);
+	std::size_t protected_bytes = remaining;
+	if (allow_eviction && bytes.size() <= config_.max_spool_bytes &&
+		remaining > config_.max_spool_bytes - bytes.size()) {
+		for (const auto &[name, active] : entries_) {
+			if (name != filename &&
+				priority_rank(active.entry.priority) >= priority_rank(priority)) {
+				protected_bytes -= active.entry.size_bytes;
+			}
+		}
+	}
+	if (bytes.size() > config_.max_spool_bytes ||
+		protected_bytes > config_.max_spool_bytes - bytes.size()) {
+		result.rejected_due_to_cap = true;
+		result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
+											  "spool cap cannot accommodate envelope");
 		return result;
 	}
 
-	// Check whether evicting lower-or-equal priority entries can satisfy max_spool_bytes.
-	const int incoming_rank = priority_rank(priority);
-	if (current_bytes_ + bytes.size() > config_.max_spool_bytes) {
-		if (!allow_eviction) {
-			result.rejected_due_to_cap = true;
-			result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-												  "spool cap reached and eviction is disabled");
-			return result;
-		}
-		std::size_t evictable_bytes = 0U;
-		for (const auto &[filename, entry] : entries_) {
-			(void)filename;
-			if (priority_rank(entry.priority) >= incoming_rank) {
-				evictable_bytes += entry.size_bytes;
-			}
-		}
-		const std::size_t protected_bytes =
-			current_bytes_ >= evictable_bytes ? current_bytes_ - evictable_bytes : 0U;
-		if (protected_bytes + bytes.size() > config_.max_spool_bytes) {
-			// Higher-priority entries occupy the cap; protect them and reject incoming entry.
-			result.rejected_due_to_cap = true;
-			result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-												  "spool cap occupied by higher-priority entries");
-			return result;
-		}
-
-		while (current_bytes_ + bytes.size() > config_.max_spool_bytes) {
-			auto victim_it = entries_.end();
-			for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-				const int cand_rank = priority_rank(it->second.priority);
-				if (cand_rank < incoming_rank) {
-					continue;
-				}
-				if (victim_it == entries_.end()) {
-					victim_it = it;
-					continue;
-				}
-				const int best_rank = priority_rank(victim_it->second.priority);
-				if (cand_rank > best_rank ||
-					(cand_rank == best_rank && it->second.sequence < victim_it->second.sequence)) {
-					victim_it = it;
-				}
-			}
-			if (victim_it == entries_.end()) {
-				result.rejected_due_to_cap = true;
-				result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-													  "unable to free spool space");
-				return result;
-			}
-
-			SpoolEntry evicted = victim_it->second;
-			(void)unlink_entry_file_locked(evicted.filename);
-			current_bytes_ =
-				current_bytes_ >= evicted.size_bytes ? current_bytes_ - evicted.size_bytes : 0U;
-			entries_.erase(victim_it);
-			result.evicted.push_back(std::move(evicted));
-		}
-	}
-
-	const std::string filename = format_spool_filename(priority, sequence, event_id);
-	const std::optional<SpoolEntry> parsed = parse_spool_filename(filename);
-	if (!parsed.has_value()) {
-		result.status = core::Status::failure(core::ErrorCode::InternalError,
-											  "generated spool filename failed validation");
+	platform::FileInfo written;
+	const auto write = write_locked(filename, bytes, previous ? &previous->file : nullptr, written);
+	result.status = write.status;
+	if (!write.committed) {
 		return result;
 	}
-
-	const std::filesystem::path target_path = config_.directory / filename;
-	struct stat pre_stat = {};
-	const bool existed_before = (::lstat(target_path.c_str(), &pre_stat) == 0);
-
-	const core::Status write_status = config_.atomic_write_override
-										  ? config_.atomic_write_override(target_path, bytes)
-										  : platform::atomic_write_file(target_path, bytes);
-	if (!write_status.ok()) {
-		result.status = write_status;
-		struct stat landed_stat = {};
-		const bool target_present = (::lstat(target_path.c_str(), &landed_stat) == 0);
-		const bool newly_landed =
-			target_present && (!existed_before || landed_stat.st_ino != pre_stat.st_ino);
-		if (newly_landed) {
-			bool rolled_back = false;
-			if (!existed_before) {
-				if (config_.rollback_unlink_override) {
-					rolled_back = config_.rollback_unlink_override(target_path);
-				} else {
-					rolled_back = (::unlink(target_path.c_str()) == 0 || errno == ENOENT);
-				}
-			}
-			if (rolled_back) {
-				(void)sync_directory(config_.directory);
-				result.committed_on_disk = false;
-				return result;
-			}
-			// Rename landed on disk and rollback did not remove the file; ownership transferred to
-			// disk, so register the entry to keep spool accounting consistent.
-			bool has_client_report = false;
-			bool is_client_report_only = false;
-			bool parsed_has_session = false;
-			(void)validate_envelope_structure(bytes, config_.max_envelope_bytes, nullptr,
-											  &has_client_report, &is_client_report_only, nullptr,
-											  &parsed_has_session);
-
-			SpoolEntry stored = *parsed;
-			stored.size_bytes = bytes.size();
-			stored.categories = std::move(categories);
-			stored.has_client_report = has_client_report;
-			stored.is_client_report_only = is_client_report_only;
-			stored.recovery_id = std::string(recovery_id);
-			stored.has_session = has_session || parsed_has_session;
-
-			if (const auto existing_it = entries_.find(filename); existing_it != entries_.end()) {
-				current_bytes_ = current_bytes_ >= existing_it->second.size_bytes
-									 ? current_bytes_ - existing_it->second.size_bytes
-									 : 0U;
-				existing_it->second = stored;
-			} else {
-				entries_.emplace(filename, stored);
-			}
-			current_bytes_ += stored.size_bytes;
-
-			result.entry = std::move(stored);
-			result.committed_on_disk = true;
+	// A failed sync may be rolled back only for a newly created file, never a replacement.
+	if (!write.ok() && !previous && written.regular) {
+		bool rolled_back;
+		if (config_.rollback_unlink_override) {
+			rolled_back = config_.rollback_unlink_override(config_.directory / filename);
+		} else {
+			const auto removed = directory_.remove(filename, written);
+			rolled_back = removed.committed || removed.missing;
+		}
+		if (rolled_back) {
 			return result;
 		}
-		result.committed_on_disk = false;
-		return result;
 	}
 
-	bool has_client_report = false;
-	bool is_client_report_only = false;
-	bool parsed_has_session = false;
+	parsed->size_bytes = bytes.size();
+	parsed->categories = std::move(categories);
+	parsed->recovery_id = std::string(recovery_id);
 	(void)validate_envelope_structure(bytes, config_.max_envelope_bytes, nullptr,
-									  &has_client_report, &is_client_report_only, nullptr,
-									  &parsed_has_session);
-
-	SpoolEntry stored = *parsed;
-	stored.size_bytes = bytes.size();
-	stored.categories = std::move(categories);
-	stored.has_client_report = has_client_report;
-	stored.is_client_report_only = is_client_report_only;
-	stored.recovery_id = std::string(recovery_id);
-	stored.has_session = has_session || parsed_has_session;
-
-	if (const auto existing_it = entries_.find(filename); existing_it != entries_.end()) {
-		current_bytes_ = current_bytes_ >= existing_it->second.size_bytes
-							 ? current_bytes_ - existing_it->second.size_bytes
-							 : 0U;
-		existing_it->second = stored;
-	} else {
-		entries_.emplace(filename, stored);
-	}
-	current_bytes_ += stored.size_bytes;
-
-	result.entry = std::move(stored);
+									  &parsed->has_client_report, &parsed->is_client_report_only,
+									  nullptr, &parsed->has_session);
+	parsed->has_session = has_session || parsed->has_session;
+	result.entry = *parsed;
 	result.committed_on_disk = true;
-	result.status = core::Status::success();
+	entries_.insert_or_assign(filename, ActiveEntry{std::move(*parsed), written});
+	current_bytes_ = remaining + bytes.size();
+
+	// Commit first. An interrupted write must never evict previously durable work.
+	const auto eviction = evict_locked(config_.max_spool_bytes, filename, result.evicted);
+	if (!eviction.ok()) {
+		result.status = eviction;
+	}
 	return result;
 }
 
 core::Status SpoolStore::read_entry(const std::string &filename,
 									std::vector<uint8_t> &bytes_out) const {
-	if (!parse_spool_filename(filename).has_value()) {
+	bytes_out.clear();
+	if (!parse_spool_filename(filename)) {
 		return core::Status::failure(core::ErrorCode::PathRejected, "invalid spool filename");
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
-	const core::Status read_status = read_regular_file_bounded(
-		config_.directory / filename, config_.max_envelope_bytes, bytes_out);
-	if (!read_status.ok()) {
-		return read_status;
+	const auto it = entries_.find(filename);
+	if (it == entries_.end()) {
+		return core::Status::failure(core::ErrorCode::Unavailable, "spool entry not found");
+	}
+	platform::FileInfo actual;
+	const auto read =
+		directory_.read(filename, config_.max_envelope_bytes, bytes_out, nullptr, &actual);
+	if (!read.ok()) {
+		return read.missing
+				   ? core::Status::failure(core::ErrorCode::Unavailable, "spool file missing")
+				   : read.status;
+	}
+	const auto &expected = it->second.file;
+	if (expected.volume != actual.volume || expected.index != actual.index) {
+		bytes_out.clear();
+		return changed_entry();
 	}
 	if (!validate_envelope_structure(bytes_out, config_.max_envelope_bytes)) {
 		bytes_out.clear();
 		return core::Status::failure(core::ErrorCode::InvalidArgument,
 									 "spooled envelope failed structure validation");
 	}
-	return core::Status::success();
+	if (expected != actual) {
+		bytes_out.clear();
+		return changed_entry();
+	}
+	return {};
 }
 
 core::Status SpoolStore::remove(const std::string &filename) {
-	if (!parse_spool_filename(filename).has_value()) {
+	if (!parse_spool_filename(filename)) {
 		return core::Status::failure(core::ErrorCode::PathRejected, "invalid spool filename");
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
-	const core::Status unlink_status = unlink_entry_file_locked(filename);
-	if (unlink_status.ok()) {
-		if (const auto it = entries_.find(filename); it != entries_.end()) {
-			current_bytes_ = current_bytes_ >= it->second.size_bytes
-								 ? current_bytes_ - it->second.size_bytes
-								 : 0U;
-			entries_.erase(it);
-		}
+	const auto it = entries_.find(filename);
+	if (it == entries_.end()) {
+		return {};
 	}
-	return unlink_status;
+	const auto removed = directory_.remove(filename, it->second.file);
+	if (removed.committed || removed.missing) {
+		forget_locked(it);
+	}
+	return removed.missing ? core::Status::success() : removed.status;
 }
 
 core::Status SpoolStore::replace_envelope_bytes(const std::string &filename,
 												std::span<const uint8_t> new_bytes,
 												bool has_session) {
-	if (!parse_spool_filename(filename).has_value() || new_bytes.empty()) {
+	if (!parse_spool_filename(filename) || new_bytes.empty()) {
 		return core::Status::failure(core::ErrorCode::InvalidArgument,
 									 "invalid spool filename or empty envelope replacement");
 	}
@@ -1890,43 +1552,65 @@ core::Status SpoolStore::replace_envelope_bytes(const std::string &filename,
 	if (it == entries_.end()) {
 		return core::Status::failure(core::ErrorCode::Unavailable, "spool entry not found");
 	}
-	const std::filesystem::path target = config_.directory / filename;
-	const core::Status write_status = config_.atomic_write_override
-										  ? config_.atomic_write_override(target, new_bytes)
-										  : platform::atomic_write_file(target, new_bytes);
-	if (!write_status.ok()) {
-		return write_status;
+	auto &active = it->second;
+	const auto remaining = current_bytes_ - active.entry.size_bytes;
+	if (new_bytes.size() > config_.max_envelope_bytes ||
+		new_bytes.size() > config_.max_spool_bytes ||
+		remaining > config_.max_spool_bytes - new_bytes.size()) {
+		return core::Status::failure(core::ErrorCode::SizeLimitExceeded,
+									 "replacement exceeds spool limits");
 	}
-	const std::size_t old_size = it->second.size_bytes;
-	current_bytes_ = current_bytes_ >= old_size ? (current_bytes_ - old_size) : 0U;
-	it->second.size_bytes = new_bytes.size();
-	it->second.has_session = has_session;
-	current_bytes_ += new_bytes.size();
-	return core::Status::success();
+	platform::FileInfo written;
+	const auto write = write_locked(filename, new_bytes, &active.file, written);
+	if (write.committed) {
+		active.file = written;
+		active.entry.size_bytes = new_bytes.size();
+		active.entry.has_session = has_session;
+		current_bytes_ = remaining + new_bytes.size();
+	}
+	return write.status;
 }
 
 core::Status SpoolStore::quarantine_entry(const std::string &filename) {
-	if (!parse_spool_filename(filename).has_value()) {
+	if (!parse_spool_filename(filename)) {
 		return core::Status::failure(core::ErrorCode::PathRejected, "invalid spool filename");
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
-	const std::filesystem::path target = config_.directory / filename;
-	struct stat file_stat = {};
-	if (::lstat(target.c_str(), &file_stat) == 0) {
-		if (S_ISREG(file_stat.st_mode)) {
-			const std::size_t file_size =
-				file_stat.st_size > 0 ? static_cast<std::size_t>(file_stat.st_size) : 0U;
-			quarantine_regular_file_locked(target, file_size);
-		} else {
-			(void)unlink_entry_file_locked(filename);
+	const auto it = entries_.find(filename);
+	platform::FileInfo actual;
+	const auto checked = directory_.inspect(filename, actual);
+	if (!checked.ok()) {
+		if (checked.missing && it != entries_.end()) {
+			forget_locked(it);
+		}
+		return checked.status;
+	}
+	if (it != entries_.end() &&
+		(actual.volume != it->second.file.volume || actual.index != it->second.file.index)) {
+		return changed_entry();
+	}
+	// A reconciled file may have been truncated in place. Recheck that exact snapshot before
+	// quarantining it, so a repaired file is never moved on a stale read failure.
+	if (actual.regular && actual.size <= config_.max_envelope_bytes) {
+		std::vector<uint8_t> bytes;
+		const auto read = directory_.read(filename, config_.max_envelope_bytes, bytes, &actual);
+		if (!read.ok()) {
+			return read.status;
+		}
+		if (validate_envelope_structure(bytes, config_.max_envelope_bytes)) {
+			return changed_entry();
 		}
 	}
-	if (const auto it = entries_.find(filename); it != entries_.end()) {
-		current_bytes_ =
-			current_bytes_ >= it->second.size_bytes ? current_bytes_ - it->second.size_bytes : 0U;
-		entries_.erase(it);
+	platform::FileInfo target;
+	const auto inspected = directory_.inspect("quarantine", target);
+	// Preserve POSIX cleanup of a verified corrupt entry if a quarantine link appeared after
+	// startup. Never descend into that link or use this fallback for denied access.
+	const auto moved = inspected.ok() && target.symlink ? directory_.remove(filename, actual)
+														: quarantine_locked(filename, actual);
+	if (moved.committed && it != entries_.end()) {
+		forget_locked(it);
 	}
-	return core::Status::success();
+	return moved.status;
 }
 
 std::vector<SpoolEntry> SpoolStore::list_entries() const {
@@ -1935,7 +1619,7 @@ std::vector<SpoolEntry> SpoolStore::list_entries() const {
 	out.reserve(entries_.size());
 	for (const auto &[filename, entry] : entries_) {
 		(void)filename;
-		out.push_back(entry);
+		out.push_back(entry.entry);
 	}
 	std::sort(out.begin(), out.end(), replay_order_less);
 	return out;

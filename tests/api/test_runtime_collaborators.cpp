@@ -10,6 +10,7 @@
 #include "api/observe_runtime_hub.h"
 #include "api/observe_session_coordinator.h"
 #include "core/observe_ids.h"
+#include "platform/observe_fs.h"
 #include "transport/observe_delivery_engine.h"
 
 #include <atomic>
@@ -123,7 +124,7 @@ struct ScopedTempDir {
 		path = std::filesystem::temp_directory_path() /
 			   (prefix + "_" + std::to_string(id) + "_" +
 				std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		std::filesystem::create_directories(path);
+		REQUIRE(platform::FileDirectory{}.open_private(path, true).ok());
 	}
 
 	~ScopedTempDir() {
