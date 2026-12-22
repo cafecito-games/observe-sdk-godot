@@ -290,13 +290,19 @@ FileResult remove_file(const Directory &dir, const Path &name, const FileInfo &e
 }
 
 FileResult move_file(const Directory &dir, const Path &name, const FileInfo &expected,
-					 const Directory &destination, const Path &new_name, bool replace) {
+					 const Directory &destination, const Path &new_name, const FileInfo *original) {
+	if (original) {
+		const auto check = verify_target(destination, new_name, *original);
+		if (!check.ok()) {
+			return check;
+		}
+	}
 	FileInfo current;
 	auto result = metadata(dir, name, current);
 	if (!result.ok() || current != expected) {
 		return result.ok() ? changed() : result;
 	}
-	if (replace) {
+	if (original) {
 		return ::renameat(dir.fd, name.c_str(), destination.fd, new_name.c_str()) == 0
 				   ? FileResult{}
 				   : failure("renameat");

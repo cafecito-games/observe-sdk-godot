@@ -36,7 +36,18 @@ FileResult create_temp(const Directory &dir, const Path &name, std::span<const u
 					   FileInfo &created);
 FileResult remove_file(const Directory &dir, const Path &name, const FileInfo &expected);
 FileResult move_file(const Directory &dir, const Path &name, const FileInfo &expected,
-					 const Directory &destination, const Path &new_name, bool replace);
+					 const Directory &destination, const Path &new_name, const FileInfo *original);
+
+// Only an explicitly absent target may still be absent. Repeat this check before every
+// replacement attempt so a sharing delay never authorizes overwriting a different file.
+inline FileResult verify_target(const Directory &dir, const Path &name, const FileInfo &original) {
+	FileInfo current;
+	const auto check = metadata(dir, name, current);
+	if (!check.ok() && !check.missing) {
+		return check;
+	}
+	return check.missing == original.regular || current != original ? changed() : FileResult{};
+}
 
 // The caller publishes the bytes only after rechecking the opened file.
 inline FileResult prepare_read(const FileInfo &info, const FileInfo *expected, bool tail,

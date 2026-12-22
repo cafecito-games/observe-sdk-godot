@@ -34,18 +34,20 @@ FileResult failure(const char *operation, DWORD error = ::GetLastError()) {
 			error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND};
 }
 
-template <typename Operation> FileResult retry(const char *name, Operation operation) {
+template <typename Operation> FileResult retry_sharing(Operation operation) {
 	using namespace std::chrono;
 	const auto deadline = steady_clock::now() + milliseconds(200);
-	while (!operation()) {
-		const auto error = ::GetLastError();
-		if ((error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
-			steady_clock::now() >= deadline) {
-			return failure(name, error);
+	for (;;) {
+		auto result = operation();
+		if (result.status.code != ErrorCode::TimedOut || steady_clock::now() >= deadline) {
+			return result;
 		}
 		std::this_thread::sleep_for(milliseconds(10));
 	}
-	return {};
+}
+
+template <typename Operation> FileResult retry(const char *name, Operation operation) {
+	return retry_sharing([&] { return operation() ? FileResult{} : failure(name); });
 }
 
 // Keep the SID, ACL and absolute security descriptor alive for the entire creation call.
@@ -183,13 +185,14 @@ FileResult open_directory(const Path &absolute, bool create, bool require_privat
 	auto dir = std::make_shared<Directory>();
 	dir->require_private = require_private;
 	dir->path = L"\\\\?\\" + absolute.root_path().native();
-	// Request FILE_TRAVERSE so the share mask is enforced even on attribute queries. Deny
-	// write/delete sharing and retain each handle until the last child operation
-	// finishes, including FindFirstFileExW and MoveFileExW which consume paths.
+	// Request traversal access so the share mask is enforced. Windows opens the destination
+	// directory for write during both rename operations. Deny delete sharing on every ancestor
+	// so it cannot be removed or swapped while the directory is pinned.
+	constexpr DWORD directory_share = FILE_SHARE_READ | FILE_SHARE_WRITE;
 	auto pin = [&](bool final) {
 		Handle handle;
 		FileInfo info;
-		auto result = open_checked(dir->path, FILE_TRAVERSE, FILE_SHARE_READ,
+		auto result = open_checked(dir->path, FILE_TRAVERSE, directory_share,
 								   final && require_private, handle, info);
 		if (result.missing && create) {
 			PrivateAccess security;
@@ -200,7 +203,7 @@ FileResult open_directory(const Path &absolute, bool create, bool require_privat
 			if (!made && ::GetLastError() != ERROR_ALREADY_EXISTS) {
 				return failure("create directory");
 			}
-			result = open_checked(dir->path, FILE_TRAVERSE, FILE_SHARE_READ,
+			result = open_checked(dir->path, FILE_TRAVERSE, directory_share,
 								  made || (final && require_private), handle, info);
 		}
 		if (!result.ok() || !info.directory) {
@@ -373,23 +376,40 @@ FileResult remove_file(const Directory &dir, const Path &name, const FileInfo &e
 }
 
 FileResult move_file(const Directory &dir, const Path &name, const FileInfo &expected,
-					 const Directory &destination, const Path &new_name, bool replace) {
+					 const Directory &destination, const Path &new_name, const FileInfo *original) {
 	const Path source = dir.path / name;
 	const Path target = destination.path / new_name;
+	if (original) {
+		return retry_sharing([&] {
+			const auto check = verify_target(destination, new_name, *original);
+			if (!check.ok()) {
+				return check;
+			}
+			Handle file;
+			FileInfo current;
+			const auto result =
+				open_checked(source, GENERIC_READ, FILE_SHARE_READ, true, file, current);
+			if (!result.ok() || current != expected) {
+				return result.ok() ? changed() : result;
+			}
+			// MoveFileExW with write-through reopens the source. Close the validation
+			// handle first, retaining all pinned ancestors across the entire operation.
+			if (!::CloseHandle(file.release())) {
+				return failure("close checked temporary file");
+			}
+			const DWORD flags =
+				MOVEFILE_WRITE_THROUGH | (original->regular ? MOVEFILE_REPLACE_EXISTING : 0);
+			return ::MoveFileExW(source.c_str(), target.c_str(), flags) ? FileResult{}
+																		: failure("replace");
+		});
+	}
 	Handle file;
 	FileInfo current;
 	const auto result =
-		open_checked(source, replace ? GENERIC_READ : DELETE,
-					 replace ? FILE_SHARE_READ | FILE_SHARE_DELETE : FILE_SHARE_READ,
-					 dir.require_private || destination.require_private || replace, file, current);
+		open_checked(source, DELETE, FILE_SHARE_READ,
+					 dir.require_private || destination.require_private, file, current);
 	if (!result.ok() || current != expected) {
 		return result.ok() ? changed() : result;
-	}
-	if (replace) {
-		return retry("replace", [&] {
-			return ::MoveFileExW(source.c_str(), target.c_str(),
-								 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-		});
 	}
 	// Quarantine never reopens the source by name and never replaces an occupied target.
 	const auto length = target.native().size() * sizeof(wchar_t);

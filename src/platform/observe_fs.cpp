@@ -298,16 +298,7 @@ FileResult FileDirectory::write(std::string_view name, std::span<const uint8_t> 
 		result.status = hooks.before_replace();
 	}
 	if (result.ok()) {
-		FileInfo current;
-		const auto check = metadata(*directory_, target, current);
-		if (!check.ok() && !check.missing) {
-			result = check;
-		} else if (before.missing != check.missing || current != original) {
-			result = changed();
-		}
-	}
-	if (result.ok()) {
-		result = move_file(*directory_, temp, info, *directory_, target, true);
+		result = move_file(*directory_, temp, info, *directory_, target, &original);
 	}
 	if (!result.ok()) {
 		const auto cleanup = remove_file(*directory_, temp, info);
@@ -330,7 +321,8 @@ FileResult FileDirectory::move(std::string_view name, const FileInfo &expected,
 		!child_path(new_name, target)) {
 		return rejected();
 	}
-	auto result = move_file(*directory_, source, expected, *destination.directory_, target, false);
+	auto result =
+		move_file(*directory_, source, expected, *destination.directory_, target, nullptr);
 	if (!result.ok()) {
 		return result;
 	}

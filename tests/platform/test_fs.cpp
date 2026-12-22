@@ -27,6 +27,33 @@ using namespace observe::platform;
 using observe::core::ErrorCode;
 namespace fs = std::filesystem;
 
+#if defined(_WIN32)
+// MinGW's recursive remove can loop on names beyond MAX_PATH. Use the same extended path
+// throughout cleanup and never descend through a junction left by a failed assertion.
+void remove_fixture_tree(const std::wstring &path) {
+	WIN32_FIND_DATAW data{};
+	const HANDLE stream = ::FindFirstFileW((path + L"\\*").c_str(), &data);
+	if (stream != INVALID_HANDLE_VALUE) {
+		do {
+			const std::wstring_view name(data.cFileName);
+			if (name == L"." || name == L"..") {
+				continue;
+			}
+			const auto child = path + L"\\" + data.cFileName;
+			if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+				::DeleteFileW(child.c_str());
+			} else if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+				::RemoveDirectoryW(child.c_str());
+			} else {
+				remove_fixture_tree(child);
+			}
+		} while (::FindNextFileW(stream, &data));
+		::FindClose(stream);
+	}
+	::RemoveDirectoryW(path.c_str());
+}
+#endif
+
 struct Sandbox {
 	fs::path path = fs::temp_directory_path() /
 					("observe-fs-" +
@@ -35,16 +62,21 @@ struct Sandbox {
 		REQUIRE(fs::create_directory(path));
 	}
 	~Sandbox() {
-		std::error_code ec;
 #if defined(_WIN32)
-		fs::remove_all(L"\\\\?\\" + path.native(), ec);
+		remove_fixture_tree(L"\\\\?\\" + path.native());
 #else
+		std::error_code ec;
 		fs::remove_all(path, ec);
 #endif
 	}
 };
 
 constexpr std::array<uint8_t, 5> payload{0, 255, 8, 7, 0};
+
+void require_write(const FileResult &result) {
+	REQUIRE_MESSAGE(result.ok(), result.status.message);
+	REQUIRE(result.committed);
+}
 
 TEST_CASE("path conversions preserve Unicode and reject invalid input before creation") {
 	Sandbox box;
@@ -79,7 +111,7 @@ TEST_CASE("one bounded read of a regular file checks metadata and never exposes 
 	REQUIRE(dir.open(box.path).ok());
 	FileInfo first;
 	CHECK(dir.inspect("missing", first).missing);
-	REQUIRE(dir.write("π.bin", payload).ok());
+	require_write(dir.write("π.bin", payload));
 	REQUIRE(dir.inspect("π.bin", first).ok());
 	CHECK(first.regular);
 	CHECK(first.size == payload.size());
@@ -92,11 +124,11 @@ TEST_CASE("one bounded read of a regular file checks metadata and never exposes 
 	CHECK(bytes == std::vector<uint8_t>(payload.begin(), payload.end()));
 	REQUIRE(dir.read("π.bin", 2, bytes, nullptr, nullptr, true).ok());
 	CHECK(bytes == std::vector<uint8_t>{7, 0});
-	REQUIRE(dir.write("π.bin", payload).ok());
+	require_write(dir.write("π.bin", payload));
 	CHECK(dir.read("π.bin", 5, bytes, &first).changed);
 	CHECK(bytes.empty());
 	CHECK(dir.remove("π.bin", first).changed);
-	REQUIRE(dir.write("empty", {}).ok());
+	require_write(dir.write("empty", {}));
 	REQUIRE(dir.read("empty", 0, bytes).ok());
 	CHECK(bytes.empty());
 
@@ -117,13 +149,13 @@ TEST_CASE("only the checked source is moved or removed and quarantine collisions
 	FileDirectory dir, quarantine;
 	REQUIRE(dir.open(box.path).ok());
 	REQUIRE(quarantine.open(box.path / "quarantine", true).ok());
-	REQUIRE(dir.write("source", payload).ok());
-	REQUIRE(quarantine.write("taken", {}).ok());
+	require_write(dir.write("source", payload));
+	require_write(quarantine.write("taken", {}));
 	FileInfo original;
 	REQUIRE(dir.inspect("source", original).ok());
 	CHECK_FALSE(dir.move("source", original, quarantine, "taken").ok());
 	CHECK(fs::file_size(box.path / "quarantine" / "taken") == 0);
-	REQUIRE(dir.write("source", payload).ok());
+	require_write(dir.write("source", payload));
 	CHECK(dir.move("source", original, quarantine, "stale").changed);
 	CHECK_FALSE(fs::exists(box.path / "quarantine" / "stale"));
 	REQUIRE(dir.inspect("source", original).ok());
@@ -149,7 +181,7 @@ TEST_CASE("durable writes distinguish failure before rename from failure after c
 	REQUIRE(dir.open(box.path).ok());
 	REQUIRE(dir.probe().ok());
 	CHECK(fs::is_empty(box.path));
-	REQUIRE(dir.write("state", payload).committed);
+	require_write(dir.write("state", payload));
 	const auto fail = [] { return observe::core::Status::failure(ErrorCode::IoError, "fault"); };
 	FileWriteHooks hooks;
 	hooks.before_replace = fail;
@@ -170,7 +202,7 @@ TEST_CASE("intervening target or temporary replacement leaves the new occupant a
 	Sandbox box;
 	FileDirectory dir;
 	REQUIRE(dir.open(box.path).ok());
-	REQUIRE(dir.write("state", payload).ok());
+	require_write(dir.write("state", payload));
 	FileWriteHooks hooks;
 	hooks.before_replace = [&] { return dir.write("state", std::array<uint8_t, 1>{9}).status; };
 	CHECK(dir.write("state", {}, hooks).changed);
@@ -226,7 +258,8 @@ TEST_CASE("discovery returns metadata for consumer files and isolates malformed 
 	REQUIRE(fs::create_directory(box.path / "destination"));
 	FileDirectory destination;
 	REQUIRE(destination.open(box.path / "destination").ok());
-	REQUIRE(dir.move("external", updated, destination, "moved").ok());
+	const auto moved = dir.move("external", updated, destination, "moved");
+	REQUIRE_MESSAGE(moved.ok(), moved.status.message);
 	REQUIRE(destination.inspect("moved", updated).ok());
 	REQUIRE(destination.remove("moved", updated).ok());
 }
@@ -236,7 +269,7 @@ TEST_CASE("concurrent readers see complete old or new bytes during replacement")
 	FileDirectory dir;
 	REQUIRE(dir.open(box.path).ok());
 	const std::vector<uint8_t> a(128 * 1024, 61), b(64 * 1024, 7);
-	REQUIRE(dir.write("state", a).ok());
+	require_write(dir.write("state", a));
 	std::atomic<bool> stop = false;
 	std::atomic<unsigned> count = 0;
 	std::atomic<bool> invalid = false;
@@ -255,7 +288,8 @@ TEST_CASE("concurrent readers see complete old or new bytes during replacement")
 		} while (!stop);
 	});
 	for (int i = 0; i < 12; ++i) {
-		CHECK(dir.write("state", i % 2 ? a : b).ok());
+		const auto write = dir.write("state", i % 2 ? a : b);
+		CHECK_MESSAGE(write.ok(), write.status.message);
 	}
 	stop = true;
 	reader.join();
@@ -272,7 +306,7 @@ TEST_CASE("Unicode long paths stay private and readable without changing consume
 	FileDirectory dir;
 	REQUIRE(dir.open_private(path, true).ok());
 	REQUIRE(dir.probe().ok());
-	REQUIRE(dir.write("résumé", payload).ok());
+	require_write(dir.write("résumé", payload));
 	std::vector<uint8_t> bytes;
 	REQUIRE(dir.read("résumé", payload.size(), bytes).ok());
 	CHECK(bytes == std::vector<uint8_t>(payload.begin(), payload.end()));
@@ -300,7 +334,7 @@ TEST_CASE("POSIX operations stay anchored when the parent path is replaced by a 
 	CHECK((st.st_mode & 0777) == 0700);
 	fs::rename(root, box.path / "original");
 	fs::create_directory_symlink(other, root);
-	REQUIRE(dir.write("local", payload).ok());
+	require_write(dir.write("local", payload));
 	CHECK(fs::is_empty(other));
 	CHECK(fs::exists(box.path / "original" / "local"));
 	FileDirectory redirected;
@@ -313,7 +347,7 @@ TEST_CASE("POSIX never follows or blocks on untrusted children") {
 	Sandbox box;
 	FileDirectory dir;
 	REQUIRE(dir.open(box.path).ok());
-	REQUIRE(dir.write("safe", payload).ok());
+	require_write(dir.write("safe", payload));
 	fs::create_symlink("safe", box.path / "link");
 	REQUIRE(::mkfifo((box.path / "fifo").c_str(), 0600) == 0);
 	for (const auto *name : {"link", "fifo"}) {
@@ -384,8 +418,8 @@ TEST_CASE("Windows protects new directories and files without modifying the prof
 	const auto root = box.path / "private" / "nested";
 	FileDirectory dir;
 	REQUIRE(dir.open_private(root, true).ok());
-	REQUIRE(dir.write("private.bin", payload).ok());
-	REQUIRE(dir.write("private.bin", {}).ok());
+	require_write(dir.write("private.bin", payload));
+	require_write(dir.write("private.bin", {}));
 	check_owner_only(root.parent_path());
 	check_owner_only(root);
 	check_owner_only(root / "private.bin");
@@ -402,6 +436,27 @@ TEST_CASE("Windows protects new directories and files without modifying the prof
 	CHECK(dir.open_private(root).status.code == ErrorCode::PathRejected);
 }
 
+TEST_CASE("Windows replacement succeeds when a reader releases its lock") {
+	using namespace std::chrono_literals;
+	Sandbox box;
+	FileDirectory dir;
+	REQUIRE(dir.open(box.path).ok());
+	const auto path = box.path / "locked";
+	std::ofstream(path, std::ios::binary).put('x');
+	const HANDLE delayed =
+		::CreateFileW((L"\\\\?\\" + path.native()).c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+					  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	REQUIRE(delayed != INVALID_HANDLE_VALUE);
+	std::thread release([delayed] {
+		std::this_thread::sleep_for(35ms);
+		::CloseHandle(delayed);
+	});
+	const auto result = dir.write("locked", payload);
+	release.join();
+	require_write(result);
+	CHECK(fs::file_size(path) == payload.size());
+}
+
 TEST_CASE("Windows sharing retries succeed after release and exhaust with committed bytes intact") {
 	using namespace std::chrono_literals;
 	Sandbox box;
@@ -411,7 +466,8 @@ TEST_CASE("Windows sharing retries succeed after release and exhaust with commit
 	std::ofstream(path, std::ios::binary)
 		.write(reinterpret_cast<const char *>(payload.data()), payload.size());
 	auto lock = [&] {
-		return ::CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+		return ::CreateFileW((L"\\\\?\\" + path.native()).c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+							 nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 	};
 	const HANDLE handle = lock();
 	REQUIRE(handle != INVALID_HANDLE_VALUE);
