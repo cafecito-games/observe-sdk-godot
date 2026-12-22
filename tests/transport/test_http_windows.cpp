@@ -365,6 +365,9 @@ TEST_CASE("Cancellation during a blocked upload does not mark a partial POST tra
 }
 
 TEST_CASE("A peer disconnect after a multi-write upload never causes an adapter replay") {
+	for(int attempt=0; attempt<300; ++attempt){
+	CAPTURE(attempt);
+
 	Loopback server;
 	server.request.body.resize(32769, 'x');
 	auto result = server.start();
@@ -373,10 +376,12 @@ TEST_CASE("A peer disconnect after a multi-write upload never causes an adapter 
 		server.read_post(client);
 	}
 	const auto response = result.get();
+	INFO(response.diagnostic);
 	check_failure(response);
 	CHECK(response.network_error);
 	CHECK(response.request_transmitted);
 	CHECK_FALSE(server.listener.readable(0));
+	}
 }
 
 TEST_CASE("Connection refused is a network failure before transmission") {
