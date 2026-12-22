@@ -1005,3 +1005,53 @@ TEST_CASE("SpoolStore preserves unrelated private files in the same directory") 
 	CHECK(scan.recovered.empty());
 	CHECK(std::filesystem::exists(save));
 }
+
+TEST_CASE("SpoolStore never adopts or rolls back another writer's same-size file") {
+	ScopedTempDirectory sandbox("observe_rollback_race");
+	const auto bytes = fixture_bytes();
+	auto other = bytes;
+	other.back() ^= 1;
+	SpoolStore spool(
+		{.directory = sandbox.path, .atomic_write_override = [&](const auto &path, auto) {
+			 REQUIRE(atomic_write_file(path, other).ok());
+			 return Status::failure(ErrorCode::IoError, "interrupted with unknown target");
+		 }});
+	REQUIRE(spool.reconcile().status.ok());
+	const auto failed = spool.persist(1, PriorityClass::Error, "entry", bytes);
+	CHECK_FALSE(failed.status.ok());
+	CHECK_FALSE(failed.committed_on_disk);
+	const auto name = format_spool_filename(PriorityClass::Error, 1, "entry");
+	CHECK_FALSE(spool.remove(name).ok());
+	FileDirectory directory;
+	REQUIRE(directory.open_private(sandbox.path).ok());
+	std::vector<uint8_t> contents;
+	REQUIRE(directory.read(name, bytes.size(), contents).ok());
+	CHECK(contents == other);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("SpoolStore refuses new commits after the root is made shared or redirected") {
+	ScopedTempDirectory sandbox("observe_root_changed");
+	const auto root = sandbox.path / "root";
+	SpoolStore spool({.directory = root});
+	REQUIRE(spool.reconcile().status.ok());
+	const auto bytes = fixture_bytes();
+	REQUIRE(::chmod(root.c_str(), 0755) == 0);
+	CHECK(spool.persist(1, PriorityClass::Standard, "one", bytes).status.code ==
+		  ErrorCode::PathRejected);
+	REQUIRE(::chmod(root.c_str(), 0700) == 0);
+	std::filesystem::rename(root, sandbox.path / "original");
+	std::filesystem::create_directory_symlink(sandbox.path / "original", root);
+	CHECK(spool.persist(2, PriorityClass::Standard, "two", bytes).status.code ==
+		  ErrorCode::PathRejected);
+	CHECK(std::filesystem::is_empty(sandbox.path / "original"));
+	// A new private root must not receive quarantined files from the old pinned root.
+	std::filesystem::remove(root);
+	REQUIRE(FileDirectory{}.open_private(root, true).ok());
+	const auto name = format_spool_filename(PriorityClass::Error, 3, "bad");
+	REQUIRE(atomic_write_file(sandbox.path / "original" / name, {}).ok());
+	CHECK_FALSE(spool.quarantine_entry(name).ok());
+	CHECK(std::filesystem::is_empty(root));
+	CHECK(std::filesystem::exists(sandbox.path / "original" / name));
+}
+#endif

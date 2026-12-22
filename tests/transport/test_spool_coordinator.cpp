@@ -475,3 +475,19 @@ TEST_CASE("SpoolCoordinator accounts for completed mutations even on failed star
 	CHECK(outcome.quarantined_count == 1);
 	CHECK(outcome.evicted.size() == 1);
 }
+
+TEST_CASE("SpoolCoordinator reports failure to replace a session-bearing retry") {
+	auto backend = std::make_shared<FakeSpoolBackend>();
+	SpoolEntry entry;
+	entry.filename = "session.env";
+	entry.has_session = true;
+	const auto original =
+		encode_recovery_with_session("71000000000000000000000000000002", "guarded");
+	backend->files[entry.filename] = original;
+	backend->replace_status = Status::failure(ErrorCode::TimedOut, "lock");
+	const auto load = SpoolCoordinator::load_recovered_entry(backend, entry, true);
+	CHECK(load.status.code == ErrorCode::TimedOut);
+	CHECK_FALSE(load.quarantined);
+	CHECK(load.bytes.empty());
+	CHECK(backend->files[entry.filename] == original);
+}

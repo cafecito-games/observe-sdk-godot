@@ -234,10 +234,15 @@ SpoolCoordinator::load_recovered_entry(const std::shared_ptr<SpoolBackend> &back
 		if (std::optional<std::vector<uint8_t>> stripped =
 				strip_session_items_from_envelope(outcome.bytes);
 			stripped.has_value()) {
+			const auto replaced = backend->replace_envelope_bytes(entry.filename, *stripped,
+																  /*has_session=*/false);
+			if (!replaced.ok()) {
+				outcome.status = replaced;
+				outcome.bytes.clear();
+				return outcome;
+			}
 			outcome.bytes = std::move(*stripped);
 			outcome.effective_has_session = false;
-			(void)backend->replace_envelope_bytes(entry.filename, outcome.bytes,
-												  /*has_session=*/false);
 		}
 	}
 
