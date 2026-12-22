@@ -462,3 +462,16 @@ TEST_CASE("SpoolCoordinator keeps ambiguous replay failures available for a late
 		CHECK(backend->quarantined_files.empty());
 	}
 }
+
+TEST_CASE("SpoolCoordinator accounts for completed mutations even on failed startup") {
+	auto backend = std::make_shared<FakeSpoolBackend>();
+	backend->next_reconcile_result.status = Status::failure(ErrorCode::IoError, "sync failed");
+	backend->next_reconcile_result.quarantined_count = 1;
+	backend->next_reconcile_result.evicted.emplace_back();
+	SpoolCoordinator coordinator;
+	const auto outcome = coordinator.reconcile_startup(backend);
+	CHECK_FALSE(outcome.status.ok());
+	CHECK(coordinator.backend_snapshot() == nullptr);
+	CHECK(outcome.quarantined_count == 1);
+	CHECK(outcome.evicted.size() == 1);
+}

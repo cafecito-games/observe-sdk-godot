@@ -933,20 +933,26 @@ TEST_CASE("SpoolStore reports locked Windows roots and files and recovers after 
 	const auto bytes = fixture_bytes();
 	const auto name = format_spool_filename(PriorityClass::Standard, 1, "locked");
 	REQUIRE(atomic_write_file(sandbox.path / name, bytes).ok());
-	const auto lock = [](const std::filesystem::path &path) {
+	// Use the same exclusive writer as the platform sharing tests. A read-only handle
+	// alone did not reliably prevent another read on the native Windows runner.
+	const auto lock_file = [&] {
+		const auto path = sandbox.path / name;
 		const auto handle =
-			::CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-						  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+			::CreateFileW((L"\\\\?\\" + path.native()).c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+						  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 		REQUIRE(handle != INVALID_HANDLE_VALUE);
 		return handle;
 	};
 
 	SpoolStore store({.directory = sandbox.path});
 	const auto start = std::chrono::steady_clock::now();
-	const auto locked_root = lock(sandbox.path);
+	const auto locked_root =
+		::CreateFileW(sandbox.path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+					  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	REQUIRE(locked_root != INVALID_HANDLE_VALUE);
 	CHECK(store.reconcile().status.code == ErrorCode::TimedOut);
 	REQUIRE(::CloseHandle(locked_root));
-	const auto locked_file = lock(sandbox.path / name);
+	const auto locked_file = lock_file();
 	CHECK(store.reconcile().status.code == ErrorCode::TimedOut);
 	CHECK(std::chrono::steady_clock::now() - start < 5s);
 	std::thread release([locked_file] {
@@ -958,7 +964,7 @@ TEST_CASE("SpoolStore reports locked Windows roots and files and recovers after 
 	REQUIRE(scan.status.ok());
 	REQUIRE(scan.recovered.size() == 1);
 	CHECK(scan.quarantined_count == 0);
-	const auto stuck = lock(sandbox.path / name);
+	const auto stuck = lock_file();
 	CHECK_FALSE(store.remove(name).ok());
 	CHECK_FALSE(store.replace_envelope_bytes(name, std::array<uint8_t, 1>{1}, false).ok());
 	CHECK(store.entry_count() == 1);
@@ -968,3 +974,34 @@ TEST_CASE("SpoolStore reports locked Windows roots and files and recovers after 
 	CHECK(on_disk == bytes);
 }
 #endif
+
+TEST_CASE("SpoolStore does not accumulate excess bytes when an eviction victim changes") {
+	ScopedTempDirectory sandbox("observe_stale_victim");
+	const auto bytes = fixture_bytes();
+	SpoolStore spool({.directory = sandbox.path, .max_spool_bytes = bytes.size()});
+	REQUIRE(spool.reconcile().status.ok());
+	const auto original = spool.persist(1, PriorityClass::Standard, "saved", bytes);
+	REQUIRE(original.status.ok());
+	REQUIRE(atomic_write_file(sandbox.path / original.entry.filename, bytes).ok());
+	for (uint64_t sequence : {2, 3}) {
+		const auto result = spool.persist(sequence, PriorityClass::Crash, "incoming", bytes);
+		CHECK(result.status.code == ErrorCode::PathRejected);
+		CHECK_FALSE(result.committed_on_disk);
+		CHECK(result.evicted.empty());
+		CHECK(spool.current_bytes() == bytes.size());
+		CHECK(spool.entry_count() == 1);
+	}
+	CHECK(std::filesystem::exists(sandbox.path / original.entry.filename));
+}
+
+TEST_CASE("SpoolStore preserves unrelated private files in the same directory") {
+	ScopedTempDirectory sandbox("observe_spool_unrelated");
+	const auto save = sandbox.path / "save.dat";
+	REQUIRE(atomic_write_file(save, std::array<uint8_t, 1>{0}).ok());
+	SpoolStore spool({.directory = sandbox.path});
+	const auto scan = spool.reconcile();
+	REQUIRE(scan.status.ok());
+	CHECK(scan.quarantined_count == 0);
+	CHECK(scan.recovered.empty());
+	CHECK(std::filesystem::exists(save));
+}

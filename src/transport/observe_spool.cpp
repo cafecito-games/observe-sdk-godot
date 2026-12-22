@@ -1259,7 +1259,8 @@ SpoolReconcileResult SpoolStore::reconcile() {
 	std::vector<const platform::FileEntry *> invalid;
 	for (const auto &file : files) {
 		const auto &name = file.name;
-		if (file.info.directory) {
+		// Only spool envelopes and interrupted SDK writes belong to this store.
+		if (file.info.directory || (!name.ends_with(".env") && !name.starts_with(".tmp-"))) {
 			continue;
 		}
 		if (!file.info.regular || name.starts_with(".tmp-")) {
@@ -1411,6 +1412,12 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 											  "envelope exceeds maximum envelope byte cap");
 		return result;
 	}
+	if (bytes.size() > config_.max_spool_bytes) {
+		result.rejected_due_to_cap = true;
+		result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
+											  "envelope exceeds total spool byte cap");
+		return result;
+	}
 	const auto filename = format_spool_filename(priority, sequence, event_id);
 	auto parsed = parse_spool_filename(filename);
 	if (!parsed || parsed->priority != priority) {
@@ -1431,8 +1438,7 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 	const auto *previous = existing == entries_.end() ? nullptr : &existing->second;
 	const std::size_t remaining = current_bytes_ - (previous ? previous->entry.size_bytes : 0);
 	std::size_t protected_bytes = remaining;
-	if (allow_eviction && bytes.size() <= config_.max_spool_bytes &&
-		remaining > config_.max_spool_bytes - bytes.size()) {
+	if (allow_eviction && remaining > config_.max_spool_bytes - bytes.size()) {
 		for (const auto &[name, active] : entries_) {
 			if (name != filename &&
 				priority_rank(active.entry.priority) >= priority_rank(priority)) {
@@ -1440,22 +1446,35 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 			}
 		}
 	}
-	if (bytes.size() > config_.max_spool_bytes ||
-		protected_bytes > config_.max_spool_bytes - bytes.size()) {
+	if (protected_bytes > config_.max_spool_bytes - bytes.size()) {
 		result.rejected_due_to_cap = true;
-		result.status = core::Status::failure(core::ErrorCode::SizeLimitExceeded,
-											  "spool cap cannot accommodate envelope");
+		result.status =
+			core::Status::failure(core::ErrorCode::SizeLimitExceeded,
+								  allow_eviction ? "spool cap occupied by higher-priority entries"
+												 : "spool cap reached and eviction is disabled");
 		return result;
 	}
 
+	// If cleanup and rollback both failed, require reconciliation before taking more work.
+	if (current_bytes_ > config_.max_spool_bytes) {
+		result.status = core::Status::failure(core::ErrorCode::IoError, "spool cleanup pending");
+		return result;
+	}
 	platform::FileInfo written;
 	const auto write = write_locked(filename, bytes, previous ? &previous->file : nullptr, written);
 	result.status = write.status;
 	if (!write.committed) {
 		return result;
 	}
-	// A failed sync may be rolled back only for a newly created file, never a replacement.
-	if (!write.ok() && !previous && written.regular) {
+
+	// Evict only after commit. Roll back the newly landed file on a failed sync or eviction
+	// when no older work has been removed. Replacements cannot be rolled back by unlinking.
+	const std::size_t available = config_.max_spool_bytes - bytes.size();
+	if (write.ok() && remaining > available) {
+		const std::size_t excess = remaining - available;
+		result.status = evict_locked(current_bytes_ - excess, filename, result.evicted);
+	}
+	if (!result.status.ok() && !previous && written.regular && result.evicted.empty()) {
 		bool rolled_back;
 		if (config_.rollback_unlink_override) {
 			rolled_back = config_.rollback_unlink_override(config_.directory / filename);
@@ -1477,14 +1496,11 @@ SpoolPersistResult SpoolStore::persist(uint64_t sequence, core::PriorityClass pr
 	parsed->has_session = has_session || parsed->has_session;
 	result.entry = *parsed;
 	result.committed_on_disk = true;
-	entries_.insert_or_assign(filename, ActiveEntry{std::move(*parsed), written});
-	current_bytes_ = remaining + bytes.size();
-
-	// Commit first. An interrupted write must never evict previously durable work.
-	const auto eviction = evict_locked(config_.max_spool_bytes, filename, result.evicted);
-	if (!eviction.ok()) {
-		result.status = eviction;
+	if (previous) {
+		current_bytes_ -= previous->entry.size_bytes;
 	}
+	entries_.insert_or_assign(filename, ActiveEntry{std::move(*parsed), written});
+	current_bytes_ += bytes.size();
 	return result;
 }
 
@@ -1603,6 +1619,9 @@ core::Status SpoolStore::quarantine_entry(const std::string &filename) {
 	}
 	platform::FileInfo target;
 	const auto inspected = directory_.inspect("quarantine", target);
+	if (!inspected.ok() && !inspected.missing) {
+		return inspected.status;
+	}
 	// Preserve POSIX cleanup of a verified corrupt entry if a quarantine link appeared after
 	// startup. Never descend into that link or use this fallback for denied access.
 	const auto moved = inspected.ok() && target.symlink ? directory_.remove(filename, actual)
@@ -1617,9 +1636,8 @@ std::vector<SpoolEntry> SpoolStore::list_entries() const {
 	std::lock_guard<std::mutex> lock(mutex_);
 	std::vector<SpoolEntry> out;
 	out.reserve(entries_.size());
-	for (const auto &[filename, entry] : entries_) {
-		(void)filename;
-		out.push_back(entry.entry);
+	for (const auto &[filename, active] : entries_) {
+		out.push_back(active.entry);
 	}
 	std::sort(out.begin(), out.end(), replay_order_less);
 	return out;

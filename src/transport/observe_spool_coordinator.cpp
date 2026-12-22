@@ -67,6 +67,8 @@ SpoolStartupOutcome SpoolCoordinator::reconcile_startup(std::shared_ptr<SpoolBac
 	}
 
 	SpoolReconcileResult reconcile_result = backend->reconcile();
+	outcome.quarantined_count = reconcile_result.quarantined_count;
+	outcome.evicted = std::move(reconcile_result.evicted);
 	if (!reconcile_result.status.ok()) {
 		backend_.reset();
 		outcome.status = std::move(reconcile_result.status);
@@ -90,9 +92,7 @@ SpoolStartupOutcome SpoolCoordinator::reconcile_startup(std::shared_ptr<SpoolBac
 	}
 
 	outcome.status = core::Status::success();
-	outcome.quarantined_count = reconcile_result.quarantined_count;
 	outcome.recovered_count = recovery_ordinal;
-	outcome.evicted = std::move(reconcile_result.evicted);
 	return outcome;
 }
 

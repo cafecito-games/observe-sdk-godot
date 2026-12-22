@@ -92,15 +92,19 @@ core::Status DeliveryEngine::start() {
 	});
 	const SpoolStartupOutcome startup_outcome =
 		spool_coordinator_.reconcile_startup(std::move(spool_backend));
-	if (!startup_outcome.status.ok()) {
-		return startup_outcome.status;
-	}
 	if (startup_outcome.quarantined_count > 0U) {
 		stats_.add_quarantined(startup_outcome.quarantined_count);
 	}
 	std::vector<DeliveryOutcome> reconcile_eviction_outcomes;
 	if (!startup_outcome.evicted.empty()) {
 		reconcile_eviction_outcomes = record_evicted_entries_stats(startup_outcome.evicted);
+	}
+	if (!startup_outcome.status.ok()) {
+		lock.unlock();
+		for (auto &outcome : reconcile_eviction_outcomes) {
+			push_outcome(std::move(outcome));
+		}
+		return startup_outcome.status;
 	}
 	flush_tracker_.reset_recovery(startup_outcome.recovered_count);
 	if (startup_outcome.recovered_count > 0U) {
