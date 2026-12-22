@@ -310,6 +310,30 @@ FileResult read_file(const Directory &dir, const Path &name, const FileInfo *exp
 	return result.ok() && after != actual ? changed() : result;
 }
 
+FileResult create_crash(const Directory &dir, const Path &name, void *&handle) {
+	if (!dir.require_private)
+		return rejected();
+	PrivateAccess security;
+	if (!security.initialize())
+		return failure("initialize crash file permissions");
+	auto path = dir.path / name;
+	auto raw = ::CreateFileW(
+		path.c_str(), GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL, 0,
+		&security.attributes, CREATE_NEW,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+	if (raw == INVALID_HANDLE_VALUE)
+		return failure("preopen crash file");
+	Handle file(raw);
+	FileInfo info;
+	auto result = describe(raw, true, info);
+	if (!result.ok() || !info.regular || info.size) {
+		(void)discard(raw);
+		return result.ok() ? rejected() : result;
+	}
+	handle = file.release();
+	return {};
+}
+
 FileResult create_temp(const Directory &dir, const Path &name, std::span<const uint8_t> bytes,
 					   FileInfo &created) {
 	PrivateAccess security;

@@ -32,6 +32,9 @@ FileResult list_names(const Directory &dir, std::size_t limit, std::vector<Path>
 FileResult metadata(const Directory &dir, const Path &name, FileInfo &out);
 FileResult read_file(const Directory &dir, const Path &name, const FileInfo *expected, bool tail,
 					 std::size_t limit, std::vector<uint8_t> &out, FileInfo &actual);
+#if defined(_WIN32)
+FileResult create_crash(const Directory &dir, const Path &name, void *&handle);
+#endif
 FileResult create_temp(const Directory &dir, const Path &name, std::span<const uint8_t> bytes,
 					   FileInfo &created);
 FileResult remove_file(const Directory &dir, const Path &name, const FileInfo &expected);
