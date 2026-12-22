@@ -3,6 +3,8 @@
 
 #include "core/observe_recovery_ledger.h"
 
+#include "core/observe_crc32.h"
+
 #include "platform/observe_fs.h"
 
 #include <algorithm>
@@ -260,18 +262,6 @@ constexpr std::size_t kMaxContextLines = 32U;
 		return false;
 	}
 	return token.find('\0') == std::string_view::npos;
-}
-
-[[nodiscard]] uint32_t compute_crc32(std::span<const uint8_t> data) noexcept {
-	uint32_t crc = 0xFFFFFFFFU;
-	for (const uint8_t byte : data) {
-		crc ^= static_cast<uint32_t>(byte);
-		for (int bit = 0; bit < 8; ++bit) {
-			const uint32_t mask = (crc & 1U) != 0U ? 0xEDB88320U : 0U;
-			crc = (crc >> 1U) ^ mask;
-		}
-	}
-	return ~crc;
 }
 
 [[nodiscard]] bool is_safe_recovery_id(std::string_view value) noexcept {
