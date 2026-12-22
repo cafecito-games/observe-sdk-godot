@@ -399,6 +399,14 @@ std::shared_ptr<HttpTransportAdapter> create_windows_http_adapter() {
 	if (!session) {
 		return nullptr;
 	}
+	// RequestState::notify only publishes results and never waits on WinHTTP.
+	// Allow immediate dispatch of write completions where supported.
+	BOOL nonblocking = TRUE;
+	if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS,
+						  &nonblocking, sizeof(nonblocking)) &&
+		GetLastError() != ERROR_WINHTTP_INVALID_OPTION) {
+		return nullptr;
+	}
 	return std::make_shared<WindowsHttpTransportAdapter>(std::move(session));
 }
 
