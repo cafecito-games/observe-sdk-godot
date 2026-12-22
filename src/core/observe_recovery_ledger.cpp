@@ -1955,50 +1955,52 @@ Status RecoveryLedger::load_ledger_locked() {
 	return quarantine_file_locked(root_, ledger, "corrupt_ledger_file");
 }
 
-Status RecoveryLedger::check_capacity_locked() const {
-	if (entries_.size() < limits_.max_ledger_entries ||
-		std::any_of(entries_.begin(), entries_.end(), [](const auto &item) {
-			return item.second.state == RecoveryLedgerState::Acknowledged ||
-				   item.second.state == RecoveryLedgerState::Quarantined;
-		})) {
+Status RecoveryLedger::check_capacity_locked(std::string *evict) const {
+	if (entries_.size() < limits_.max_ledger_entries) {
 		return Status::success();
 	}
-	return Status::failure(ErrorCode::SizeLimitExceeded, "recovery ledger is full");
+	const RecoveryLedgerEntry *victim = nullptr;
+	for (const auto &[id, entry] : entries_) {
+		if ((entry.state == RecoveryLedgerState::Acknowledged ||
+			 entry.state == RecoveryLedgerState::Quarantined) &&
+			(!victim || entry.updated_timestamp_seconds < victim->updated_timestamp_seconds)) {
+			victim = &entry;
+		}
+	}
+	if (!victim) {
+		return Status::failure(ErrorCode::SizeLimitExceeded, "recovery ledger is full");
+	}
+	// A terminal record with outstanding cleanup must still suppress replay on restart.
+	if (!victim->artifact_filename.empty()) {
+		platform::FileInfo info;
+		const auto check = artifacts_.inspect(victim->artifact_filename, info);
+		if (!check.missing) {
+			return check.ok() ? Status::failure(ErrorCode::SizeLimitExceeded,
+												"terminal recovery cleanup pending")
+							  : check.status;
+		}
+	}
+	if (evict) {
+		*evict = victim->recovery_id;
+	}
+	return Status::success();
 }
 
 Status RecoveryLedger::store_entry_locked(const RecoveryLedgerEntry &entry) {
 	// Publish additions, terminal eviction and updates together. On a failed sync after the
 	// rename, retain the committed state but return the failure before any source cleanup.
 	auto next = entries_;
-	next.insert_or_assign(entry.recovery_id, entry);
-	if (next.size() > limits_.max_ledger_entries) {
-		auto victim = next.end();
-		for (auto it = next.begin(); it != next.end(); ++it) {
-			if (it->first == entry.recovery_id ||
-				(it->second.state != RecoveryLedgerState::Acknowledged &&
-				 it->second.state != RecoveryLedgerState::Quarantined)) {
-				continue;
-			}
-			if (victim == next.end() ||
-				it->second.updated_timestamp_seconds < victim->second.updated_timestamp_seconds) {
-				victim = it;
-			}
+	if (!next.contains(entry.recovery_id)) {
+		std::string evict;
+		const auto capacity = check_capacity_locked(&evict);
+		if (!capacity.ok()) {
+			return capacity;
 		}
-		if (victim == next.end()) {
-			return Status::failure(ErrorCode::SizeLimitExceeded, "recovery ledger is full");
+		if (!evict.empty()) {
+			next.erase(evict);
 		}
-		// An outstanding cleanup still needs this terminal record to suppress replay.
-		if (!victim->second.artifact_filename.empty()) {
-			platform::FileInfo info;
-			const auto check = artifacts_.inspect(victim->second.artifact_filename, info);
-			if (!check.missing) {
-				return check.ok() ? Status::failure(ErrorCode::SizeLimitExceeded,
-													"terminal recovery cleanup pending")
-								  : check.status;
-			}
-		}
-		next.erase(victim);
 	}
+	next.insert_or_assign(entry.recovery_id, entry);
 	const std::string json = serialize_ledger_json(next);
 	if (json.size() > kMaxLedgerFileBytes) {
 		return Status::failure(ErrorCode::SizeLimitExceeded, "recovery ledger exceeds byte limit");
@@ -2194,7 +2196,13 @@ RecoveryLedger::discover_locked(const platform::FileDirectory &source,
 		if (entry.recovery_id.empty()) {
 			entry.recovery_id = sanitize_identifier("malformed-" + file.name);
 			if (entries_.contains(entry.recovery_id)) {
-				entry.recovery_id = "quarantined-" + generate_safe_random_hex(8U);
+				const auto suffix = generate_safe_random_hex(8U);
+				if (suffix.empty()) {
+					return {Status::failure(ErrorCode::Unavailable,
+											"no random quarantine ID available"),
+							{}};
+				}
+				entry.recovery_id = "quarantined-" + suffix;
 				if (entries_.contains(entry.recovery_id)) {
 					return {Status::failure(ErrorCode::IoError, "duplicate quarantine ID"), {}};
 				}
@@ -2245,14 +2253,38 @@ RecoveryLedger::discover_locked(const platform::FileDirectory &source,
 		recovery_id =
 			sanitize_identifier(std::string_view(file.name).substr(0, file.name.rfind('.')));
 		if (recovery_id.empty()) {
-			recovery_id = "rec-" + generate_safe_random_hex(8U);
+			const auto suffix = generate_safe_random_hex(8U);
+			if (suffix.empty()) {
+				return {Status::failure(ErrorCode::Unavailable, "no random recovery ID available"),
+						{}};
+			}
+			recovery_id = "rec-" + suffix;
 		}
 	}
-	if (expected &&
-		(expected->recovery_id != recovery_id ||
-		 expected->frozen_metadata.project_identity != artifact.frozen_metadata.project_identity)) {
-		return {Status::failure(ErrorCode::InvalidProjectId, "staged artifact identity collision"),
+	if (expected) {
+		if (expected->frozen_metadata.project_identity !=
+			artifact.frozen_metadata.project_identity) {
+			return {Status::failure(ErrorCode::InvalidProjectId, "foreign staged artifact"), {}};
+		}
+		if (expected->recovery_id != recovery_id ||
+			expected->frozen_metadata.session_id != artifact.frozen_metadata.session_id ||
+			(!expected->frozen_event_id.empty() && !artifact.frozen_event_id.empty() &&
+			 expected->frozen_event_id != artifact.frozen_event_id)) {
+			return {
+				Status::failure(ErrorCode::InvalidArgument, "staged artifact identity collision"),
 				{}};
+		}
+	}
+	if (staged) {
+		for (const auto &[id, known] : entries_) {
+			if (known.artifact_filename == file.name && id != recovery_id &&
+				(known.state == RecoveryLedgerState::Discovered ||
+				 known.state == RecoveryLedgerState::Accepted)) {
+				return {Status::failure(ErrorCode::InvalidArgument,
+										"staged name belongs to another pending recovery"),
+						{}};
+			}
+		}
 	}
 
 	RecoveryLedgerEntry entry;
@@ -2281,6 +2313,10 @@ RecoveryLedger::discover_locked(const platform::FileDirectory &source,
 			platform::FileEntry primary;
 			const auto loaded = read_staged_locked(entry, primary);
 			if (loaded.first.ok()) {
+				// An alternate spelling on a case-insensitive volume may name this same file.
+				if (primary.info == file.info) {
+					return {Status::success(), entry};
+				}
 				const auto moved =
 					quarantine_file_locked(source, file, "duplicate_recovery_id_artifact");
 				return {moved, entry};
@@ -2306,8 +2342,11 @@ RecoveryLedger::discover_locked(const platform::FileDirectory &source,
 		entry.frozen_session_id = artifact.frozen_metadata.session_id;
 		entry.discovered_timestamp_seconds = now_epoch_seconds();
 	}
-	const bool copy = !staged || !is_valid_ledger_filename(file.name);
+	bool copy = !staged || !is_valid_ledger_filename(file.name);
 	entry.artifact_filename = copy ? recovery_id + ".crash" : file.name;
+	if (!is_valid_ledger_filename(entry.artifact_filename)) {
+		return {Status::failure(ErrorCode::PathRejected, "invalid generated artifact name"), {}};
+	}
 	if (entry.source_token.empty()) {
 		entry.source_token = source_token;
 	}
@@ -2318,6 +2357,8 @@ RecoveryLedger::discover_locked(const platform::FileDirectory &source,
 			if (!written.ok()) {
 				return {written.status, {}};
 			}
+		} else if (target.result.ok() && target.info == file.info) {
+			copy = false;
 		} else {
 			if (!target.result.ok()) {
 				return {target.result.status, {}};
@@ -2489,6 +2530,9 @@ RecoveryLedger::stage_artifact(const CrashArtifactRecord &artifact, std::string_
 		return {capacity, {}};
 	}
 
+	if (!is_valid_ledger_filename(name)) {
+		return {Status::failure(ErrorCode::PathRejected, "invalid generated artifact name"), {}};
+	}
 	auto file = inspect_file(artifacts_, name);
 	if (file.result.missing) {
 		auto [status, bytes] = serialize_crash_artifact(prepared, limits_);

@@ -230,7 +230,7 @@ private:
 	[[nodiscard]] Status open_locked();
 	[[nodiscard]] Status load_ledger_locked();
 	[[nodiscard]] Status store_entry_locked(const RecoveryLedgerEntry &entry);
-	[[nodiscard]] Status check_capacity_locked() const;
+	[[nodiscard]] Status check_capacity_locked(std::string *evict = nullptr) const;
 	[[nodiscard]] std::pair<Status, RecoveryLedgerEntry>
 	discover_locked(const platform::FileDirectory &source, const platform::FileEntry &file,
 					std::string_view source_token = {},
