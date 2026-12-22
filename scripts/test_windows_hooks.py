@@ -43,6 +43,9 @@ def baseline(host, program, directory):
         loaded = marker.is_file()
         print(host, scenario, hex(status), "Godot report", reported, "loaded", loaded, flush=True)
         if not loaded or status not in (expected if isinstance(expected, tuple) else (expected,)):
+            for line in result.stdout.splitlines():
+                if line.startswith(b"debug fixture timed out"):
+                    print(line.decode())
             failed.append((host,scenario,status))
     return failed
 
