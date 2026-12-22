@@ -93,7 +93,6 @@ void set_failure(HttpResponse &response, const HttpRequest &request, const char 
 // The caller may return before a cancelled operation completes. Everything WinHTTP can
 // still reference, including pending read and write buffers, lives here.
 struct RequestState {
- std::vector<uint8_t> payload;
     std::atomic<DWORD> samples[6]{}; std::atomic<DWORD> sent_bytes{}, sent_count{}, written{}, async_result{};
 	std::unique_ptr<void, decltype(&CloseHandle)> event{
 		CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
@@ -190,15 +189,33 @@ struct Transfer {
 	}
 
 	DWORD upload(const std::vector<uint8_t> &body) const {
-		state.payload = body;
-        return run([&] {
-            return WinHttpSendRequest(handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                      state.payload.data(), static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()),
-                                      reinterpret_cast<DWORD_PTR>(&state));
-        });
-    }
+		const DWORD sent = run([&] {
+			return WinHttpSendRequest(handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+									  WINHTTP_NO_REQUEST_DATA, 0, static_cast<DWORD>(body.size()),
+									  reinterpret_cast<DWORD_PTR>(&state));
+		});
+		if (sent != ERROR_SUCCESS) {
+			return sent;
+		}
+		for (std::size_t offset = 0; offset < body.size();) {
+			const auto chunk = std::min(body.size() - offset, state.buffer.size());
+			std::copy_n(body.data() + offset, chunk, state.buffer.data());
+			const DWORD wrote = run([&] {
+				return WinHttpWriteData(handle, state.buffer.data(), static_cast<DWORD>(chunk),
+										nullptr);
+			});
+			if (wrote != ERROR_SUCCESS) {
+				return wrote;
+			}
+			if (!state.count || state.count > chunk) {
+				return ERROR_INVALID_DATA;
+			}
+			offset += state.count;
+		}
+		return ERROR_SUCCESS;
+	}
 
-    DWORD read_body(HttpResponse &response, std::size_t limit) const {
+	DWORD read_body(HttpResponse &response, std::size_t limit) const {
 		for (;;) {
 			const auto remaining = limit - response.body.size();
 			if (remaining == 0) {
@@ -356,7 +373,7 @@ public:
 		// The request now owns the state. Closing it on every exit cancels pending I/O.
 		const Transfer transfer{handle.get(), *pending.release(), cancel_flag, deadline};
 		const DWORD sent = transfer.upload(request.body);
-		static int diagnostics=0; if (sent != ERROR_SUCCESS || ++diagnostics < 5000) {
+		static int diagnostics=0; if (sent != ERROR_SUCCESS || ++diagnostics < 5) {
 			WINHTTP_REQUEST_TIMES times{}; times.cTimes=WinHttpRequestTimeLast;
             DWORD bytes=sizeof times;
             auto ok=WinHttpQueryOption(handle.get(),WINHTTP_OPTION_REQUEST_TIMES,&times,&bytes);
@@ -394,6 +411,7 @@ std::shared_ptr<HttpTransportAdapter> create_windows_http_adapter() {
 	if (!session) {
 		return nullptr;
 	}
+    BOOL a=TRUE; if(!WinHttpSetOption(session.get(),WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS,&a,sizeof a)) return nullptr;
 	return std::make_shared<WindowsHttpTransportAdapter>(std::move(session));
 }
 
