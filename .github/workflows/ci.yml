@@ -691,15 +691,14 @@ jobs:
       - name: Install MinGW-w64 fixture and symbol tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix zstd
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix zstd scons
 
       - name: Exercise template verification and rejection cases
         run: ./scripts/run-python.sh tests/scripts/test_windows_templates.py
 
-      # Manual qualification supplies the future live export job. This artifact
+      # Native Windows qualification needs both exact links. This artifact
       # must stay outside the observe-windows-native-* release payload.
       - name: Verify both published template pairs and Relink Kits
-        if: github.event_name == 'workflow_dispatch'
         id: templates
         run: |
           cache="$(mktemp -d)"
@@ -707,13 +706,53 @@ jobs:
           echo "root=$cache/src/godot-windows-candidate" >> "$GITHUB_OUTPUT"
 
       - name: Stage verified runtime and companion pairs for qualification
-        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: windows-template-candidate
           path: ${{ steps.templates.outputs.root }}/*/template_*/*.exe*
           if-no-files-found: error
           retention-days: 1
+
+      - name: Build isolated editor and export crash fixtures
+        run: |
+          ./scripts/fetch-deps.sh godot-linux-editor godot-cpp
+          ./scripts/dump-extension-api.sh --godot .cache/deps/src/godot-linux-editor/godot_linux_editor.x86_64
+          inc="$PWD/.cache/deps/src/godot-cpp/gen/include"
+          scons platform=windows arch=x86_64 target=template_debug "$inc/gdextension_interface.h" -j1
+          ./scripts/build-windows-hooks.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-hook-fixtures
+          path: |
+            build/hooks/*.dll
+            build/hooks/*.exe
+            build/hooks/map.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-hooks:
+    name: Windows Crash Hooks
+    runs-on: windows-2025
+    needs: windows-template-candidate
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-template-candidate
+          path: build/engines
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-hook-fixtures
+          path: build/hooks
+      - name: Compare paired native fault dispositions and validate crash evidence
+        run: ./scripts/test-windows-hooks.sh
 
   windows-noop-build:
     name: Windows No-Op Build (${{ matrix.build_variant }})

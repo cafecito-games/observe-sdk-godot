@@ -36,6 +36,9 @@ struct PeSnapshot {
 
 	// Only the healthy producer may add modules. Reject overlapping or conflicting mappings.
 	[[nodiscard]] bool add(PeImage image, uint64_t base, std::string_view path);
+	// Healthy publisher only. Retain just process-lifetime mappings for intervals where
+	// loader notifications have invalidated the full generation.
+	[[nodiscard]] PeSnapshot resident_subset(uint64_t main_base, uint64_t pinned_base) const;
 	[[nodiscard]] bool executable(uint64_t pc) const noexcept;
 
 private:

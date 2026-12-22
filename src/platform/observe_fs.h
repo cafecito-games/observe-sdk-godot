@@ -78,6 +78,11 @@ public:
 	// Additionally require owner-only access on the final directory and its regular files.
 	[[nodiscard]] FileResult open_private(const std::filesystem::path &path, bool create = false);
 
+#if defined(_WIN32)
+	// Healthy crash setup only. Create a private, exclusive write-through file. On success
+	// caller owns the Windows HANDLE and closes it after the last writer has disarmed.
+	[[nodiscard]] FileResult preopen_crash(std::string_view name, void *&handle) const;
+#endif
 	[[nodiscard]] FileResult inspect(std::string_view name, FileInfo &out) const;
 	// Per-entry failures do not hide siblings. SizeLimitExceeded retains the first limit results.
 	[[nodiscard]] FileResult scan(std::size_t limit, std::vector<FileEntry> &out) const;

@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "platform/observe_crash_windows.h"
 #include "platform/observe_pe_images.h"
 
 #include <algorithm>
@@ -215,3 +216,32 @@ TEST_CASE("PE readers retain a coherent table during concurrent refresh") {
 	CHECK_FALSE(failed.load());
 }
 } // namespace
+
+TEST_CASE("Windows capture never overrides an editor opt-out or attached debugger") {
+	for (bool editor : {false, true}) {
+		for (bool opt_in : {false, true}) {
+			CHECK_FALSE(windows_capture_allowed(editor, opt_in, true));
+			CHECK(windows_capture_allowed(editor, opt_in, false) == (!editor || opt_in));
+		}
+	}
+}
+
+TEST_CASE("Only process and pinned module mappings survive an invalidated image generation") {
+	const auto image = read_pe_image(fixture(), PeLayout::File);
+	REQUIRE(image);
+	auto sdk = base + image->size;
+	auto temporary = sdk + image->size;
+	PeSnapshot snapshot;
+	snapshot.generation = 9;
+	REQUIRE(snapshot.add(*image, base, "game.exe"));
+	REQUIRE(snapshot.add(*image, sdk, "sdk.dll"));
+	REQUIRE(snapshot.add(*image, temporary, "transient.dll"));
+	auto retained = snapshot.resident_subset(base, sdk);
+	snapshot = {};
+	CHECK(retained.generation == 9);
+	REQUIRE(retained.images.size() == 2);
+	CHECK(retained.executable(base + 0x1000));
+	CHECK(retained.executable(sdk + 0x1000));
+	CHECK_FALSE(retained.executable(temporary + 0x1000));
+	CHECK_FALSE(retained.executable(sdk + image->size));
+}
