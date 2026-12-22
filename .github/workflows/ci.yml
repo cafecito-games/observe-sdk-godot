@@ -11,6 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 3c2e63927c4ceb9137622964f162569701fc4f12
           persist-credentials: false
       - run: |
           sudo apt-get update -qq
@@ -42,7 +43,7 @@ jobs:
           import subprocess
           exe=str(Path("diagnostic.exe").resolve())
           failed=[]
-          for case in ["path conversions","one bounded","only the checked","durable writes","intervening target","discovery returns","concurrent readers","Unicode long","Windows rejects","Windows protects","Windows sharing","Windows pinned"]:
+          for case in ["path conversions","one bounded","only the checked","durable writes","intervening target","discovery returns","concurrent readers","Unicode long","Windows rejects","Windows protects","Windows replacement","Windows sharing","Windows pinned"]:
               print("RUNNING",case,flush=True)
               try:
                   result=subprocess.run([exe, "--test-case="+case+"*", "--success","--duration","--no-colors","--no-breaks"],timeout=9)
