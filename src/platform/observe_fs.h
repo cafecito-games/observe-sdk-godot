@@ -111,6 +111,27 @@ private:
 [[nodiscard]] core::Status atomic_write_file(const std::filesystem::path &target_path,
 											 std::span<const uint8_t> data);
 
+// A validated file retains its checked parent and identity. Reads are synchronous and concurrent
+// like FileDirectory::read and clear bytes on failure, including changes since validation.
+struct ContainedFile {
+	std::filesystem::path canonical;
+	FileDirectory directory;
+	std::string name;
+	FileInfo info;
+
+	[[nodiscard]] FileResult read(std::size_t limit, std::vector<uint8_t> &bytes,
+								  bool tail = false) const {
+		return directory.read(name, limit, bytes, &info, nullptr, tail);
+	}
+};
+
+// Resolve and pin a regular file under an approved root. On failure, clear any previous snapshot.
+// Only confirmed absence sets missing. Denied access and exhausted sharing retries retain status.
+[[nodiscard]] FileResult
+validate_contained_path(const std::filesystem::path &candidate,
+						const std::vector<std::filesystem::path> &approved_roots,
+						ContainedFile &out);
+
 // Resolve an existing regular file strictly inside an approved directory. POSIX accepts internal
 // symlinks after canonicalization. Windows rejects reparse points. On failure canonical_out clears.
 [[nodiscard]] core::Status

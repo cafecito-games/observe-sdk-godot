@@ -757,15 +757,21 @@ descriptor = offset_of(import_address)
 while (name_address := struct.unpack_from("<I", data, descriptor + 12)[0]) != 0:
     imports.add(string_at(name_address).lower())
     descriptor += 20
-# Anything else would be a toolchain or networking library the player may not have.
-unexpected = {
-    name
-    for name in imports
-    if name not in {"kernel32.dll", "msvcrt.dll", "bcrypt.dll"}
-    and not name.startswith("api-ms-win-crt-")
-}
-if unexpected:
+
+
+def unexpected_imports(names):
+    # The shared filesystem implementation uses ADVAPI32 for Windows ACL checks.
+    allowed = {"advapi32.dll", "bcrypt.dll", "kernel32.dll", "msvcrt.dll"}
+    return {name for name in names if name not in allowed and not name.startswith("api-ms-win-crt-")}
+
+
+if unexpected := unexpected_imports(imports):
     sys.exit(f"error: {path} imports unexpected libraries: {sorted(unexpected)}")
+
+# The no-op build must still reject lookalikes, networking and dynamic toolchain runtimes.
+for forbidden in ("advapi32-extra.dll", "winhttp.dll", "libwinpthread-1.dll"):
+    if unexpected_imports(imports | {forbidden}) != {forbidden}:
+        sys.exit(f"error: Windows import check accepted {forbidden}")
 PY
     if [[ "${status}" -eq 3 && "${ALLOW_SYNTHETIC_MISSING}" -eq 1 ]]; then
         echo "[skip-synthetic] $(basename "${dll_path}")"

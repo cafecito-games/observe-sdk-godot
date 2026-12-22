@@ -14,12 +14,21 @@
 #include <fstream>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
+#if defined(_WIN32)
+#include "../windows/filesystem_fixture.h"
+#else
+#include <sys/stat.h>
+#endif
+
 namespace {
+namespace fs = std::filesystem;
+using observe::core::ErrorCode;
+using observe::core::read_bounded_recent_log;
+using observe::platform::ContainedFile;
+using observe::platform::validate_contained_path;
 
 class TempDirGuard {
 public:
@@ -29,14 +38,17 @@ public:
 		const auto stamp =
 			static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 		path_ = std::filesystem::temp_directory_path() /
-				("observe-att-policy-test-" + std::to_string(::getpid()) + "-" +
-				 std::to_string(stamp) + "-" + std::to_string(seq));
-		std::filesystem::create_directories(path_);
+				("observe-att-policy-test-" + std::to_string(stamp) + "-" + std::to_string(seq));
+		REQUIRE(fs::create_directory(path_));
 	}
 
 	~TempDirGuard() {
+#if defined(_WIN32)
+		observe::test::remove_fixture_tree(L"\\\\?\\" + path_.native());
+#else
 		std::error_code ec;
 		std::filesystem::remove_all(path_, ec);
+#endif
 	}
 
 	TempDirGuard(const TempDirGuard &) = delete;
@@ -102,6 +114,138 @@ void write_text_file(const std::filesystem::path &file_path, std::string_view co
 
 } // namespace
 
+TEST_CASE("Attachment inputs are validated before resolving virtual paths") {
+	TempDirGuard temp;
+	std::string root;
+	REQUIRE(observe::platform::path_to_utf8(temp.path(), root).ok());
+	int calls = 0;
+	auto globalize = [&](std::string_view) {
+		++calls;
+		return root;
+	};
+	fs::path resolved;
+	for (const auto &bad : std::vector<std::string>{
+			 "", "logs\\..\\file", "logs/..\\file", "user://../log", "res://a/../log",
+			 "user://a\\..\\log", "res://\xc0\xaf", std::string("user://a\0b", 10)}) {
+		CHECK(observe::core::resolve_attachment_path(bad, globalize, resolved).code ==
+			  ErrorCode::PathRejected);
+		CHECK(resolved.empty());
+	}
+	CHECK(calls == 0);
+	REQUIRE(observe::core::resolve_attachment_path("user://", globalize, resolved).ok());
+	CHECK(resolved == temp.path());
+	CHECK(calls == 1);
+}
+
+TEST_CASE("Contained attachments use the validated Unicode file and enforce the byte limit") {
+	TempDirGuard temp;
+	const auto root = temp.path() / fs::path(u8"存档");
+	const auto path = root / "nested" / fs::path(u8"résumé-🦊.bin");
+	const std::string content("A\0\xff\r\n", 5);
+	write_text_file(path, content);
+
+	ContainedFile file;
+	REQUIRE(validate_contained_path(path, {temp.path() / "missing", root}, file).ok());
+	std::vector<uint8_t> bytes;
+	REQUIRE(file.read(content.size(), bytes).ok());
+	CHECK(bytes_to_string(bytes) == content);
+	CHECK(file.read(content.size() - 1, bytes).status.code == ErrorCode::SizeLimitExceeded);
+	CHECK(bytes.empty());
+
+	const auto log = read_bounded_recent_log(path, {root}, content.size(), true);
+	REQUIRE(log.ok());
+	CHECK_FALSE(log.truncated);
+	CHECK(bytes_to_string(log.attachment.bytes) == content);
+
+	CHECK(validate_contained_path(path, {}, file).status.code == ErrorCode::PathRejected);
+	CHECK_FALSE(file.read(content.size(), bytes).ok());
+	CHECK(bytes.empty());
+}
+
+TEST_CASE("Attachment snapshots reject growth, truncation and same-size replacements") {
+	TempDirGuard temp;
+	const auto path = temp.path() / "data";
+	write_text_file(path, "first");
+
+	ContainedFile file;
+	REQUIRE(validate_contained_path(path, {temp.path()}, file).ok());
+	SUBCASE("same size, different identity") {
+		fs::rename(path, temp.path() / "old");
+		write_text_file(path, "other");
+	}
+	SUBCASE("growth") {
+		write_text_file(path, "growth");
+	}
+	SUBCASE("truncation") {
+		write_text_file(path, "cut");
+	}
+	for (bool tail : {false, true}) {
+		std::vector<uint8_t> bytes{1};
+		const auto result = file.read(5, bytes, tail);
+		CHECK(result.changed);
+		CHECK(result.status.code == ErrorCode::PathRejected);
+		CHECK(bytes.empty());
+	}
+}
+
+TEST_CASE("Attachment paths reject malformed input and parent escapes") {
+	TempDirGuard temp;
+	const auto root = temp.path() / "root";
+	const auto other = temp.path() / "root-private";
+	write_text_file(root / "log", "allowed");
+	write_text_file(other / "log", "private");
+	auto reject = [&](const fs::path &path) {
+		const auto result = read_bounded_recent_log(path, {root}, 10, true);
+		CHECK(result.status.code == ErrorCode::PathRejected);
+		CHECK_FALSE(result.missing);
+		CHECK(result.attachment.bytes.empty());
+		CHECK(result.status.message.find("private") == std::string::npos);
+	};
+	reject(other / "log");
+	reject(root / ".." / "root" / "log");
+	reject(root / fs::path(std::string("log\0suffix", 10)));
+#if defined(_WIN32)
+	reject(root / "NUL.txt");
+	reject(root / "log:stream");
+	reject(root / fs::path(std::wstring(1, 0xd800)));
+	observe::test::make_junction(root / "alias", other);
+#else
+	reject(root / "\xc0\xaf");
+	fs::create_directory_symlink(other, root / "alias");
+	fs::create_symlink("absent", root / "dangling");
+	reject(root / "dangling");
+	fs::create_symlink("log", root / "internal");
+	const auto internal = read_bounded_recent_log(root / "internal", {root}, 10, true);
+	REQUIRE(internal.ok());
+	CHECK(bytes_to_string(internal.attachment.bytes) == "allowed");
+#endif
+	reject(root / "alias" / "log");
+	const auto outside = read_bounded_recent_log(other / "log", {other}, 10, true);
+	REQUIRE(outside.ok());
+	CHECK(bytes_to_string(outside.attachment.bytes) == "private");
+}
+
+#if defined(_WIN32)
+TEST_CASE("Windows locked attachments report bounded sharing failure and recover") {
+	TempDirGuard temp;
+	const auto path = temp.path() / "log";
+	write_text_file(path, "first");
+	const HANDLE lock = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+									  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	REQUIRE(lock != INVALID_HANDLE_VALUE);
+	const auto start = std::chrono::steady_clock::now();
+	const auto result = read_bounded_recent_log(path, {temp.path()}, 4, true);
+	REQUIRE(::CloseHandle(lock));
+	CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+	CHECK(result.status.code == ErrorCode::TimedOut);
+	CHECK_FALSE(result.missing);
+	CHECK(result.attachment.bytes.empty());
+	const auto retry = read_bounded_recent_log(path, {temp.path()}, 5, true);
+	REQUIRE(retry.ok());
+	CHECK(bytes_to_string(retry.attachment.bytes) == "first");
+}
+#endif
+
 TEST_CASE("Recent log reader reads valid contained file and populates attachment metadata") {
 	TempDirGuard temp;
 	const std::filesystem::path root = temp.path() / "user_data";
@@ -142,6 +286,7 @@ TEST_CASE("Recent log reader tails large files cleanly without exceeding max_byt
 	CHECK(result.attachment.bytes.size() <= kMaxBytes);
 
 	const std::string tail = bytes_to_string(result.attachment.bytes);
+	CHECK(tail == content.substr(content.size() - kMaxBytes));
 	CHECK(tail.find("FINAL_TAIL_MARKER") != std::string::npos);
 	CHECK(tail.find("entry-0:") == std::string::npos);
 }
@@ -164,6 +309,7 @@ TEST_CASE("Recent log reader avoids splitting leading UTF-8 continuation bytes w
 	REQUIRE(result.ok());
 	CHECK(result.truncated);
 	CHECK(result.attachment.bytes.size() <= 15U);
+	CHECK(bytes_to_string(result.attachment.bytes) == emoji + emoji + emoji);
 	REQUIRE_FALSE(result.attachment.bytes.empty());
 	// First byte must NOT be a UTF-8 continuation byte (0x80..0xBF).
 	CHECK((result.attachment.bytes.front() & 0xC0U) != 0x80U);
@@ -224,6 +370,7 @@ TEST_CASE("Recent log reader rejects traversal, symlink escapes, non-regular fil
 	CHECK_FALSE(traversal_res.ok());
 	CHECK(traversal_res.status.code == observe::core::ErrorCode::PathRejected);
 
+#if !defined(_WIN32)
 	const std::filesystem::path escape_symlink = approved_root / "logs" / "escape.log";
 	std::filesystem::create_symlink(outside_secret, escape_symlink);
 	const auto symlink_res =
@@ -231,11 +378,13 @@ TEST_CASE("Recent log reader rejects traversal, symlink escapes, non-regular fil
 	CHECK_FALSE(symlink_res.ok());
 	CHECK(symlink_res.status.code == observe::core::ErrorCode::PathRejected);
 
+#endif
 	const auto dir_res = observe::core::read_bounded_recent_log(approved_root / "logs",
 																{approved_root}, 1024U, false);
 	CHECK_FALSE(dir_res.ok());
 	CHECK(dir_res.status.code == observe::core::ErrorCode::PathRejected);
 
+#if !defined(_WIN32)
 	const std::filesystem::path fifo_path = approved_root / "logs" / "pipe.log";
 	REQUIRE(::mkfifo(fifo_path.c_str(), 0600) == 0);
 	const auto fifo_res =
@@ -243,9 +392,11 @@ TEST_CASE("Recent log reader rejects traversal, symlink escapes, non-regular fil
 	CHECK_FALSE(fifo_res.ok());
 	CHECK(fifo_res.status.code == observe::core::ErrorCode::PathRejected);
 
+#endif
 	const auto missing_res = observe::core::read_bounded_recent_log(
 		approved_root / "logs" / "deleted.log", {approved_root}, 1024U, false);
 	CHECK_FALSE(missing_res.ok());
+	CHECK(missing_res.missing);
 	CHECK(missing_res.status.code == observe::core::ErrorCode::PathRejected);
 
 	const std::filesystem::path valid_file = approved_root / "logs" / "ok.log";

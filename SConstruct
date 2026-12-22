@@ -189,7 +189,6 @@ def make_variant_objs(env, sources, obj_root, shared=False):
 
 # Sources that need POSIX or only serve delivery and crash recovery, which a no-op runtime omits.
 NOOP_EXCLUDED_SOURCES = {
-    "observe_attachment_policy.cpp",
     "observe_crash_recovery_coordinator.cpp",
     "observe_delivery_backend_sink.cpp",
     "observe_recovery_ledger.cpp",
@@ -204,7 +203,16 @@ def collect_noop_sources():
             for node in collect_sources(rel_dir)
             if os.path.basename(str(node)) not in NOOP_EXCLUDED_SOURCES
         )
-    return sources + [File(os.path.join(REPO_ROOT, "src", "platform", "observe_android_jni.cpp"))]
+    # Explicit file attachments still go through validation in the no-op runtime.
+    return sources + [
+        File(os.path.join(REPO_ROOT, "src", "platform", name))
+        for name in (
+            "observe_android_jni.cpp",
+            "observe_fs.cpp",
+            "observe_fs_windows.cpp",
+            "observe_random.cpp",
+        )
+    ]
 
 
 def build_core_libraries(

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,12 +23,21 @@ inline constexpr uint32_t kDefaultSceneTreeMaxNodes = 2000U;
 inline constexpr uint32_t kDefaultSceneTreeMaxDepth = 64U;
 inline constexpr std::size_t kMinSceneTreeMaxBytes = 64U;
 
+/// Validate a caller path before the engine can normalize traversal away, then convert the
+/// resolved UTF-8 path to its native form. Only virtual paths call globalize, synchronously on
+/// the calling thread. No input is retained and failures clear out.
+[[nodiscard]] Status
+resolve_attachment_path(std::string_view raw,
+						const std::function<std::string(std::string_view)> &globalize,
+						std::filesystem::path &out);
+
 /// Result returned by `read_bounded_recent_log`, carrying status, attachment bytes, and truncation
 /// flag.
 struct RecentLogReadResult {
 	Status status = Status::success();
 	AttachmentRecord attachment;
 	bool truncated = false;
+	bool missing = false;
 
 	[[nodiscard]] bool ok() const noexcept {
 		return status.ok();

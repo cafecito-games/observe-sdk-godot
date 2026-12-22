@@ -172,6 +172,13 @@ func _run_all_async() -> void:
 
 
 func _test_attachment_rejections(allowed_root: String, outside_file: String) -> void:
+	var empty_path := ObserveEvent.create_message("empty path")
+	empty_path.add_attachment(ObserveAttachment.from_file("", "empty.bin"))
+	_assert_eq(
+		ObserveSDK.capture_event(empty_path).get_error_code(), ObserveSDK.ERROR_PATH_REJECTED,
+		"An empty file path cannot supply an in-memory attachment"
+	)
+
 	# Traversal path (`..`)
 	var traversal_ev := ObserveEvent.create_message("traversal test", ObserveSDK.LEVEL_ERROR)
 	traversal_ev.add_attachment(

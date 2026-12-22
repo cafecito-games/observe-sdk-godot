@@ -34,7 +34,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -72,24 +71,6 @@ ProcessorState &processor_state() noexcept {
 		return godot::String();
 	}
 	return godot::String::utf8(value.data(), static_cast<int64_t>(value.size()));
-}
-
-[[nodiscard]] bool has_raw_parent_traversal(std::string_view raw_path) noexcept {
-	std::size_t segment_start = 0U;
-	while (segment_start <= raw_path.size()) {
-		std::size_t sep = raw_path.find_first_of("/\\", segment_start);
-		const std::string_view segment = (sep == std::string_view::npos)
-											 ? raw_path.substr(segment_start)
-											 : raw_path.substr(segment_start, sep - segment_start);
-		if (segment == "..") {
-			return true;
-		}
-		if (sep == std::string_view::npos) {
-			break;
-		}
-		segment_start = sep + 1U;
-	}
-	return false;
 }
 
 [[nodiscard]] bool is_running_on_main_thread() noexcept {
@@ -162,27 +143,33 @@ void attach_recent_log(core::EventRecord &event, const core::ObserveConfig &conf
 		return;
 	}
 
-	if (has_raw_parent_traversal(raw_log_path)) {
-		api::ObserveRuntimeHub::instance().record_diagnostic(
-			core::SeverityLevel::Warning,
-			"Rejected recent log attachment: configured log path contains parent traversal.");
-		api::ObserveRuntimeHub::instance().record_drop(core::DiscardReason::InvalidRecord,
-													   core::TelemetryCategory::Attachment, 1U);
-		return;
+	auto globalize = [project_settings](std::string_view path) {
+		return godot_to_std_string(project_settings->globalize_path(std_to_godot_string(path)));
+	};
+	std::filesystem::path candidate;
+	core::RecentLogReadResult read_result;
+	read_result.status = core::resolve_attachment_path(raw_log_path, globalize, candidate);
+	if (read_result.status.ok()) {
+		std::vector<std::filesystem::path> roots;
+		auto approve = [&](std::string_view entry) {
+			std::filesystem::path root;
+			if (core::resolve_attachment_path(entry, globalize, root).ok()) {
+				roots.push_back(std::move(root));
+			}
+		};
+		if (auto *os = godot::OS::get_singleton()) {
+			approve(godot_to_std_string(os->get_user_data_dir()));
+		}
+		for (const auto &entry : config.allowed_attachment_roots) {
+			approve(entry);
+		}
+		const auto max_bytes =
+			std::min(config.max_attachment_bytes, core::kDefaultRecentLogMaxBytes);
+		read_result =
+			core::read_bounded_recent_log(candidate, roots, max_bytes, config.send_default_pii);
 	}
 
-	const std::string resolved_log_path =
-		godot_to_std_string(project_settings->globalize_path(raw_log_path_gd));
-	if (resolved_log_path.empty()) {
-		return;
-	}
-
-	const std::filesystem::path candidate_path(resolved_log_path);
-	std::error_code status_ec;
-	const std::filesystem::file_status entry_status =
-		std::filesystem::symlink_status(candidate_path, status_ec);
-	if (status_ec == std::errc::no_such_file_or_directory ||
-		(!status_ec && entry_status.type() == std::filesystem::file_type::not_found)) {
+	if (read_result.missing) {
 		if (config.debug) {
 			api::ObserveRuntimeHub::instance().record_diagnostic(
 				core::SeverityLevel::Debug,
@@ -190,33 +177,6 @@ void attach_recent_log(core::EventRecord &event, const core::ObserveConfig &conf
 		}
 		return;
 	}
-
-	std::vector<std::filesystem::path> approved_roots;
-	if (godot::OS *os = godot::OS::get_singleton(); os != nullptr) {
-		const std::string user_data_dir = godot_to_std_string(os->get_user_data_dir());
-		if (!user_data_dir.empty()) {
-			approved_roots.emplace_back(user_data_dir);
-		}
-	}
-	for (const std::string &configured_root : config.allowed_attachment_roots) {
-		if (configured_root.empty()) {
-			continue;
-		}
-		if (configured_root.starts_with("res://") || configured_root.starts_with("user://")) {
-			const std::string globalized = godot_to_std_string(
-				project_settings->globalize_path(std_to_godot_string(configured_root)));
-			if (!globalized.empty()) {
-				approved_roots.emplace_back(globalized);
-			}
-		} else {
-			approved_roots.emplace_back(configured_root);
-		}
-	}
-
-	const std::size_t max_log_bytes =
-		std::min<std::size_t>(config.max_attachment_bytes, core::kDefaultRecentLogMaxBytes);
-	core::RecentLogReadResult read_result = core::read_bounded_recent_log(
-		candidate_path, approved_roots, max_log_bytes, config.send_default_pii);
 	if (!read_result.ok()) {
 		api::ObserveRuntimeHub::instance().record_diagnostic(core::SeverityLevel::Warning,
 															 "Skipped recent log attachment: " +

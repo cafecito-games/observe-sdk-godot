@@ -80,6 +80,13 @@ Explicit options override allowlisted environment variables, then `observe/*`
 Project Settings, then defaults. Set release and environment to identify the build.
 Keep sensitive attachments and PII opt-in.
 
+For `ObserveAttachment.from_file`, approve the narrowest directory containing
+the files before initialization. For example, set
+`options.allowed_attachment_roots = PackedStringArray(["user://reports"])`
+for reports saved under `user://reports/`. With no roots configured, capture
+returns `ObserveSDK.ERROR_PATH_REJECTED`. In-memory attachments made with
+`ObserveAttachment.from_bytes` need no directory approval.
+
 For runtime overrides, set `observe/config/auto_init` to false in Project Settings.
 Initialize once on the main thread in an existing long-lived startup node. When
 starting from `_ready()`, defer the call so the SDK can add nodes after Godot
