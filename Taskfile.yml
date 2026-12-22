@@ -72,6 +72,11 @@ tasks:
     cmds:
       - ./scripts/test-windows-symbols.sh
 
+  integration:windows:
+    desc: Run the nine live suites from staged Windows CI artifacts using Git Bash
+    cmds:
+      - bash scripts/test-windows-integration.sh
+
   integration:windows:crash-recovery:
     desc: Run both staged Windows exports with offline and lost-response recovery on native Windows
     cmds:

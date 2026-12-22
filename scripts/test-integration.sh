@@ -222,6 +222,7 @@ manifest_path, host_os = sys.argv[1], sys.argv[2]
 preferred_keys = (
     ["macos.debug.arm64", "macos.release.arm64", "macos.debug", "macos.release"]
     if host_os == "Darwin"
+    else ["windows.debug.x86_64"] if sys.platform == "win32"
     else ["linux.debug.x86_64", "linux.release.x86_64", "linux.debug", "linux.release"]
 )
 in_libraries = False
@@ -307,7 +308,7 @@ run_demo_smoke_suite() {
     local godot_log="${tmp_dir}/godot_demo.log"
     local result_file="${tmp_dir}/demo_result.json"
 
-    mkdir -p "${data_dir}" "${stage_project}/addons" "${stage_project}/.godot"
+    mkdir -p "${data_dir}" "${stage_project}/addons"
 
     local ingest_port query_port
     ingest_port="$(pick_free_port)"
@@ -368,11 +369,24 @@ EOF
     cp "${DEMO_DIR}/main.tscn" "${stage_project}/main.tscn"
     cp "${DEMO_DIR}/main.gd" "${stage_project}/main.gd"
     cp -R "${ADDON_DIR}" "${stage_project}/addons/observe"
-    printf '%s\n' "res://addons/observe/observe.gdextension" > "${stage_project}/.godot/extension_list.cfg"
 
     local target_lib_path="${stage_project}/${manifest_lib_rel}"
     mkdir -p "$(dirname "${target_lib_path}")"
     cp "${resolved_binary}" "${target_lib_path}"
+    if [[ "${OS:-}" == Windows_NT ]]; then
+        # Add the same registration check used by the fresh-install fixture.
+        # Keep the actual demo plugin enabled, with no prebuilt Godot cache.
+        cp -R "${REPO_ROOT}/tests/fixtures/windows_noop/addons/observe_import_check" "${stage_project}/addons/"
+        sed -i 's|"res://addons/observe/plugin.cfg"|"res://addons/observe/plugin.cfg", "res://addons/observe_import_check/plugin.cfg"|' "${stage_project}/project.godot"
+        if ! "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_editor_import.py" "$WINDOWS_IMPORT_EDITOR" "$stage_project"; then
+            echo "error: demo imports failed" >&2
+            cleanup_demo_smoke
+            return 1
+        fi
+    else
+        mkdir -p "${stage_project}/.godot"
+        printf '%s\n' "res://addons/observe/observe.gdextension" > "${stage_project}/.godot/extension_list.cfg"
+    fi
 
     echo "[godot] running standalone demo/ headless smoke test via ${resolved_godot}"
     local godot_status=0
@@ -417,7 +431,7 @@ EOF
         return 1
     fi
 
-    if ! grep -q '^\[PASS\] Observe demo smoke scenario passed$' "${godot_log}"; then
+    if ! grep -Fxq -e '[PASS] Observe demo smoke scenario passed' -e '[PASS] Observe demo smoke scenario passed'$'\r' "${godot_log}"; then
         echo "error: demo headless smoke did not report [PASS]" >&2
         cleanup_demo_smoke
         return 1
@@ -655,11 +669,18 @@ run_suite 5 "${TOTAL_SUITES}" "godot-metrics" \
 run_suite 6 "${TOTAL_SUITES}" "godot-tracing" \
     "${SCRIPT_DIR}/test-godot-tracing.sh" ${GODOT_ARGS[@]+"${GODOT_ARGS[@]}"}
 
-run_suite 7 "${TOTAL_SUITES}" "crash-symbolication" \
-    "${SCRIPT_DIR}/test-crash-symbolication.sh"
+if [[ "${OS:-}" == Windows_NT ]]; then
+    run_suite 7 "${TOTAL_SUITES}" "crash-symbolication" \
+        bash "${SCRIPT_DIR}/test-windows-qualification.sh" inline
+    run_suite 8 "${TOTAL_SUITES}" "godot-crash-recovery" \
+        bash "${SCRIPT_DIR}/test-windows-qualification.sh" recovery
+else
+    run_suite 7 "${TOTAL_SUITES}" "crash-symbolication" \
+        "${SCRIPT_DIR}/test-crash-symbolication.sh"
 
-run_suite 8 "${TOTAL_SUITES}" "godot-crash-recovery" \
-    "${SCRIPT_DIR}/test-godot-crash-recovery.sh" ${GODOT_ARGS[@]+"${GODOT_ARGS[@]}"}
+    run_suite 8 "${TOTAL_SUITES}" "godot-crash-recovery" \
+        "${SCRIPT_DIR}/test-godot-crash-recovery.sh" ${GODOT_ARGS[@]+"${GODOT_ARGS[@]}"}
+fi
 
 run_suite 9 "${TOTAL_SUITES}" "demo-smoke" \
     run_demo_smoke_suite

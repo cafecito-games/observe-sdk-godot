@@ -385,11 +385,11 @@ def build_doctest_suites(base_env, link_libs, build_root, windows=None):
 
     # Optional wire fixture CLI when present.
     wire_cli_src = os.path.join(REPO_ROOT, "tests", "wire", "wire_fixture_cli.cpp")
-    if not windows and os.path.isfile(wire_cli_src):
+    if os.path.isfile(wire_cli_src):
         cli_node = File(wire_cli_src)
         cli_objs = make_variant_objs(test_env, [cli_node], obj_root)
         cli_exe = test_env.Program(
-            target=os.path.join(bin_dir, "observe_wire_fixture_cli"),
+            target=os.path.join(build_root, "tools" if windows else "bin", "observe_wire_fixture_cli"),
             source=cli_objs + link_libs,
         )
         built_tests.append(cli_exe)

@@ -189,9 +189,13 @@ func _test_attachment_rejections(allowed_root: String, outside_file: String) -> 
 	_assert_eq(traversal_res.get_error_code(), ObserveSDK.ERROR_PATH_REJECTED, "traversal yields ERROR_PATH_REJECTED")
 
 	# Symlink escape outside approved root
+	var escape_path := allowed_root.path_join("escape_symlink.txt")
+	if OS.get_name() == "Windows":
+		escape_path = escape_path.path_join("secret.txt")
+	_assert_true(FileAccess.file_exists(escape_path), "escape fixture must name a real file")
 	var symlink_ev := ObserveEvent.create_message("symlink escape test", ObserveSDK.LEVEL_ERROR)
 	symlink_ev.add_attachment(
-		ObserveAttachment.from_file(allowed_root.path_join("escape_symlink.txt"), "escape.txt")
+		ObserveAttachment.from_file(escape_path, "escape.txt")
 	)
 	var symlink_res: ObserveCaptureResult = ObserveSDK.capture_event(symlink_ev)
 	_assert_true(not symlink_res.is_accepted(), "symlink escape attachment rejected")

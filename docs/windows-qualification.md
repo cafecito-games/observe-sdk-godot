@@ -16,7 +16,24 @@ Crash Hooks job, including its paired debugger-suppression control, to pass.
 To reproduce the native steps on Windows Server 2025, extract the
 `windows-template-candidate` artifact into `build/engines` and the
 `windows-full-candidate` artifact into `build` in a checkout of the same commit.
-Use Git Bash, Python 3.9 or later and Task.
+Extract `windows-wire-fixture` into `build/windows-x86_64-tests/tools` and
+`windows-cafecito-editor` into `build/windows-editor`.
+Use Git Bash, native Python 3.9 or later on PATH as `python`, and Task.
+
+Run `task integration:windows` for the complete suite. This uses the same
+nine suite names and order as `task integration`. The wire fixture, API,
+logger, attachments, metrics, tracing and demo share assertions with Linux.
+The harness requires explicit failures for a missing DLL, a text manifest
+substituted for the DLL and a server that exits before becoming ready.
+The demo starts without a Godot cache on the pinned Cafecito editor. Its
+[control project](testing-strategy.md#windows-editor-imports) contains no addons.
+First and second imports must both
+succeed and register the SDK before the game starts. The other fixtures
+stage their own projects. Each suite uses temporary storage and loopback
+services. CI reports pass/fail and durations, excludes raw logs and fails
+unless all nine results are present and successful.
+
+To run just the two export and symbolication suites, use these targets.
 
 ```sh
 task integration:windows:symbolication
