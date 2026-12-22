@@ -217,6 +217,7 @@ jobs:
         run: |
           python3 tests/scripts/test_windows_cpp_tests.py
           python3 tests/scripts/test_windows_editor_import.py
+          python3 tests/scripts/test_windows_recovery_query.py
 
       - name: Install MinGW-w64 cross-compiler
         run: |

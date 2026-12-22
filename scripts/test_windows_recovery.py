@@ -79,7 +79,7 @@ def launch(project, endpoint, spool, mode, release, tracked=False):
     print(
         mode,
         result.returncode,
-        [l for l in output.splitlines() if l.startswith(b"QUALIFICATION_FINISHED")],
+        [line for line in output.splitlines() if line.startswith(b"QUALIFICATION_FINISHED")],
     )
 
     if mode == "crash":
@@ -100,6 +100,23 @@ def entry(spool, tracked):
         "Wrong frozen identity",
     )
     return record
+
+
+def verify_stored_event(project, event_id):
+    # Issue counters describe occurrences. After a lost response, even the
+    # fingerprint can change if symbols become available between attempts.
+    # Check every group in this fresh project, including any earlier fingerprint.
+    groups = project.read("issues")["issues"] or []
+    rows = []
+    for group in groups:
+        events = project.read("issues/" + group["group_id"])["events"] or []
+        print(
+            "group tally", group["event_count"], "stored rows", len(events),
+            "same identity", group["last_event_id"] == event_id,
+        )
+        require(group["last_event_id"] == event_id, "Unrelated event in recovery project")
+        rows.extend(event["event_id"] for event in events)
+    require(rows == [event_id], "Duplicate or missing stored event")
 
 
 def exercise(project, tracked):
@@ -178,17 +195,7 @@ def exercise(project, tracked):
         "Unexpected session counts",
     )
     print(release, event_id, len(original), digest, len(sessions))
-    (group,) = project.read("issues")["issues"]
-    events = project.read("issues/" + group["group_id"])["events"]
-    print(
-        "group tally",
-        group["event_count"],
-        "stored rows",
-        len(events),
-        "attachments",
-        len(event.get("attachments") or []),
-    )
-    require([e["event_id"] for e in events] == [event_id], "Duplicate or missing event")
+    verify_stored_event(project, event_id)
     _, _, verified = validate_payload(event, original, project.links)
     if tracked:
         for attempt in range(120):
