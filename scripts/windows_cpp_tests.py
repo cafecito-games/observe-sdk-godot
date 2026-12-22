@@ -17,17 +17,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 SUITES = (
+    "tests/core/test_auto_metrics.cpp",
     "tests/core/test_foundation.cpp",
     "tests/core/test_lifecycle_tracer.cpp",
     "tests/core/test_logger_throttle.cpp",
     "tests/core/test_records_scope.cpp",
     "tests/core/test_tracing_sessions.cpp",
     "tests/platform/test_apple_bridge.cpp",
+    "tests/platform/test_random.cpp",
     "tests/transport/test_batch_builder.cpp",
     "tests/transport/test_client_report_coordinator.cpp",
     "tests/transport/test_delivery_scheduler.cpp",
     "tests/transport/test_flush_tracker.cpp",
     "tests/transport/test_shutdown_policy.cpp",
+    "tests/windows/test_provider_failures.cpp",
     "tests/windows/test_thread_runtime.cpp",
     "tests/wire/test_wire_encoder.cpp",
 )
@@ -42,6 +45,7 @@ LIBRARY_SOURCES = (
     "src/core/observe_lifecycle.cpp",
     "src/core/observe_lifecycle_tracer_core.cpp",
     "src/core/observe_logger_throttle.cpp",
+    "src/core/observe_metrics_scheduler.cpp",
     "src/core/observe_sampler.cpp",
     "src/core/observe_scope.cpp",
     "src/core/observe_session_manager.cpp",

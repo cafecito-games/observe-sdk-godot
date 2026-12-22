@@ -14,6 +14,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <memory>
+#include <windows.h>
+#endif
+
 using namespace observe::core;
 
 TEST_CASE("Interval clamping enforces [1.0, 86400.0] bounds and handles non-finite inputs") {
@@ -367,6 +372,30 @@ TEST_CASE("OS resident memory query and /proc/self/statm parser behave accuratel
 	CHECK_FALSE(parse_proc_statm_resident_bytes("12345 100 0", 0U).has_value());
 	CHECK_FALSE(parse_proc_statm_resident_bytes("12345 18446744073709551615 0", 4096U).has_value());
 }
+
+#if defined(_WIN32)
+TEST_CASE("Windows working set grows after touching 64 MiB of newly committed memory") {
+	const auto before = query_process_resident_memory_bytes();
+	REQUIRE(before.has_value());
+	REQUIRE(*before > 0U);
+
+	constexpr std::size_t kBytes = 64U * 1024U * 1024U;
+	const auto release = [](void *address) { ::VirtualFree(address, 0, MEM_RELEASE); };
+	std::unique_ptr<void, decltype(release)> allocation(
+		::VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+	REQUIRE(allocation != nullptr);
+	SYSTEM_INFO system{};
+	::GetSystemInfo(&system);
+	auto *bytes = static_cast<volatile uint8_t *>(allocation.get());
+	for (std::size_t offset = 0; offset < kBytes; offset += system.dwPageSize) {
+		bytes[offset] = 1;
+	}
+
+	const auto after = query_process_resident_memory_bytes();
+	REQUIRE(after.has_value());
+	CHECK(*after > *before);
+}
+#endif
 
 TEST_CASE("Concurrent scheduler, reservoir, and OS RSS queries are thread-safe") {
 	std::vector<std::thread> workers;

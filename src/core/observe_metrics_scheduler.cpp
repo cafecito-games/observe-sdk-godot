@@ -12,6 +12,10 @@
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#elif defined(_WIN32)
+#include <windows.h>
+
+#include <psapi.h>
 #elif defined(__linux__) || defined(__ANDROID__)
 #include <fstream>
 #include <sstream>
@@ -459,6 +463,13 @@ std::optional<uint64_t> query_process_resident_memory_bytes() noexcept {
 		return std::nullopt;
 	}
 	return static_cast<uint64_t>(info.resident_size);
+#elif defined(_WIN32)
+	PROCESS_MEMORY_COUNTERS counters{};
+	if (!::K32GetProcessMemoryInfo(::GetCurrentProcess(), &counters, sizeof(counters)) ||
+		counters.WorkingSetSize == 0U) {
+		return std::nullopt;
+	}
+	return static_cast<uint64_t>(counters.WorkingSetSize);
 #elif defined(__linux__) || defined(__ANDROID__)
 	try {
 		const long page_size = ::sysconf(_SC_PAGESIZE);

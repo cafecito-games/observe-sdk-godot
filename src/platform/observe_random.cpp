@@ -5,10 +5,15 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #if defined(__APPLE__)
 #include <Security/SecRandom.h>
+#elif defined(_WIN32)
+#include <windows.h>
+
+#include <bcrypt.h>
 #elif defined(__linux__)
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -45,6 +50,14 @@ core::Status fill_secure_random_bytes(std::span<uint8_t> out) {
 
 #if defined(__APPLE__)
 	if (SecRandomCopyBytes(kSecRandomDefault, out.size(), out.data()) != errSecSuccess) {
+		return core::Status::failure(core::ErrorCode::Unavailable,
+									 "Operating system secure random generator failed");
+	}
+	return core::Status::success();
+#elif defined(_WIN32)
+	if (out.size() > std::numeric_limits<ULONG>::max() ||
+		!BCRYPT_SUCCESS(::BCryptGenRandom(nullptr, out.data(), static_cast<ULONG>(out.size()),
+										  BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
 		return core::Status::failure(core::ErrorCode::Unavailable,
 									 "Operating system secure random generator failed");
 	}
