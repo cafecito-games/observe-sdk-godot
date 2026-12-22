@@ -67,6 +67,11 @@ tasks:
       - ./scripts/run-python.sh tests/scripts/test_windows_templates.py
       - ./scripts/fetch-deps.sh godot-windows-candidate
 
+  test:windows:images:
+    desc: Build and compare MinGW PE fixtures on Linux or run the staged native probe on Windows
+    cmds:
+      - bash scripts/test-windows-images.sh
+
   test:sanitizers:
     desc: Build and run core C++ doctest unit tests under AddressSanitizer and ThreadSanitizer
     cmds:

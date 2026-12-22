@@ -3,6 +3,10 @@
 
 #include "platform/observe_debug_images.h"
 
+#if defined(_WIN32)
+#include "platform/observe_pe_images.h"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -188,6 +192,10 @@ std::optional<std::string> format_elf_build_id_to_debug_uuid(std::span<const uin
 		return std::nullopt;
 	}
 
+	return format_windows_guid(build_id.first<16>());
+}
+
+std::string format_windows_guid(std::span<const uint8_t, 16> build_id) {
 	std::array<uint8_t, 16> raw{};
 	// Field 1: 4-byte little-endian -> big-endian UUID bytes [0:4].
 	raw[0] = build_id[3];
@@ -355,6 +363,14 @@ std::vector<core::DebugImageRecord> enumerate_loaded_debug_images(std::size_t ma
 		.self_executable_path = read_self_executable_path(),
 	};
 	::dl_iterate_phdr(dl_iterate_callback, &context);
+#elif defined(_WIN32)
+	auto view = acquire_pe_images();
+	if (view) {
+		const auto count = std::min(effective_max, view->images.size());
+		images.assign(view->images.begin(), view->images.begin() + count);
+		if (!view.current())
+			images.clear();
+	}
 #endif
 
 	return images;

@@ -33,6 +33,40 @@ env:
   JAVA_VERSION: "17"
 
 jobs:
+  windows-image-fixtures:
+    name: Windows PE Images Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MinGW fixtures and check disk identities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+          ./scripts/test-windows-images.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-pe-images
+          path: build/windows-images/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  windows-images:
+    name: Windows PE Images
+    needs: windows-image-fixtures
+    runs-on: windows-2025
+    steps:
+      - name: Preserve shell script line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-pe-images
+          path: build/windows-images
+      - name: Inspect loaded mappings and retain an old snapshot through unload
+        shell: bash
+        run: bash scripts/test-windows-images.sh
+
   host-format-lint:
     name: Host Format & Lint
     runs-on: ubuntu-24.04
