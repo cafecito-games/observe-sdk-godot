@@ -679,7 +679,8 @@ jobs:
           name: windows-dll-debug-files
           path: build/windows-symbols
       - name: Verify Windows CLI against the Windows server
-        run: python scripts/test_windows_difs.py
+        run: |
+          OBSERVE_GIT_BASH="$(cygpath -am /usr/bin/bash.exe)" python scripts/test_windows_difs.py
 
   windows-template-candidate:
     name: Windows Export Template Qualification

@@ -36,7 +36,9 @@ def free_port():
 
 def main():
     windows = os.name == "nt"
-    prefix = ["bash"] if windows else []
+    # Python's CreateProcess can resolve "bash" to the Windows WSL launcher.
+    # Use the Git Bash executable selected by the calling workflow.
+    prefix = [os.environ["OBSERVE_GIT_BASH"]] if windows else []
     build = ROOT / "build/windows-symbols"
     ids = json.loads((build / "ids.json").read_text(encoding="utf-8"))
     ingest = free_port()
