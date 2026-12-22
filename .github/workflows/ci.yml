@@ -4,38 +4,50 @@ name: Windows test diagnosis
 on:
   workflow_dispatch:
 permissions:
-  actions: read
   contents: read
 jobs:
-  replay:
-    runs-on: windows-2025
-    timeout-minutes: 8
+  build:
+    runs-on: ubuntu-24.04
     steps:
-      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+          ./scripts/fetch-deps.sh doctest
+          sed -i '/FileResult failure(const char \*operation, DWORD error = ::GetLastError()) {/a\    fprintf(stderr, "failure %s %lu\\n",operation,error);' src/platform/observe_fs_windows.cpp
+          sed -i '/^inline FileResult rejected() {/a\    fprintf(stderr, "rejected\\n");' src/platform/observe_fs_native.h
+          sed -i '/^inline FileResult changed() {/a\    fprintf(stderr, "changed\\n");' src/platform/observe_fs_native.h
+          sed -i '/^TEST_CASE(.*) {/a\    setvbuf(stdout, nullptr,_IONBF,0); fprintf(stderr, "test: %d\\n",__LINE__);' tests/platform/test_fs.cpp
+          x86_64-w64-mingw32-g++ -std=c++20 -O0 -static -Isrc -isystem .cache/deps/src/doctest/doctest tests/platform/test_fs.cpp src/platform/observe_{fs,fs_windows,random}.cpp -o diagnostic.exe -lbcrypt -ladvapi32
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diagnostic
+          path: diagnostic.exe
+          retention-days: 1
+  replay:
+    runs-on: windows-2025
+    needs: build
+    timeout-minutes: 6
+    steps:
       - uses: actions/download-artifact@v4
         with:
-          name: observe-windows-core-tests
-          run-id: 50944203019
-          github-token: ${{ github.token }}
-          path: build/windows-x86_64-tests/bin
-      - name: Run exact binaries with individual deadlines
+          name: diagnostic
+      - name: Run Windows tests independently
         shell: bash
         run: |
           python -u - <<'PY'
-          import pathlib, subprocess
-          root = pathlib.Path("build/windows-x86_64-tests/bin")
-          failed = []
-          for path in sorted(root.glob("*.exe"),key=lambda p:p.name!="observe_test_fs.exe"):
-              print("Beginning",path,flush=True)
+          from pathlib import Path
+          import subprocess
+          exe=str(Path("diagnostic.exe").resolve())
+          failed=[]
+          for case in ["path conversions","one bounded","only the checked","durable writes","intervening target","discovery returns","concurrent readers","Unicode long","Windows rejects","Windows protects","Windows sharing","Windows pinned"]:
+              print("RUNNING",case,flush=True)
               try:
-                  cmd=[str(path)]
-                  if path.name=="observe_test_fs.exe": cmd += ["--success","--duration","--no-colors","--no-breaks"]
-                  result=subprocess.run(cmd,timeout=45)
-                  if result.returncode: failed.append((path.name,result.returncode))
+                  result=subprocess.run([exe, "--test-case="+case+"*", "--success","--duration","--no-colors","--no-breaks"],timeout=9)
+                  if result.returncode: failed.append((case,result.returncode))
               except subprocess.TimeoutExpired:
-                  failed.append((path.name,"timeout"))
+                  failed.append((case,"timeout"))
           if failed: raise SystemExit(str(failed))
           PY
