@@ -1,7 +1,6 @@
 # ADR 0012 — Windows x86_64 crash capture
 
-Accepted for the internal Windows candidate. [ADR 0011](0011-temporary-noop-windows-build.md)
-continues to govern shipping builds until the full runtime qualifies.
+Accepted for the Windows runtime under [ADR 0014](0014-windows-runtime.md).
 This decision applies [ADR 0006](0006-local-unwinding-crash-backends.md) to MinGW-w64.
 The [native spike](https://github.com/cafecito-games/observe-sdk-godot/issues/53#issuecomment-7930875228)
 used both the upstream editor and an export on Windows Server 2025.

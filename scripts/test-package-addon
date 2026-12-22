@@ -46,7 +46,7 @@ Options:
   --android-aar <path>         Path to observe-android-plugin-release.aar
   --godot <path>               Path to Godot binary for headless load check
   --gpm <path>                 Explicit path to gpm binary (>= 0.6.1)
-  --strip                      Strip staged ELF/Mach-O binaries (default)
+  --strip                      Strip staged ELF/Mach-O/PE binaries (default)
   --no-strip                   Skip stripping staged binaries
   --allow-synthetic-missing    Test-only: allow synthetic placeholders for
                                missing cross-platform binaries
@@ -471,7 +471,9 @@ for archive_name in component_archives:
         sys.exit(f"error: {archive_name} is {size} bytes, above gpm download limit {max_download}")
     with zipfile.ZipFile(archive_path, "r") as zf:
         entries = sorted(info.filename for info in zf.infolist() if not info.is_dir())
-        extracted += sum(info.file_size for info in zf.infolist() if not info.is_dir())
+        expanded_size = sum(info.file_size for info in zf.infolist() if not info.is_dir())
+        extracted += expanded_size
+        print(f"[ok] {archive_name} download {size} bytes, extracted {expanded_size} bytes")
     if not entries:
         sys.exit(f"error: archive is empty: {archive_name}")
     for rel_path in entries:
@@ -760,16 +762,19 @@ while (name_address := struct.unpack_from("<I", data, descriptor + 12)[0]) != 0:
 
 
 def unexpected_imports(names):
-    # The shared filesystem implementation uses ADVAPI32 for Windows ACL checks.
-    allowed = {"advapi32.dll", "bcrypt.dll", "kernel32.dll", "msvcrt.dll"}
+    # Only the OS libraries needed for private storage, randomness, HTTP and module enumeration.
+    allowed = {"advapi32.dll", "bcrypt.dll", "kernel32.dll", "msvcrt.dll", "psapi.dll", "winhttp.dll"}
     return {name for name in names if name not in allowed and not name.startswith("api-ms-win-crt-")}
 
 
 if unexpected := unexpected_imports(imports):
     sys.exit(f"error: {path} imports unexpected libraries: {sorted(unexpected)}")
 
-# The no-op build must still reject lookalikes, networking and dynamic toolchain runtimes.
-for forbidden in ("advapi32-extra.dll", "winhttp.dll", "libwinpthread-1.dll"):
+if "winhttp.dll" not in imports:
+    sys.exit(f"error: {path} is missing native HTTP")
+
+# Reject lookalikes, extra transports and dynamic toolchain runtimes.
+for forbidden in ("advapi32-extra.dll", "winhttp-extra.dll", "wininet.dll", "libwinpthread-1.dll"):
     if unexpected_imports(imports | {forbidden}) != {forbidden}:
         sys.exit(f"error: Windows import check accepted {forbidden}")
 PY
@@ -780,6 +785,10 @@ PY
     if [[ "${status}" -ne 0 ]]; then
         echo "error: invalid Windows DLL payload: ${dll_path}" >&2
         exit 1
+    fi
+    if [[ "${DO_STRIP}" -eq 1 ]]; then
+        "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_symbols.py" --verify \
+            "${dll_path}" "${SYM1_DIR}/windows/x86_64/$(basename "${dll_path}").debug"
     fi
     echo "[ok] inspected PE32+ x86_64 (observe_library_init exported): $(basename "${dll_path}")"
 }
@@ -991,6 +1000,7 @@ if not os.path.isfile(gdext_path):
 expected_prefix = f"res://addons/{install_name}/"
 section = ""
 libs = {}
+reloadable = []
 with open(gdext_path, "r", encoding="utf-8") as handle:
     for raw_line in handle:
         line = raw_line.strip()
@@ -1004,8 +1014,13 @@ with open(gdext_path, "r", encoding="utf-8") as handle:
             k, v = [p.strip() for p in line.split("=", 1)]
             if "res://" in v and expected_prefix not in v:
                 sys.exit(f"error: un-rerooted res:// path in {gdext_path}: {line}")
+            if section == "configuration" and k == "reloadable":
+                reloadable.append(v)
             if section == "libraries":
                 libs[k] = v
+
+if reloadable != ["false"]:
+    sys.exit(f"error: reassembled {gdext_path} must disable native hot reload")
 
 if len(libs) != expected_count:
     sys.exit(f"error: expected {expected_count} [libraries] entries in {gdext_path}, got {len(libs)}: {sorted(libs.keys())}")

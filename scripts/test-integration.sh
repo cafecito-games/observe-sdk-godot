@@ -376,7 +376,7 @@ EOF
     if [[ "${OS:-}" == Windows_NT ]]; then
         # Add the same registration check used by the fresh-install fixture.
         # Keep the actual demo plugin enabled, with no prebuilt Godot cache.
-        cp -R "${REPO_ROOT}/tests/fixtures/windows_noop/addons/observe_import_check" "${stage_project}/addons/"
+        cp -R "${REPO_ROOT}/tests/fixtures/windows_import/addons/observe_import_check" "${stage_project}/addons/"
         sed -i 's|"res://addons/observe/plugin.cfg"|"res://addons/observe/plugin.cfg", "res://addons/observe_import_check/plugin.cfg"|' "${stage_project}/project.godot"
         if ! "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_editor_import.py" "$WINDOWS_IMPORT_EDITOR" "$stage_project"; then
             echo "error: demo imports failed" >&2

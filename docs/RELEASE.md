@@ -1,8 +1,8 @@
-# Release Guide, Compatibility Policy, and `v0.1.0` Notes Draft
+# Release Guide, Compatibility Policy, and `v0.3.0` Notes Draft
 
 This document defines the Observe server compatibility contract, the release-candidate audit
 checklist, the mandatory physical device / emulator smoke procedures for Android and iOS, and the
-draft `v0.1.0` release notes.
+draft `v0.3.0` release notes.
 
 ## Cutting a GitHub release
 
@@ -10,7 +10,7 @@ Complete the release-candidate checklist below, including runtime sign-off, on t
 branch commit you intend to ship. Open **Actions → Release → Run workflow** on that branch.
 Choose **patch**, **minor**, or **major**. The workflow increments the highest stable
 `vX.Y.Z` Git tag and resets lower components to zero. With no stable tags the base is
-`v0.0.0`, so choose **minor** for `v0.1.0`. Pushing an explicit stable tag also runs Release.
+`v0.0.0`, so the first **minor** increment yields `v0.1.0`. Pushing an explicit stable tag also runs Release.
 
 The workflow runs the full CI matrix at the triggering commit and checks that the installed
 SDK reports the selected version. A manual run creates the annotated tag only after CI
@@ -30,20 +30,23 @@ errors. Supersede defective releases with a new version. Never move a tag or rep
 - **Minimum Observe server version:** `cafecito-games/observe` **`v0.11.1`**
   (commit `5a3a871ae42642f238ea63f1ed8945b573b9ecf3`).
 
+- Windows PE debug-file upload and symbolication require the Observe CLI and server
+  at `v0.18.1` or later.
+
 ### Forward and backward compatibility
 
-1. **Wire ingest stability:** SDK `0.1.x` encodes Observe's envelope ingest contract
+1. **Wire ingest stability:** SDK `0.3.x` encodes Observe's envelope ingest contract
    (`POST /api/{project_id}/envelope/`) across all eight item types (`event`, `log`,
    `trace_metric`, `attachment`, `feedback`, `transaction`, `session`, `client_report`) and emits
    pre-unwound `instruction_addr` frames plus 36-character lowercase UUID `debug_meta.images` for
    writer-stage symbolication ([ADR 0006](decisions/0006-local-unwinding-crash-backends.md)).
 2. **Forward server compatibility:** Any Observe server `>= v0.11.1` that preserves the envelope
-   ingest contract and `observe difs upload` endpoint remains compatible with `0.1.x` SDK
+   ingest contract and `observe difs upload` endpoint remains compatible with `0.3.x` SDK
    releases. Older Observe servers (`< v0.11.1`) are unsupported because they may lack unified
    writer-stage symbolication, feedback queries, or metric rollup support.
-3. **Engine ABI compatibility:** `v0.1.0` targets Cafecito Godot `v4.7.2-20261128.1`
+3. **Engine ABI compatibility:** `v0.3.0` targets Cafecito Godot `v4.7.2-20261221.1`
    (`extension_api.json` SHA-256
-   `0d82c205b7ef2abbbf09f8c92cce20e88b0d157836937929493e8acfd1fb51da`). Engine updates that change
+   `167b3300cfc80f7a1167f3b739bcaf3c35947296775360a5f20b9837a33250ce`). Engine updates that change
    GDExtension ABI require a new SDK release.
 4. **Immutable releases:** Published `vX.Y.Z` Git tags, `gpm-index.toml`, and component archives
    are never overwritten or re-uploaded. Any release defect is fixed by cutting a new patch/minor
@@ -51,7 +54,7 @@ errors. Supersede defective releases with a new version. Never move a tag or rep
 
 ## 2. Release-candidate audit checklist
 
-Every item below must pass on the exact release-candidate commit before tagging `v0.1.0`:
+Every item below must pass on the exact release-candidate commit before tagging `v0.3.0`:
 
 ### Source, dependencies, and boundaries
 
@@ -80,6 +83,10 @@ Every item below must pass on the exact release-candidate commit before tagging 
 
 ### Platform artifacts and `gpm` packaging
 
+- [ ] Both Windows x86_64 exports pass [native qualification](windows-qualification.md)
+      on Windows Server 2025. Verify all nine live suites, editor registration,
+      tracked and untracked recovery and exact SDK and engine symbol pairs.
+      The package job reuses the tested DLLs and records download and extracted sizes.
 - [ ] Linux `x86_64`: `./scripts/test-linux-platform.sh` passes (static `libunwind v1.8.3`, real
       `SIGSEGV` subprocess test, ELF64 `template_debug`/`template_release` `ldd` inspection,
       Cafecito Linux headless editor conformance).
@@ -236,15 +243,13 @@ Run this procedure on macOS with Xcode `26.4.1+` before cutting GA.
 
 ---
 
-## 5. `v0.1.0` Release Notes (Draft)
+## 5. `v0.3.0` Release Notes (Draft)
 
-> Draft release notes for the initial `v0.1.0` GA cut. Fill in final commit SHA and published asset
-> SHA-256 digests from the release job output before publishing.
+### Observe SDK for Godot `v0.3.0`
 
-### Observe SDK for Godot `v0.1.0`
-
-Initial GA release of the first-party Observe SDK for Cafecito Games Godot
-(`v4.7.2-20261128.1`).
+Windows x86_64 now supports delivery. Review telemetry consent and endpoint
+settings before upgrading. File attachments require explicit approved roots on
+all targets. In-memory attachments are unchanged. See [ADR 0013](decisions/0013-file-attachment-roots.md).
 
 #### Highlights
 
@@ -270,7 +275,7 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
   exceptions, dual-mode ANR, and `ApplicationExitInfo`), paired with a once-only next-launch
   recovery ledger and `scripts/extract-debug-symbols.sh` + `scripts/upload-difs.sh`.
 - **Sliced `gpm >= 0.6.1` component distribution:** Independent checksum-pinned `core`,
-  `linux.x86_64`, `windows.x86_64` (no-op), `macos.arm64`, `android.arm64`, `android.x86_64`,
+  `linux.x86_64`, `windows.x86_64`, `macos.arm64`, `android.arm64`, `android.x86_64`,
   `ios.arm64`, and shared Android AAR archives with byte-identical reproducible builds.
 
 #### Compatibility and baseline
@@ -278,10 +283,10 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
 | Item | Requirement |
 | --- | --- |
 | Pinned parity baseline | `getsentry/sentry-godot@2.6.0` (`dc25bf634b50dd52334bef3b5c761e6529aa0934`) |
-| Cafecito Godot | `v4.7.2-20261128.1` (`module_mono_enabled=no`, GDScript/GDExtension v1 parity) |
+| Cafecito Godot | `v4.7.2-20261221.1` (`module_mono_enabled=no`, GDScript/GDExtension v1 parity) |
 | Minimum Observe server | `cafecito-games/observe` `v0.11.1` |
 | Minimum `gpm` | `>= 0.6.1` |
-| Supported targets | Linux `x86_64`, macOS `arm64` (`minos 14.0`), Android `arm64-v8a` & `x86_64` (`minSdk 24`, `compileSdk 36`), iOS `arm64` device & simulator (`minos 17.0`) |
+| Supported targets | Linux `x86_64`, Windows `x86_64`, macOS `arm64` (`minos 14.0`), Android `arm64-v8a` & `x86_64` (`minSdk 24`, `compileSdk 36`), iOS `arm64` device & simulator (`minos 17.0`) |
 
 #### Intentional differences from `sentry-godot 2.6.0`
 
@@ -296,12 +301,13 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
   `trace_propagation_targets`; does not emit Sentry-specific trace/baggage headers.
 - **Local unwinding crash backends ([ADR 0006](decisions/0006-local-unwinding-crash-backends.md)):**
   All platforms unwind locally and upload split `.dSYM`/`.debug` symbols via `observe difs upload`
-  for Observe `v0.11.1+` writer-stage symbolication.
+  for writer-stage symbolication. Use Observe `v0.18.1+` for Windows PE files.
 - **Narrow native HTTP adapters ([ADR 0005](decisions/0005-native-http-transport-adapter.md)):**
-  `NSURLSession` (Apple), `HttpsURLConnection` (Android), and system `libcurl.so.4` (Linux) with
+  WinHTTP (Windows), `NSURLSession` (Apple), `HttpsURLConnection` (Android), and system `libcurl.so.4` (Linux) with
   redirects disabled and a 64 KiB error-response cap.
-- **Temporary no-op Windows build ([ADR 0011](decisions/0011-temporary-noop-windows-build.md)):**
-  Windows `x86_64` registers the API and reports success but sends no telemetry.
+- **Windows recovery ([ADR 0014](decisions/0014-windows-runtime.md)).** Verified
+  exceptions use the shared recovery ledger. Preserve the matching `.dll.debug` and
+  `.exe.debug` files outside the game. Termination can bypass in-process capture.
 - **Excluded targets:** Web, Intel macOS, 32-bit targets, Linux `arm64`, and consoles.
 
 #### Installation (`addons.toml`)
@@ -310,12 +316,12 @@ Initial GA release of the first-party Observe SDK for Cafecito Games Godot
 [addons.observe]
 source = "github"
 repo = "cafecito-games/observe-sdk-godot"
-version = "0.1.0"
-platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
+version = "0.3.0"
+platforms = ["linux.x86_64", "windows.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
 ```
 
 #### Upgrade and immutability policy
 
-Release tags and component archives are immutable. Future `0.1.x` patches preserve public GDScript
+Release tags and component archives are immutable. Future `0.3.x` patches preserve public GDScript
 API and Observe `v0.11.1+` wire compatibility. See [`docs/migration-from-sentry-godot.md`](migration-from-sentry-godot.md)
 for step-by-step migration from `sentry-godot 2.6.0`.

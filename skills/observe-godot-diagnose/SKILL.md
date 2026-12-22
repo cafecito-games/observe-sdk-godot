@@ -9,12 +9,40 @@ Follow one record from initialization to server acknowledgement. Prefer existing
 evidence. Use an authorized test destination for new probes. Consult the installed
 `addons/observe/doc_classes/` for the exact signal and error definitions.
 
-## Rule out the Windows no-op build
+## Windows delivery
 
-If `ObserveSDK.get_platform_capabilities()["os_name"]` is `"windows"`, missing
-telemetry is expected. That temporary build discards everything while reporting
-success, so its acknowledgements and delivery stats prove nothing. Reproduce on
-another supported target.
+Check the installed plugin version. Use SDK 0.3.0 or later for Windows delivery.
+Confirm the export contains `bin/windows/x86_64` under the installed addon.
+After initialization in the exported game, inspect
+`ObserveSDK.get_platform_capabilities()`. Expect `os_name` equal to `windows`
+and `native_http` true. Capture requires an enabled native crash option,
+a writable private spool and no attached debugger. The editor suppresses it
+by default. Check startup diagnostics and restart the game after updating a DLL.
+Forced termination, abort and fast-fail can leave no record. Stack exhaustion
+can yield only a fault address.
+
+## Windows debug symbols
+
+Use Observe CLI and server 0.18.1 or later. Get the exact SDK release symbols
+archive and the Cafecito template's native symbols for the shipped variant.
+For a custom final link, use that link's companion. In a private build directory
+place the unchanged DLL beside its `.dll.debug` file and the template EXE beside
+its `.exe.debug` file. Keep the original filenames and preserve each pair.
+Keep symbols and credentials out of the game.
+
+For example, with both pairs in `./windows-symbols`, supply the project upload
+token via `OBSERVE_DIF_UPLOAD_TOKEN` in CI. Set the ingest URL, project slug
+and release to the game's values.
+
+```sh
+observe difs upload --url "$OBSERVE_INGEST_URL" --project "$OBSERVE_PROJECT" \
+  --release "$GAME_RELEASE" --json ./windows-symbols
+```
+
+Require a successful upload for each pair and match each returned debug ID
+against the PE images in the event. If one differs, locate the corresponding
+original build. Never combine debug and release companions. Check the next
+recovered event for SDK and engine names, file paths and nonzero line numbers.
 
 ## Locate the first failing stage
 

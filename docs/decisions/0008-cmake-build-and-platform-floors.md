@@ -1,6 +1,6 @@
 # ADR 0008: CMake Build System, Platform Floors, SwiftGodot Embedding, and `gpm >= 0.6.1`
 
-- Status: accepted
+- Status: accepted, amended for Windows by [ADR 0014](0014-windows-runtime.md)
 - Date: 2026-12-11
 
 ## Context

@@ -18,16 +18,22 @@ chosen published version and actual export targets. Verify that release has a
 [addons.observe]
 source = "github"
 repo = "cafecito-games/observe-sdk-godot"
-version = "0.1.0"
-platforms = ["android.arm64"]
+version = "0.3.0"
+platforms = ["android.arm64", "windows.x86_64"]
 ```
 
-- Supported targets are `linux.x86_64`, `macos.arm64`, `android.arm64`,
-  `android.x86_64`, and `ios.arm64` (device and simulator). Flag unsupported exports.
-- `windows.x86_64` is a temporary no-op: calls succeed and `delivery_succeeded` fires,
-  but nothing is sent and crashes are not captured. Add it so a game loads on Windows
-  without platform guards, tell the user Windows has no telemetry, and verify
-  delivery on another target.
+- Supported export targets are `linux.x86_64`, `windows.x86_64`, `macos.arm64`,
+  `android.arm64`, `android.x86_64` and `ios.arm64` (device and simulator).
+- For Windows, install SDK 0.3.0 or later on a supported Linux or macOS gpm
+  host. Review consent and endpoint settings before upgrading. Enabled games
+  now send telemetry on Windows. Use Cafecito Godot `v4.7.2-20261221.1`
+  x86_64 export templates. Keep the matching debug and release symbols for
+  the engine and SDK outside game assets. Use Observe server and CLI 0.18.1
+  or later for PE symbols.
+- Test a Windows export outside the editor. After initialization check
+  `ObserveSDK.get_platform_capabilities()` for `native_http` and, when enabled
+  without a debugger, `native_crash_capture`. Verify a test event by its
+  returned ID in Observe. Report any missing capability or delivery error.
 - For fresh Windows headless imports, use an editor with the GDExtension shutdown
   fix, such as Cafecito Godot built from `a410bfc7d2b37d06cbe02c2a4b2bfa5fa6accde7`.
   Upstream `4.7.2-stable` can exit unsuccessfully after the scan. Treat that exit as a

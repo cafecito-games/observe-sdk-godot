@@ -62,10 +62,10 @@ tasks:
         fi
 
   test:windows:templates:
-    desc: Verify the Windows candidate templates, debug companions and Relink Kits
+    desc: Verify the Windows export templates, debug companions and Relink Kits
     cmds:
       - ./scripts/run-python.sh tests/scripts/test_windows_templates.py
-      - ./scripts/fetch-deps.sh godot-windows-candidate
+      - ./scripts/fetch-deps.sh godot-windows-templates
 
   test:windows:symbols:
     desc: Qualify both MinGW DLLs, verify split debug links and stage separate payloads

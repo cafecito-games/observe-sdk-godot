@@ -24,7 +24,7 @@ concurrency:
 
 env:
   OBSERVE_RELEASE_VERSION: ${{ inputs.release_version }}
-  GODOT_VERSION: v4.7.2-20261128.1
+  GODOT_VERSION: v4.7.2-20261221.1
   OBSERVE_VERSION: v0.18.1
   GPM_VERSION: 0.6.1
   ANDROID_COMPILE_SDK: "36"
@@ -676,7 +676,7 @@ jobs:
         run: |
           key="$({ x86_64-w64-mingw32-g++ --version; x86_64-w64-mingw32-ld --version; scons --version; } | sha256sum | cut -d' ' -f1)"
           echo "key=${key}" >> "${GITHUB_OUTPUT}"
-      - name: Cache symbol candidate objects
+      - name: Cache Windows SDK objects
         uses: actions/cache@v4
         with:
           path: .cache/scons/windows-symbols
@@ -689,6 +689,24 @@ jobs:
         run: ./scripts/test-windows-symbols.sh
       - name: Verify pinned PE uploads against an isolated project
         run: ./scripts/run-python.sh scripts/test_windows_difs.py
+      - name: Build the controlled inline fixture
+        run: ./scripts/run-python.sh scripts/test_windows_inline.py --stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-inline
+          path: build/windows-inline
+          if-no-files-found: error
+          retention-days: 1
+      - name: Build isolated spool path fixture
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/windows-symbols
+        run: scons platform=windows arch=x86_64 target=template_debug -j"$(nproc)" spool_probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot-spool-path-probe
+          path: build/windows-x86_64-template_debug/probe/libspool_probe.dll
+          if-no-files-found: error
+          retention-days: 1
       - name: Stage runtime DLLs
         uses: actions/upload-artifact@v4
         with:
@@ -710,9 +728,7 @@ jobs:
     name: Windows Symbol Runtime and Native Upload
     runs-on: windows-2025
     timeout-minutes: 15
-    needs:
-      - windows-sdk-symbols
-      - windows-cafecito-editor
+    needs: [windows-sdk-symbols, windows-cafecito-editor]
     defaults:
       run:
         shell: bash
@@ -731,12 +747,26 @@ jobs:
           path: build/windows-editor
       - name: Load each stripped DLL in Godot without its debug companion
         run: |
-          ./scripts/fetch-deps.sh godot-windows-editor
-          upstream=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
-          for variant in template_debug template_release; do
-            ./scripts/test-windows-noop.sh build/windows-editor/godot.windows.editor.x86_64.exe "${upstream}" \
-              "build/windows-symbols/${variant}/runtime/libobserve.windows.${variant}.x86_64.dll"
-          done
+          ./scripts/fetch-deps.sh godot-windows-editor observe-server-windows-amd64
+          python scripts/test_windows_import.py
+      - name: Download test-only spool path probe
+        uses: actions/download-artifact@v4
+        with:
+          name: godot-spool-path-probe
+          path: build/spool-path-probe
+
+      - name: Verify Unicode spool directories in Godot
+        run: |
+          ./scripts/test-godot-spool-paths.sh \
+            .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe \
+            build/spool-path-probe/libspool_probe.dll
+
+      - name: Compare registered API with checked-in docs
+        run: |
+          ./scripts/check-docs-drift.sh \
+            --godot .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe \
+            --binary build/windows-symbols/template_debug/runtime/libobserve.windows.template_debug.x86_64.dll
+
       - uses: actions/download-artifact@v4
         with:
           name: windows-dll-debug-files
@@ -745,9 +775,8 @@ jobs:
         run: |
           OBSERVE_GIT_BASH="$(cygpath -am /usr/bin/bash.exe)" python scripts/test_windows_difs.py
 
-  windows-template-candidate:
+  windows-templates:
     name: Windows Export Template Qualification
-    if: ${{ !inputs.release_version }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -759,19 +788,18 @@ jobs:
       - name: Exercise template verification and rejection cases
         run: ./scripts/run-python.sh tests/scripts/test_windows_templates.py
 
-      # Native Windows qualification needs both exact links. This artifact
-      # must stay outside the observe-windows-native-* release payload.
+      # Keep the engine pairs separate from the SDK slice.
       - name: Verify both published template pairs and Relink Kits
         id: templates
         run: |
           cache="$(mktemp -d)"
-          ./scripts/fetch-deps.sh --cache-dir "$cache" godot-windows-candidate
-          echo "root=$cache/src/godot-windows-candidate" >> "$GITHUB_OUTPUT"
+          ./scripts/fetch-deps.sh --cache-dir "$cache" godot-windows-templates
+          echo "root=$cache/src/godot-windows-templates" >> "$GITHUB_OUTPUT"
 
       - name: Stage verified runtime and companion pairs for qualification
         uses: actions/upload-artifact@v4
         with:
-          name: windows-template-candidate
+          name: windows-templates
           path: ${{ steps.templates.outputs.root }}/*/template_*/*.exe*
           if-no-files-found: error
           retention-days: 1
@@ -797,7 +825,7 @@ jobs:
   windows-hooks:
     name: Windows Crash Hooks
     runs-on: windows-2025
-    needs: windows-template-candidate
+    needs: windows-templates
     timeout-minutes: 15
     defaults:
       run:
@@ -808,7 +836,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: windows-template-candidate
+          name: windows-templates
           path: build/engines
       - uses: actions/download-artifact@v4
         with:
@@ -817,50 +845,10 @@ jobs:
       - name: Compare paired native fault dispositions and validate crash evidence
         run: ./scripts/test-windows-hooks.sh
 
-  windows-full-build:
-    name: Windows Full Candidate Build
-    if: ${{ !inputs.release_version }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install MinGW tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends scons g++-mingw-w64-x86-64-posix
-      - name: Fingerprint the Windows symbol toolchain
-        id: tools
-        run: |
-          key="$({ x86_64-w64-mingw32-g++ --version; x86_64-w64-mingw32-ld --version; scons --version; } | sha256sum | cut -d' ' -f1)"
-          echo "key=${key}" >> "${GITHUB_OUTPUT}"
-      - name: Cache full candidate objects
-        uses: actions/cache@v4
-        with:
-          path: .cache/scons/windows-full-candidate
-          key: windows-full-candidate-${{ steps.tools.outputs.key }}-${{ hashFiles('SConstruct', 'scripts/deps-manifest.json', 'src/**') }}
-          restore-keys: |
-            windows-full-candidate-${{ steps.tools.outputs.key }}-
-      - name: Build isolated Windows exports and verify their companions
-        env:
-          OBSERVE_SCONS_CACHE: .cache/scons/windows-full-candidate
-        run: ./scripts/stage-windows-candidate.sh
-      - name: Build the controlled inline fixture
-        run: ./scripts/run-python.sh scripts/test_windows_inline.py --stage
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-full-candidate
-          path: |
-            build/windows-proof
-            build/windows-inline
-          retention-days: 1
-          if-no-files-found: error
-
   windows-live-export:
     name: Windows Live Integration
     runs-on: windows-2025
-    needs: [windows-full-build, windows-template-candidate, windows-hooks, windows-core-build, windows-cafecito-editor]
+    needs: [windows-sdk-symbols, windows-templates, windows-hooks, windows-core-build, windows-cafecito-editor]
     timeout-minutes: 30
     defaults:
       run:
@@ -872,12 +860,20 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: windows-template-candidate
+          name: windows-templates
           path: build/engines
       - uses: actions/download-artifact@v4
         with:
-          name: windows-full-candidate
-          path: build
+          name: windows-inline
+          path: build/windows-inline
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-symbol-runtimes
+          path: build/windows-symbols
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dll-debug-files
+          path: build/windows-symbols
       - uses: actions/download-artifact@v4
         with:
           name: windows-wire-fixture
@@ -888,148 +884,6 @@ jobs:
           path: build/windows-editor
       - name: Qualify all nine suites with native Godot, Observe and the matching exports
         run: bash scripts/test-windows-integration.sh
-
-  windows-noop-build:
-    name: Windows No-Op Build (${{ matrix.build_variant }})
-    runs-on: ubuntu-24.04
-    needs:
-      - extension-api
-    strategy:
-      fail-fast: false
-      matrix:
-        build_variant: [template_debug, template_release]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install MinGW-w64 cross-compiler
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            g++-mingw-w64-x86-64-posix \
-            scons
-
-      - name: Fetch pinned godot-cpp
-        run: ./scripts/fetch-deps.sh godot-cpp
-
-      - name: Download verified Godot extension API
-        uses: actions/download-artifact@v4
-        with:
-          name: observe-extension-api
-          path: .cache/deps/src/godot-api
-
-      - name: Fingerprint MinGW-w64 toolchain
-        id: windows-toolchain
-        run: |
-          toolchain_cache_key="$({
-            x86_64-w64-mingw32-g++ --version
-            x86_64-w64-mingw32-ld --version
-            scons --version
-          } | sha256sum | awk '{print $1}')"
-          test -n "${toolchain_cache_key}"
-          echo "cache-key=${toolchain_cache_key}" >> "${GITHUB_OUTPUT}"
-
-      - name: Cache Windows compiler outputs
-        uses: actions/cache@v4
-        with:
-          path: .cache/scons/windows/${{ matrix.build_variant }}
-          key: windows-scons-${{ steps.windows-toolchain.outputs.cache-key }}-${{ matrix.build_variant }}-${{ hashFiles('SConstruct', 'scripts/deps-manifest.json', 'src/**') }}
-          restore-keys: |
-            windows-scons-${{ steps.windows-toolchain.outputs.cache-key }}-${{ matrix.build_variant }}-
-
-      - name: Build windows-x86_64 ${{ matrix.build_variant }}
-        env:
-          OBSERVE_SCONS_CACHE: .cache/scons/windows/${{ matrix.build_variant }}
-        run: scons platform=windows arch=x86_64 target="${{ matrix.build_variant }}" -j"$(nproc)"
-
-      - name: Build isolated Godot spool path probe
-        if: matrix.build_variant == 'template_debug'
-        env:
-          OBSERVE_SCONS_CACHE: .cache/scons/windows/template_debug
-        run: scons platform=windows arch=x86_64 target=template_debug -j"$(nproc)" spool_probe
-
-      - name: Upload test-only spool path probe
-        if: matrix.build_variant == 'template_debug'
-        uses: actions/upload-artifact@v4
-        with:
-          name: godot-spool-path-probe
-          path: build/windows-x86_64-template_debug/probe/libspool_probe.dll
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Stage windows-x86_64 ${{ matrix.build_variant }} artifact
-        run: |
-          source_dir="build/windows-x86_64-${{ matrix.build_variant }}/bin"
-          mkdir -p "windows-native-payload/${source_dir}"
-          cp "${source_dir}"/*.dll "windows-native-payload/${source_dir}/"
-
-      - name: Upload windows-x86_64 ${{ matrix.build_variant }} artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: observe-windows-native-${{ matrix.build_variant }}
-          path: windows-native-payload
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 1
-
-  windows-noop-headless:
-    name: Windows No-Op Headless
-    runs-on: windows-2025
-    needs:
-      - windows-noop-build
-      - windows-cafecito-editor
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Keep repository line endings
-        run: git config --global core.autocrlf false
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download Windows build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: observe-windows-native-*
-          path: .
-          merge-multiple: true
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-cafecito-editor
-          path: build/windows-editor
-
-      - name: Fetch pinned upstream Windows Godot editor
-        id: godot
-        run: ./scripts/fetch-deps.sh godot-windows-editor
-
-      - name: Verify fresh imports and no-op behavior
-        run: |
-          upstream=.cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe
-          for variant in template_debug template_release; do
-            ./scripts/test-windows-noop.sh build/windows-editor/godot.windows.editor.x86_64.exe "${upstream}" \
-              "build/windows-x86_64-${variant}/bin/libobserve.windows.${variant}.x86_64.dll"
-          done
-
-      - name: Download test-only spool path probe
-        uses: actions/download-artifact@v4
-        with:
-          name: godot-spool-path-probe
-          path: build/spool-path-probe
-
-      - name: Verify Unicode spool directories in Godot
-        run: |
-          ./scripts/test-godot-spool-paths.sh \
-            .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe \
-            build/spool-path-probe/libspool_probe.dll
-
-      - name: Compare registered API with checked-in docs
-        if: ${{ !cancelled() && steps.godot.outcome == 'success' }}
-        run: |
-          ./scripts/check-docs-drift.sh \
-            --godot .cache/deps/src/godot-windows-editor/Godot_v4.7.2-stable_win64_console.exe \
-            --binary build/windows-x86_64-template_debug/bin/libobserve.windows.template_debug.x86_64.dll
 
   observe-black-box:
     name: Observe Black-Box Integration
@@ -1639,7 +1493,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - linux-build-headless
-      - windows-noop-headless
+      - windows-live-export
       - windows-symbol-smoke
       - windows-core-tests
       - windows-images
@@ -1656,12 +1510,28 @@ jobs:
           name: observe-linux-build
           path: .
 
-      - name: Download Windows build artifacts
+      - name: Download the DLLs exercised by native integration
         uses: actions/download-artifact@v4
         with:
-          pattern: observe-windows-native-*
-          path: .
-          merge-multiple: true
+          name: windows-symbol-runtimes
+          path: build/windows-symbols
+
+      - name: Download their exact detached symbols
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-dll-debug-files
+          path: build/windows-symbols
+
+      - name: Stage each tested pair without relinking or stripping again
+        run: |
+          for variant in template_debug template_release; do
+            source="build/windows-symbols/${variant}"
+            target="build/windows-x86_64-${variant}"
+            name="libobserve.windows.${variant}.x86_64.dll"
+            mkdir -p "$target/bin" "$target/symbols"
+            cp "$source/runtime/$name" "$target/bin/"
+            cp "$source/symbols/$name.debug" "$target/symbols/"
+          done
 
       - name: Download Android build artifacts
         uses: actions/download-artifact@v4
@@ -1680,6 +1550,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             llvm \
+            binutils-mingw-w64-x86-64 \
             unzip
 
       - name: Fingerprint packaging dependency pins

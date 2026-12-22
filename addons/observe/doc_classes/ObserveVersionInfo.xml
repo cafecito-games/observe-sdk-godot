@@ -33,7 +33,7 @@
 		<method name="get_crash_backend" qualifiers="const">
 			<return type="String" />
 			<description>
-				Returns the identifier of the active native crash capture backend for the current runtime generation (such as [code]"posix_libunwind"[/code] or [code]"posix_fp"[/code] on Linux, [code]"kscrash"[/code] on Apple, or [code]"android_posix"[/code] on Android), or [code]"none"[/code] whenever crash capture is disabled, suppressed, unavailable, failed, or stopped. Always consistent with the [code]native_crash_capture[/code] key returned by [method ObserveSDK.get_platform_capabilities].
+				Returns the identifier of the active native crash capture backend for the current runtime generation (such as [code]"posix_libunwind"[/code] or [code]"posix_fp"[/code] on Linux, [code]"windows_seh"[/code] on Windows, [code]"kscrash"[/code] on Apple, or [code]"android_posix"[/code] on Android), or [code]"none"[/code] whenever crash capture is disabled, suppressed, unavailable, failed, or stopped. Always consistent with the [code]native_crash_capture[/code] key returned by [method ObserveSDK.get_platform_capabilities].
 			</description>
 		</method>
 		<method name="get_platform_bridge" qualifiers="const">

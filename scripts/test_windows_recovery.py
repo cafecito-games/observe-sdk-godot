@@ -310,7 +310,7 @@ def native():
             libs = Path("addons/observe/bin/windows/x86_64")
             (source / libs).mkdir(parents=True)
             (export / libs).mkdir(parents=True)
-            bin_root = ROOT / "build/windows-proof"
+            bin_root = ROOT / "build/windows-symbols"
             for path in bin_root.glob("*/runtime/*.dll"):
                 shutil.copyfile(path, source / libs / path.name)
             (dll,) = (bin_root / variant / "runtime").glob("*.dll")

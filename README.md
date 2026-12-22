@@ -30,7 +30,7 @@ tradeoff.
 
 > [!NOTE]
 > **Scope ([ADR 0004](docs/decisions/0004-gdscript-gdextension-v1-scope.md)):** v1 targets
-> **GDScript and GDExtension parity**. Cafecito Godot `v4.7.2-20261128.1` is built with
+> **GDScript and GDExtension parity**. Cafecito Godot `v4.7.2-20261221.1` is built with
 > `module_mono_enabled=no`, so there are no typed C# bindings and no managed `.NET` exception
 > capture.
 
@@ -68,10 +68,9 @@ func _exit_tree() -> void:
 ```
 
 That is enough for native crash capture, session tracking, and structured logs. Everything
-below is opt-in depth. (Runtime native crash capture and next-launch recovery are wired into
-`ObserveSDK` across Linux, macOS, Android, and iOS; live GDExtension subprocess crash/relaunch
-verification currently runs on Linux `x86_64`, while macOS/iOS/Android runtime device smoke
-remains an explicit release-candidate gate in [docs/parity-matrix.md](docs/parity-matrix.md).)
+below is opt-in depth. CI verifies live next-launch recovery on Linux and Windows
+`x86_64`. Apple and Android device sign-off follows the
+[release checklist](docs/RELEASE.md).
 
 <details>
 <summary><strong>A fuller tour: spans, metrics, scopes, events, and attachments</strong></summary>
@@ -144,8 +143,8 @@ AAR automatically.
 [addons.observe]
 source = "github"
 repo = "cafecito-games/observe-sdk-godot"
-version = "0.1.0"
-platforms = ["linux.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
+version = "0.3.0"
+platforms = ["linux.x86_64", "windows.x86_64", "macos.arm64", "android.arm64", "ios.arm64"]
 ```
 
 ```bash
@@ -159,7 +158,7 @@ afterward. The native extension does not support hot reload.
 | --- | --- |
 | `core` *(always installed)* | Partitioned `observe.gdextension`, `plugin.cfg`, editor plugin, `ObserveFeedbackForm`, generated XML docs, third-party notices |
 | `linux.x86_64` | Linux native library |
-| `windows.x86_64` | Temporary no-op library; sends no telemetry |
+| `windows.x86_64` | Windows debug and release DLLs with WinHTTP and next-launch crash recovery |
 | `macos.arm64` | macOS native library and Swift bridge |
 | `android.arm64` / `android.x86_64` | Android native libraries *(both pull the shared, non-selectable AAR)* |
 | `ios.arm64` | Combined arm64 device + simulator XCFramework |
@@ -212,9 +211,9 @@ npx skills add cafecito-games/observe-sdk-godot
 
 | Skill | Example request |
 | --- | --- |
-| [observe-godot-setup](skills/observe-godot-setup/SKILL.md) | Configure Observe for Android and shut it down cleanly on quit. |
+| [observe-godot-setup](skills/observe-godot-setup/SKILL.md) | Set up Windows and Android exports and verify the SDK loads. |
 | [observe-godot-instrument](skills/observe-godot-instrument/SKILL.md) | Trace level loading and capture save failures with scoped context. |
-| [observe-godot-diagnose](skills/observe-godot-diagnose/SKILL.md) | Find out why my accepted events aren't visible in Observe. |
+| [observe-godot-diagnose](skills/observe-godot-diagnose/SKILL.md) | Check delivery and upload matching symbols for a Windows release. |
 
 To preview the skills from a local SDK checkout, run `npx skills add . --list` at its root.
 
@@ -251,7 +250,8 @@ main-thread signals, and live `ObserveDeliveryStats`.
 Async-signal-safe local stack unwinding on Linux x86_64 (`libunwind 1.8.3`), Apple macOS/iOS
 (`KSCrash 2.6.1` + Watchdog + MetricKit), and Android (POSIX + NDK LLVM `libunwind`, JVM
 uncaught exceptions, dual-mode ANR, `ApplicationExitInfo`) — paired with a once-only next-launch
-recovery ledger and `observe difs upload` symbolication.
+recovery ledger and `observe difs upload` symbolication. Windows x86_64 uses the same
+ledger with native exception capture and PE debug images.
 
 ## Supported platforms
 
@@ -261,14 +261,16 @@ recovery ledger and `observe difs upload` symbolication.
 | **macOS** | `arm64` | macOS 14.0 | Swift 6 bridge (`SwiftGodot 0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + MetricKit |
 | **Android** | `arm64-v8a`, `x86_64` | API 24 (`compileSdk 36`) | Java 17 Godot v2 plugin, `HttpsURLConnection`, POSIX/NDK `libunwind` + JVM + ANR + `ApplicationExitInfo` |
 | **iOS** | `arm64` device & simulator | iOS 17.0 | Swift 6 XCFramework (`SwiftGodot 0.6.0`), `NSURLSession`, `KSCrash 2.6.1` + Watchdog + MetricKit |
+| **Windows** | `x86_64` | Tested on Windows Server 2025 | MinGW-w64, WinHTTP, local stack capture and PE symbols |
 
-> [!WARNING]
-> **Windows `x86_64` is a temporary no-op build.** It registers the same classes and reports
-> success, including `delivery_succeeded`, but discards all telemetry and captures no crashes
-> ([ADR 0011](docs/decisions/0011-temporary-noop-windows-build.md)).
+> [!IMPORTANT]
+> **Upgrading Windows games to 0.3.0 enables delivery.** Review consent, endpoint and
+> collection settings before shipping. Install the Windows export slice with gpm on
+> Linux or macOS. Use the matching Cafecito template and keep its debug companion.
 > For a fresh Windows `--headless --import`, use an editor with the
 > [GDExtension shutdown fix](docs/dependencies.md#windows-editors-ci-only).
 > Upstream Godot `4.7.2-stable` can exit unsuccessfully after completing the scan.
+> See the [Windows support decision](docs/decisions/0014-windows-runtime.md).
 
 Web, Intel macOS, 32-bit architectures (`armeabi-v7a`, `x86`), Linux `arm64`, and
 consoles are **not** release targets. Unsupported targets fail explicitly rather than silently
@@ -328,7 +330,14 @@ standalone symbolication fixture (`scripts/test-crash-symbolication.sh`). macOS 
 coverage; target-device runtime crash smoke remains pending on hosts without those toolchains or
 devices (see [docs/parity-matrix.md](docs/parity-matrix.md)).
 
-To turn those addresses back into function names:
+On Windows, use Observe server and CLI **0.18.1 or later**. Upload each final DLL
+and EXE with its own adjacent `.debug` file before rollout. The SDK release ships
+its companions in `observe-<version>-symbols.tar.gz` under `windows/x86_64/`.
+The engine release provides the matching template companions. Relinking requires
+new matching symbols. Keep them outside the installed addon. See the
+[upload example](skills/observe-godot-diagnose/SKILL.md#windows-debug-symbols).
+
+For a Linux build, split and upload the symbols as follows.
 
 ```bash
 # 1. Split debug symbols out of the shipped binary (.dSYM on Apple, .debug elsewhere).

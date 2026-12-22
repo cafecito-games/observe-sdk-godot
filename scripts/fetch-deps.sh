@@ -70,7 +70,7 @@ normalize_dependency_layout() {
 
 fetch_one() {
     local dep_name="$1"
-    if [[ "${dep_name}" == "godot-windows-candidate" ]]; then
+    if [[ "${dep_name}" == "godot-windows-templates" ]]; then
         # The six archives must qualify together before any pair becomes visible.
         "${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_templates.py" --cache-dir "${CACHE_ROOT}"
         return

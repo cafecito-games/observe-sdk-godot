@@ -41,27 +41,15 @@ def parse_bool_arg(name, default):
 
 
 tests_only = parse_bool_arg("tests_only", False)
-windows_candidate = parse_bool_arg("windows_candidate", False)
-windows_symbols = parse_bool_arg("windows_symbols", False)
-if windows_candidate:
-    if os.environ.get("OBSERVE_RELEASE_VERSION"):
-        print("ERROR: Internal Windows candidates cannot be built as release payloads.")
-        Exit(2)
-    windows_symbols = True
-if windows_symbols:
-    if (
-        tests_only
-        or ARGUMENTS.get("platform") != "windows"
-        or ARGUMENTS.get("arch", "x86_64") != "x86_64"
-        or not parse_bool_arg("use_mingw", True)
-    ):
-        print("ERROR: windows_symbols=yes requires a MinGW Windows x86_64 DLL build.")
+if not tests_only and ARGUMENTS.get("platform") == "windows":
+    if ARGUMENTS.get("arch", "x86_64") != "x86_64" or not parse_bool_arg("use_mingw", True):
+        print("ERROR: Windows DLLs require MinGW x86_64.")
         Exit(2)
     if not parse_bool_arg("debug_symbols", True):
-        print("ERROR: windows_symbols=yes requires debug_symbols=yes.")
+        print("ERROR: Windows symbolication requires debug_symbols=yes.")
         Exit(2)
     if ARGUMENTS.get("target") == "template_release" and ARGUMENTS.get("optimize", "speed_trace") != "speed_trace":
-        print("ERROR: windows_symbols=yes requires optimize=speed_trace for release.")
+        print("ERROR: Windows symbolication requires optimize=speed_trace for release.")
         Exit(2)
     ARGUMENTS["debug_symbols"] = "yes"
 
@@ -193,34 +181,6 @@ def make_variant_objs(env, sources, obj_root, shared=False):
     return objs
 
 
-# The no-op runtime uses its own coordinator and sink and never resolves a spool directory.
-NOOP_EXCLUDED_SOURCES = {
-    "observe_crash_recovery_coordinator.cpp",
-    "observe_delivery_backend_sink.cpp",
-    "observe_spool_directory.cpp",
-}
-
-
-def collect_noop_sources():
-    sources = []
-    for rel_dir in ("src/api", "src/core", "src/noop"):
-        sources.extend(
-            node
-            for node in collect_sources(rel_dir)
-            if os.path.basename(str(node)) not in NOOP_EXCLUDED_SOURCES
-        )
-    # Explicit file attachments still go through validation in the no-op runtime.
-    return sources + [
-        File(os.path.join(REPO_ROOT, "src", "platform", name))
-        for name in (
-            "observe_android_jni.cpp",
-            "observe_fs.cpp",
-            "observe_fs_windows.cpp",
-            "observe_random.cpp",
-        )
-    ]
-
-
 def build_core_libraries(
     base_env,
     build_root,
@@ -283,7 +243,6 @@ def build_core_libraries(
             File(os.path.join(REPO_ROOT, "src", "api", "observe_crash_recovery_coordinator.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_delivery_backend_sink.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_main_thread_dispatcher.cpp")),
-            File(os.path.join(REPO_ROOT, "src", "api", "observe_noop_backend_sink.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_producer_pipeline.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_runtime_hub.cpp")),
             File(os.path.join(REPO_ROOT, "src", "api", "observe_scope_bridge.cpp")),
@@ -316,7 +275,6 @@ def mingw_thread_runtime(env, build_root, shared=False):
 
 
 def build_windows_test_library(env, build_root, sources):
-    env.AppendUnique(CPPDEFINES=["OBSERVE_WINDOWS_TEST_RUNTIME"])
     # Match the Windows DLL's MinGW-w64 POSIX threading model and static runtime.
     prefix = "x86_64-w64-mingw32-"
     env.Replace(
@@ -465,9 +423,7 @@ else:
 
     # Apply pinned Cafecito platform defaults unless explicitly overridden.
     ARGUMENTS["custom_api_file"] = api_file
-    if "debug_symbols" not in ARGUMENTS:
-        # The no-op Windows library captures no crashes, so it has nothing to symbolicate.
-        ARGUMENTS["debug_symbols"] = "no" if ARGUMENTS.get("platform") == "windows" else "yes"
+    ARGUMENTS.setdefault("debug_symbols", "yes")
     if ARGUMENTS.get("target", "template_debug") == "template_release" and "optimize" not in ARGUMENTS:
         ARGUMENTS["optimize"] = "speed_trace"
 
@@ -499,8 +455,6 @@ else:
     # Strip Observe-only keys so godot-cpp does not emit unknown-variable warnings.
     for observe_only_key in (
         "tests_only",
-        "windows_symbols",
-        "windows_candidate",
         "use_asan",
         "use_tsan",
         "use_libunwind",
@@ -523,12 +477,9 @@ else:
     arch = env["arch"]
     target_mode = env["target"]
     sim_suffix = "-simulator" if (plat == "ios" and env.get("ios_simulator", False)) else ""
-    default_build_root = os.path.join(
+    build_root = os.path.join(
         REPO_ROOT, "build", f"{plat}-{arch}{sim_suffix}-{target_mode}"
     )
-    build_root = default_build_root + ("-symbols" if windows_symbols else "")
-    if windows_candidate:
-        build_root = os.path.join(REPO_ROOT, "build", "windows-candidate", target_mode)
     SConsignFile(os.path.join(build_root, ".sconsign.dblite"))
 
     observe_env = env.Clone()
@@ -574,25 +525,16 @@ else:
     elif plat == "android":
         observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id=sha1"])
     elif plat == "windows":
-        if windows_symbols:
-            observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id,--no-insert-timestamp"])
-        if windows_candidate:
-            observe_env.Append(CPPDEFINES=["OBSERVE_WINDOWS_CANDIDATE"])
-            observe_env.AppendUnique(LIBS=["winhttp", "advapi32", "psapi"])
-        else:
-            observe_env.Append(CPPDEFINES=["OBSERVE_NOOP_RUNTIME"])
-        observe_env.AppendUnique(LIBS=["bcrypt"])
+        observe_env.AppendUnique(LINKFLAGS=["-Wl,--build-id,--no-insert-timestamp"])
+        observe_env.AppendUnique(LIBS=["bcrypt", "winhttp", "advapi32", "psapi"])
 
-    is_noop = plat == "windows" and not windows_candidate
-    libs = None
-    if not is_noop:
-        libs = build_core_libraries(
-            observe_env,
-            build_root,
-            include_integrations=True,
-            is_apple=(plat in ("macos", "ios")),
-            is_linux=(plat == "linux"),
-        )
+    libs = build_core_libraries(
+        observe_env,
+        build_root,
+        include_integrations=True,
+        is_apple=(plat in ("macos", "ios")),
+        is_linux=(plat == "linux"),
+    )
 
     api_env = observe_env.Clone()
     api_env.Prepend(CPPPATH=[os.path.join(REPO_ROOT, "src")])
@@ -602,7 +544,7 @@ else:
     obj_root = os.path.join(build_root, "obj")
     api_objs = make_variant_objs(
         api_env,
-        collect_noop_sources() if is_noop else collect_sources("src/api"),
+        collect_sources("src/api"),
         obj_root,
         shared=(plat != "ios"),
     )
@@ -612,7 +554,7 @@ else:
         godot_cpp_nodes = [lib for lib in env.get("LIBS", []) if isinstance(lib, SCons.Node.Node)]
         if godot_cpp_nodes:
             observe_env.Depends(api_objs, godot_cpp_nodes)
-            if libs is not None and libs["integrations"] is not None:
+            if libs["integrations"] is not None:
                 observe_env.Depends(list(libs["integrations"][0].sources), godot_cpp_nodes)
 
     # Explicit test-only target. Keep its entry point and binary out of the SDK and staging.
@@ -638,17 +580,13 @@ else:
     lib_name = "libobserve{}{}".format(env["suffix"], env["SHLIBSUFFIX"])
     bin_path = os.path.join(build_root, "bin", lib_name)
 
-    static_libs = (
-        []
-        if is_noop
-        else [
-            libs["integrations"],
-            libs["transport"],
-            libs["wire"],
-            libs["platform"],
-            libs["core"],
-        ]
-    )
+    static_libs = [
+        libs["integrations"],
+        libs["transport"],
+        libs["wire"],
+        libs["platform"],
+        libs["core"],
+    ]
 
     if plat == "ios":
         # iOS GDExtensions are packaged as static libraries inside an XCFramework.

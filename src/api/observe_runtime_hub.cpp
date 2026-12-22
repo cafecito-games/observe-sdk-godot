@@ -3,7 +3,6 @@
 
 #include "api/observe_runtime_hub.h"
 
-#include "api/observe_noop_backend_sink.h"
 #include "api/observe_span_collector.h"
 #include "platform/observe_android_jni.h"
 #include "platform/observe_apple_bridge.h"
@@ -68,11 +67,7 @@ core::PlatformBridgeRegistration probe_default_platform_bridge(const core::Obser
 }
 
 std::shared_ptr<TelemetryBackendSink> create_default_backend_sink() {
-#if defined(OBSERVE_NOOP_RUNTIME)
-	return create_noop_backend_sink();
-#else
 	return create_delivery_engine_backend_sink();
-#endif
 }
 
 } // namespace

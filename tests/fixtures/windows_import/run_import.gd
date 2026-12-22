@@ -3,7 +3,7 @@
 
 extends SceneTree
 
-const DELIVERY_FRAME_LIMIT := 120
+const DELIVERY_FRAME_LIMIT := 1200
 
 var _failures: int = 0
 var _delivered_ids: Array[String] = []
@@ -62,14 +62,17 @@ func _expect_delivery(result: ObserveCaptureResult, label: String) -> void:
 		await process_frame
 	_check(_delivered_ids.has(event_id), label + " emits delivery_succeeded on the singleton")
 	_check(_failed_ids.is_empty(), "delivery_failed never fires")
+	if _delivered_ids.has(event_id):
+		print("OBSERVE_IMPORT_DELIVERED ", event_id)
 
 
 func _run() -> void:
 	_check(Engine.get_singleton("ObserveSDK") == ObserveSDK, "ObserveSDK singleton registered")
 	var capabilities := ObserveSDK.get_platform_capabilities()
 	_check(capabilities["os_name"] == "windows", "host reports windows")
-	_check(not capabilities["native_http"], "no native HTTP capability")
-	_check(not capabilities["native_crash_capture"], "no crash capture capability")
+	_check(capabilities["native_http"], "native HTTP capability")
+	_check(capabilities["native_crash_capture"], "native crash capture capability")
+	_check(ObserveSDK.get_version_info().get_crash_backend() == "windows_seh", "Windows crash backend")
 
 	_check(ObserveSDK.is_initialized(), "auto-init reports initialized")
 	_check(
@@ -86,7 +89,7 @@ func _run() -> void:
 	# should take the registered singleton's main-thread signal callback.
 	var temporary: Object = ClassDB.instantiate("ObserveSDK")
 	_check(temporary != null and temporary != ObserveSDK, "created temporary SDK instance")
-	await _expect_delivery(ObserveSDK.capture_message("discarded on Windows"), "capture_message")
+	await _expect_delivery(ObserveSDK.capture_message("Windows import check"), "capture_message")
 	if temporary != null and temporary != ObserveSDK:
 		temporary.free()
 
@@ -99,16 +102,16 @@ func _run() -> void:
 	event.add_attachment(attachment)
 	await _expect_delivery(ObserveSDK.capture_event(event), "in-memory attachment without a root")
 
-	var flush := ObserveSDK.flush(1000)
+	var flush := ObserveSDK.flush(5000)
 	if not flush.is_done():
 		await flush.completed
 	_check(flush.get_error_code() == ObserveSDK.ERROR_OK, "flush succeeds")
 
 	var stats := ObserveSDK.get_delivery_stats()
 	_check(stats.get_accepted() >= 1, "stats count the accepted event")
-	_check(stats.get_acknowledged() >= stats.get_accepted(), "stats count it as acknowledged")
+	_check(stats.get_acknowledged() == stats.get_accepted(), "stats count it as acknowledged")
 
-	var shutdown := ObserveSDK.shutdown(1000)
+	var shutdown := ObserveSDK.shutdown(5000)
 	if not shutdown.is_done():
 		await shutdown.completed
 	_check(shutdown.get_error_code() == ObserveSDK.ERROR_OK, "shutdown succeeds")
@@ -123,8 +126,9 @@ func _run() -> void:
 
 	_test_attachments(root)
 
-	for entry in DirAccess.get_directories_at("user://"):
-		_check(not entry.to_lower().contains("observe"), "no SDK directory in user://: " + entry)
-
-	print("OBSERVE_NOOP_RESULT failures=%d" % _failures)
+	var final_shutdown := ObserveSDK.shutdown(5000)
+	if not final_shutdown.is_done():
+		await final_shutdown.completed
+	_check(final_shutdown.get_error_code() == ObserveSDK.ERROR_OK, "explicit shutdown succeeds")
+	print("OBSERVE_IMPORT_GAME failures=%d" % _failures)
 	quit(1 if _failures > 0 else 0)
