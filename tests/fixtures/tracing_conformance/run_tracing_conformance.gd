@@ -49,6 +49,7 @@ func _on_sdk_diagnostic(level: int, message: String) -> void:
 	):
 		_truncation_warnings.append(message)
 	else:
+		print("DIAG ", message.left(120))
 		_unexpected_diagnostics.append({"level": level, "message": message})
 
 

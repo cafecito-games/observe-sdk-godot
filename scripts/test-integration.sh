@@ -374,6 +374,7 @@ EOF
     local target_lib_path="${stage_project}/${manifest_lib_rel}"
     mkdir -p "$(dirname "${target_lib_path}")"
     cp "${resolved_binary}" "${target_lib_path}"
+    "$resolved_godot" --headless --path "$stage_project" --import > "$tmp_dir/godot_import.log" 2>&1 || { echo "error: import failed" >&2; return 1 2>/dev/null || exit 1; }
 
     echo "[godot] running standalone demo/ headless smoke test via ${resolved_godot}"
     local godot_status=0
