@@ -174,6 +174,67 @@ def link(runtime, debug, project, matched):
     return {"size": size, "debug_id":ident}
 
 
+def import_trace(editor, source):
+    import ctypes as c
+    import ctypes.wintypes as w
+    k=c.WinDLL('kernel32',use_last_error=True)
+    p=subprocess.Popen([editor,'--headless','--import'],creationflags=2,cwd=source,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    proc=w.HANDLE(p._handle)
+    modules={}
+    e=c.create_string_buffer(256)
+    def q(a,n=8):
+        return int.from_bytes(e[a:a+n],"little")
+    def label(pc):
+        for base in reversed(sorted(modules)):
+            if 0<=pc-base<modules[base][1]:
+                return f"{modules[base][0]}+{pc-base:x}"
+        return 'unknown'
+    def read(a,n):
+        buf=c.create_string_buffer(n)
+        actual=c.c_size_t()
+        k.ReadProcessMemory(proc,c.c_void_p(a),buf,n,c.byref(actual))
+        return buf.raw[:actual.value]
+    first=True
+    for i in range(120000):
+        if not k.WaitForDebugEvent(c.byref(e),30000):
+            raise OSError(c.get_last_error())
+        code, pid, tid=struct.unpack_from("<III",e)
+        status=0x10002
+        if code in (3,6):
+            base=q(40 if code==3 else 24)
+            name=c.create_unicode_buffer(1024)
+            k.GetFinalPathNameByHandleW(w.HANDLE(q(16)),name,1024,0)
+            pe=read(base,4096)
+            if len(pe)>512:
+                size=struct.unpack_from("<I",pe,struct.unpack_from("<I",pe,60)[0]+80)[0]
+                modules[base]=[Path(name.value).name,size]
+            if q(16):
+                k.CloseHandle(w.HANDLE(q(16)))
+        if code==7 and q(16) in modules:
+            if 'observe' in modules[q(16)][0]:
+                print("Unloaded",modules[q(16)][0])
+            modules[q(16)][0]+=" (unloaded)"
+        if code==1:
+            err=q(16,4)
+            if err==0x80000003 and first:
+                first=False
+            else:
+                status=0x80010001
+                if err==0xc0000005 or not q(168,4):
+                    print("Fault",hex(err),label(q(32)),q(168,4))
+                    th=k.OpenThread(8,False,tid)
+                    ctx=c.create_string_buffer(1300)
+                    struct.pack_into("<I",ctx,48,0x100001)
+                    if k.GetThreadContext(th,c.byref(ctx)):
+                        sp=struct.unpack_from("<Q",ctx,152)[0]
+                        stack=read(sp,min(4096,4096-sp%4096))
+                        print('Module offsets',[(i,label(a[0])) for i,a in enumerate(struct.iter_unpack("<Q",stack)) if label(a[0])!='unknown'][:36])
+                    k.CloseHandle(th)
+        k.ContinueDebugEvent(pid,tid,status)
+        if code==5:
+            print("Traced import exit",q(16,4))
+            return
+
 def native():
     require(sys.platform=="win32", "A native Windows runner is required")
     cache = Path(os.environ.get("OBSERVE_DEPS_CACHE", ROOT / ".cache/deps")).resolve()
@@ -200,6 +261,7 @@ def native():
             game=export/image.name
             shutil.copyfile(image,game)
             shutil.copyfile(dll,export/libs/dll.name)
+            import_trace(editor, source)
             for args in (["--import"],["--export-pack","Windows Desktop",str(export/"game.pck")]):
                 log = root/"import.log"
                 result=subprocess.run([editor,"--headless","--verbose","--log-file",str(log),*args],cwd=source,capture_output=True,timeout=120)
