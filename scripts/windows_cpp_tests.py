@@ -28,6 +28,7 @@ SUITES = (
     "tests/transport/test_delivery_scheduler.cpp",
     "tests/transport/test_flush_tracker.cpp",
     "tests/transport/test_shutdown_policy.cpp",
+    "tests/windows/test_thread_runtime.cpp",
     "tests/wire/test_wire_encoder.cpp",
 )
 

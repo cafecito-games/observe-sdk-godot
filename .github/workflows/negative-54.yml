@@ -58,6 +58,10 @@ jobs:
       - name: Run every selected Windows doctest executable
         run: python scripts/windows_cpp_tests.py build/windows-x86_64-tests/bin
 
-      - name: Check scope stress independently
-        if: always()
-        run: build/windows-x86_64-tests/bin/observe_test_records_scope.exe
+      - name: Repeat threaded tests in fresh processes
+        run: |
+          for attempt in {1..30}; do
+            echo "Repetition $attempt"
+            build/windows-x86_64-tests/bin/observe_test_records_scope.exe
+            build/windows-x86_64-tests/bin/observe_test_thread_runtime.exe
+          done
