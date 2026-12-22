@@ -93,6 +93,7 @@ void set_failure(HttpResponse &response, const HttpRequest &request, const char 
 // The caller may return before a cancelled operation completes. Everything WinHTTP can
 // still reference, including pending read and write buffers, lives here.
 struct RequestState {
+    std::atomic<DWORD> sent_bytes{}, sent_count{}, written{}, async_result{};
 	std::unique_ptr<void, decltype(&CloseHandle)> event{
 		CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
 	std::array<uint8_t, 8192> buffer{};
@@ -107,11 +108,17 @@ struct RequestState {
 			// WinHTTP guarantees this is the final notification for the request.
 			delete state;
 			return;
-		case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+		case WINHTTP_CALLBACK_STATUS_REQUEST_SENT:
+            state->sent_bytes += *static_cast<DWORD *>(info);
+            ++state->sent_count;
+            return;
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            state->async_result = static_cast<WINHTTP_ASYNC_RESULT *>(info)->dwResult;
 			state->error = static_cast<WINHTTP_ASYNC_RESULT *>(info)->dwError;
 			break;
 		case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
 		case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+            if(status == WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE) state->written += *static_cast<DWORD *>(info);
 			state->count = *static_cast<DWORD *>(info);
 			break;
 		case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
@@ -132,7 +139,7 @@ struct RequestState {
 			WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
 			WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE |
 			WINHTTP_CALLBACK_FLAG_DATA_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
-			WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE;
+			WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE | WINHTTP_CALLBACK_STATUS_REQUEST_SENT;
 		return event &&
 			   WinHttpSetOption(handle, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) &&
 			   WinHttpSetStatusCallback(handle, notify, notifications, 0) !=
@@ -367,7 +374,12 @@ public:
 		const Transfer transfer{handle.get(), *pending.release(), cancel_flag, deadline};
 		const DWORD sent = transfer.upload(request.body);
 		if (sent != ERROR_SUCCESS) {
-			return fail("send", sent);
+			WINHTTP_REQUEST_TIMES times{};
+            DWORD bytes=sizeof times;
+            auto ok=WinHttpQueryOption(handle.get(),WINHTTP_OPTION_REQUEST_TIMES,&times,&bytes);
+            auto &st=transfer.state;
+            fprintf(stderr,"ERROR %lu req_sent=%lu calls=%lu written=%lu result=%lu times=%d end=%llu\n",sent,st.sent_bytes.load(),st.sent_count.load(),st.written.load(),st.async_result.load(),ok,times.rgullTimes[WinHttpSendRequestEnd]);
+            return fail("send", sent);
 		}
 		response.request_transmitted = true;
 		const DWORD received =
