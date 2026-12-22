@@ -166,6 +166,24 @@ discovery is either cancelled with the evidence preserved, or completes and stag
 Assert only the invariant that holds either way - nothing is acknowledged and no raw artifact is
 deleted - rather than pinning one resolution.
 
+### Windows PE image snapshots
+
+Run `task test:windows:images` on Linux with MinGW-w64 x86_64. It links a fixture, splits
+DWARF and strips the runtime, then compares all three GUIDs with GNU objdump. Transfer
+`build/windows-images/` intact to a Windows checkout and run
+`bash scripts/test-windows-images.sh` from Git Bash. CI exercises both steps. The probe loads
+the stripped DLL, locates its exported function, checks the basename, and holds a snapshot
+through unload. It must see a new generation without the old mapping.
+
+The monitor is an internal primitive for the crash backend. Start it on a healthy thread
+before arming capture and stop it after disarming and draining callbacks. The
+[loader notification](https://learn.microsoft.com/windows/win32/devnotes/ldrdllnotification)
+only invalidates the generation. A healthy thread refreshes it. A fatal reader acquires one
+lease and rechecks `current()` after walking. Omit the optional stack if the lease is missing
+or stale. The healthy owner can query `pe_image_refresh_failures()` for exhausted slots and
+failed scans. Portable cases in `task test:sanitizers` check malformed files and concurrent
+readers independently of the native probe.
+
 ## 5. Concurrency and race testing
 
 Stress concurrent producers, scope mutations, span activation, queue pressure, backgrounding,

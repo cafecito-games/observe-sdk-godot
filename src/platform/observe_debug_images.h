@@ -17,6 +17,9 @@ namespace observe::platform {
 
 inline constexpr std::size_t kDefaultMaxDebugImages = 1024U;
 
+// Formats the little-endian Windows GUID fields shared by PE and ELF debug IDs.
+[[nodiscard]] std::string format_windows_guid(std::span<const uint8_t, 16> bytes);
+
 // Converts a raw ELF NT_GNU_BUILD_ID descriptor into a canonical 36-character lowercase
 // hyphenated UUID matching Observe's ELF debug-ID rule:
 // - Rejects build IDs shorter than 16 bytes (never zero-pads).
@@ -40,6 +43,7 @@ format_elf_build_id_to_debug_uuid(std::span<const uint8_t> build_id);
 [[nodiscard]] std::optional<std::string> normalize_debug_uuid(std::string_view input);
 
 // Enumerates loaded binary debug images in the current process for native frame symbolication.
+// - Windows: copies the active PE snapshot. Empty when stopped or invalidated.
 // - Apple targets: queries dyld headers, LC_UUID, and __TEXT segment bounds (`type = "macho"`).
 // - Linux/Android targets: queries dl_iterate_phdr, lowest PT_LOAD span, and NT_GNU_BUILD_ID
 //   (`type = "elf"`).
