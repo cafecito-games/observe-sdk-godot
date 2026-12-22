@@ -192,6 +192,7 @@ NOOP_EXCLUDED_SOURCES = {
     "observe_crash_recovery_coordinator.cpp",
     "observe_delivery_backend_sink.cpp",
     "observe_recovery_ledger.cpp",
+    "observe_spool_directory.cpp",
 }
 
 
@@ -594,6 +595,26 @@ else:
             observe_env.Depends(api_objs, godot_cpp_nodes)
             if libs is not None and libs["integrations"] is not None:
                 observe_env.Depends(list(libs["integrations"][0].sources), godot_cpp_nodes)
+
+    # Explicit test-only target. Keep its entry point and binary out of the SDK and staging.
+    if "spool_probe" in COMMAND_LINE_TARGETS and plat in ("linux", "windows"):
+        probe_env = api_env.Clone()
+        probe_root = os.path.join(build_root, "probe")
+        probe_sources = [
+            File("tests/fixtures/spool_paths/probe.cpp"),
+            File("src/api/observe_spool_directory.cpp"),
+            File("src/api/observe_variant_convert.cpp"),
+            File("src/core/observe_ids.cpp"),
+            File("src/platform/observe_fs.cpp"),
+            File("src/platform/observe_fs_windows.cpp" if plat == "windows" else "src/platform/observe_fs_posix.cpp"),
+            File("src/platform/observe_random.cpp"),
+            File("src/transport/observe_spool.cpp"),
+        ]
+        probe_objs = make_variant_objs(probe_env, probe_sources, os.path.join(probe_root, "obj"), shared=True)
+        if plat == "windows":
+            probe_objs.extend(mingw_thread_runtime(probe_env, probe_root, shared=True))
+        probe_env.Depends(probe_objs, godot_cpp_nodes)
+        Alias("spool_probe", probe_env.SharedLibrary(os.path.join(probe_root, "libspool_probe"), probe_objs))
 
     lib_name = "libobserve{}{}".format(env["suffix"], env["SHLIBSUFFIX"])
     bin_path = os.path.join(build_root, "bin", lib_name)
