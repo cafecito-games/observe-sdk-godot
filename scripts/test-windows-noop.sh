@@ -59,8 +59,7 @@ run_godot() {
 # generated cache on the second launch. A failed import must stop the test.
 # Markers come from tests/fixtures/windows_noop/addons/observe_import_check/import_check.gd:27
 # and tests/fixtures/windows_noop/run_noop.gd:129.
-run_godot "${CAFECITO_EDITOR}" "first import" "OBSERVE_IMPORT_OK" --import
-run_godot "${CAFECITO_EDITOR}" "second import" "OBSERVE_IMPORT_OK" --import
+"${SCRIPT_DIR}/run-python.sh" "${SCRIPT_DIR}/windows_editor_import.py" "${CAFECITO_EDITOR}" "${project}"
 run_godot "${CAFECITO_EDITOR}" "no-op game" "OBSERVE_NOOP_RESULT failures=0" --script run_noop.gd
 
 # Upstream 4.7.2 has godotengine/godot#111645. Keep its game coverage using

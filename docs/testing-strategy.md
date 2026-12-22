@@ -109,6 +109,13 @@ a `.godot` directory. Both imports must confirm registration, leave editor initi
 disabled and exit successfully. Run the same game in upstream `4.7.2-stable` using the
 generated extension list. Only the Cafecito editor qualifies first imports.
 
+Before loading the addon, run the same editor on a separate empty project.
+The pinned build can report missing `LightmapGIEditorPlugin` and
+`OccluderInstance3DEditorPlugin` from `get_api_type` in `core/object/class_db.cpp:372`.
+Each message is acceptable once per import only if the empty project produced
+that exact message and location. Other errors, failed exits or missing markers
+fail qualification. Game launches permit no such errors.
+
 ### Windows export template qualification
 
 On Linux, run `task test:windows:templates` twice. The first run checks the
