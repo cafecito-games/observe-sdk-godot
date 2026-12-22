@@ -38,8 +38,10 @@ template <typename Operation> FileResult retry_sharing(Operation operation) {
 	using namespace std::chrono;
 	const auto deadline = steady_clock::now() + milliseconds(200);
 	for (;;) {
-		auto result = operation();
-		if (result.status.code != ErrorCode::TimedOut || steady_clock::now() >= deadline) {
+		bool retry_denied = false;
+		auto result = operation(retry_denied);
+		if ((!retry_denied && result.status.code != ErrorCode::TimedOut) ||
+			steady_clock::now() >= deadline) {
 			return result;
 		}
 		std::this_thread::sleep_for(milliseconds(10));
@@ -47,7 +49,7 @@ template <typename Operation> FileResult retry_sharing(Operation operation) {
 }
 
 template <typename Operation> FileResult retry(const char *name, Operation operation) {
-	return retry_sharing([&] { return operation() ? FileResult{} : failure(name); });
+	return retry_sharing([&](bool &) { return operation() ? FileResult{} : failure(name); });
 }
 
 // Keep the SID, ACL and absolute security descriptor alive for the entire creation call.
@@ -380,7 +382,7 @@ FileResult move_file(const Directory &dir, const Path &name, const FileInfo &exp
 	const Path source = dir.path / name;
 	const Path target = destination.path / new_name;
 	if (original) {
-		return retry_sharing([&] {
+		return retry_sharing([&](bool &retry_denied) {
 			const auto check = verify_target(destination, new_name, *original);
 			if (!check.ok()) {
 				return check;
@@ -399,8 +401,14 @@ FileResult move_file(const Directory &dir, const Path &name, const FileInfo &exp
 			}
 			const DWORD flags =
 				MOVEFILE_WRITE_THROUGH | (original->regular ? MOVEFILE_REPLACE_EXISTING : 0);
-			return ::MoveFileExW(source.c_str(), target.c_str(), flags) ? FileResult{}
-																		: failure("replace");
+			if (::MoveFileExW(source.c_str(), target.c_str(), flags)) {
+				return FileResult{};
+			}
+			// Windows can report access denied instead of a sharing violation when a reader
+			// holds the old destination. Retain the actual error if the deadline expires.
+			const auto error = ::GetLastError();
+			retry_denied = original->regular && error == ERROR_ACCESS_DENIED;
+			return failure("replace", error);
 		});
 	}
 	Handle file;

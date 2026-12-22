@@ -499,6 +499,13 @@ TEST_CASE("Windows sharing retries succeed after release and exhaust with commit
 	FileInfo info;
 	REQUIRE(dir.inspect("locked", info).ok());
 	REQUIRE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY));
+	const auto denied_start = std::chrono::steady_clock::now();
+	result = dir.write("locked", {});
+	CHECK_FALSE(result.ok());
+	CHECK_FALSE(result.committed);
+	CHECK_FALSE(result.missing);
+	CHECK(std::chrono::steady_clock::now() - denied_start < 5s);
+	CHECK(fs::file_size(path) == payload.size());
 	result = dir.remove("locked", info);
 	CHECK_FALSE(result.ok());
 	CHECK_FALSE(result.missing);
