@@ -72,6 +72,16 @@ tasks:
     cmds:
       - ./scripts/test-windows-symbols.sh
 
+  integration:windows:crash-recovery:
+    desc: Run both staged Windows exports with offline and lost-response recovery on native Windows
+    cmds:
+      - bash scripts/test-windows-qualification.sh recovery
+
+  integration:windows:symbolication:
+    desc: Check a controlled inline chain and an isolated wrong-symbol project on native Windows
+    cmds:
+      - bash scripts/test-windows-qualification.sh inline
+
   integration:windows:difs:
     desc: Upload both Windows symbol pairs to an isolated project using the pinned Linux CLI
     deps: [test:windows:symbols]

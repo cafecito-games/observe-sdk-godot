@@ -25,7 +25,7 @@ concurrency:
 env:
   OBSERVE_RELEASE_VERSION: ${{ inputs.release_version }}
   GODOT_VERSION: v4.7.2-20261128.1
-  OBSERVE_VERSION: v0.18.0
+  OBSERVE_VERSION: v0.18.1
   GPM_VERSION: 0.6.1
   ANDROID_COMPILE_SDK: "36"
   ANDROID_BUILD_TOOLS_VERSION: 36.1.0
@@ -217,6 +217,7 @@ jobs:
         run: |
           python3 tests/scripts/test_windows_cpp_tests.py
           python3 tests/scripts/test_windows_editor_import.py
+          python3 tests/scripts/test_windows_recovery_query.py
 
       - name: Install MinGW-w64 cross-compiler
         run: |
@@ -807,6 +808,72 @@ jobs:
           path: build/hooks
       - name: Compare paired native fault dispositions and validate crash evidence
         run: ./scripts/test-windows-hooks.sh
+
+  windows-full-build:
+    name: Windows Full Candidate Build
+    if: ${{ !inputs.release_version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install MinGW tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends scons g++-mingw-w64-x86-64-posix
+      - name: Fingerprint the Windows symbol toolchain
+        id: tools
+        run: |
+          key="$({ x86_64-w64-mingw32-g++ --version; x86_64-w64-mingw32-ld --version; scons --version; } | sha256sum | cut -d' ' -f1)"
+          echo "key=${key}" >> "${GITHUB_OUTPUT}"
+      - name: Cache full candidate objects
+        uses: actions/cache@v4
+        with:
+          path: .cache/scons/windows-full-candidate
+          key: windows-full-candidate-${{ steps.tools.outputs.key }}-${{ hashFiles('SConstruct', 'scripts/deps-manifest.json', 'src/**') }}
+          restore-keys: |
+            windows-full-candidate-${{ steps.tools.outputs.key }}-
+      - name: Build isolated Windows exports and verify their companions
+        env:
+          OBSERVE_SCONS_CACHE: .cache/scons/windows-full-candidate
+        run: ./scripts/stage-windows-candidate.sh
+      - name: Build the controlled inline fixture
+        run: ./scripts/run-python.sh scripts/test_windows_inline.py --stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-full-candidate
+          path: |
+            build/windows-proof
+            build/windows-inline
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-live-export:
+    name: Windows Export Recovery and Symbolication
+    runs-on: windows-2025
+    needs: [windows-full-build, windows-template-candidate, windows-hooks]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-template-candidate
+          path: build/engines
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-full-candidate
+          path: build
+      - name: Check the inline chain and wrong-symbol control
+        run: bash scripts/test-windows-qualification.sh inline
+      - name: Recover and symbolicate real debug and release exports
+        run: bash scripts/test-windows-qualification.sh recovery
 
   windows-noop-build:
     name: Windows No-Op Build (${{ matrix.build_variant }})
