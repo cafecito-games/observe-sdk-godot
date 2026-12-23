@@ -49,6 +49,15 @@ with the pinned Android build template, and inspects the compiled manifests and 
 `org.godotengine.plugin.v2.ObserveAndroidPlugin` to that class, and the matching Observe native
 library for both supported ABIs. A disabled-plugin control export must show both indicators absent.
 
+For the runtime check, install the generated base, asset and ABI splits together on a clean
+emulator. Godot opens the GDExtension through the native linker. The plugin must also load that
+same library through its Java class loader so Android can resolve JNI methods. Verify that
+`ObserveSDK.initialize()` succeeds, `get_version_info().get_platform_bridge()` returns
+`android_jni` and `get_platform_capabilities()["native_http"]` is true. With a local test
+receiver, capture a message, match its event ID to both the received envelope and
+`delivery_succeeded`, and require a successful bounded flush. Also run the debug APK with its
+debug native library. Keep any test endpoint and network policy confined to the fixture.
+
 ### Live Observe black-box tests
 
 Start a pinned Observe server, configure a project, run a standalone fixture game, flush, then query
