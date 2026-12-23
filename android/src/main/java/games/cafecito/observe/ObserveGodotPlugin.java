@@ -5,6 +5,7 @@ package games.cafecito.observe;
 
 import android.app.Activity;
 import android.content.Context;
+import android.util.Log;
 import android.view.View;
 import games.cafecito.observe.ObserveExitInfoCollector.ProcessStateSummary;
 import games.cafecito.observe.ObserveRecoveryArtifact.FrozenSession;
@@ -66,7 +67,7 @@ public final class ObserveGodotPlugin extends GodotPlugin {
     private final AtomicReference<File> recoveryDirectory = new AtomicReference<>(null);
     private final Object anrWatchdogLock = new Object();
     private final AtomicReference<ObserveAnrWatchdog> anrWatchdog = new AtomicReference<>(null);
-    private final AtomicBoolean nativeBridgeAvailable = new AtomicBoolean(true);
+    private final AtomicBoolean nativeBridgeAvailable = new AtomicBoolean(false);
     private final AtomicBoolean bridgeRegistered = new AtomicBoolean(false);
     private final AtomicBoolean anrDetectionEnabled = new AtomicBoolean(true);
     private final AtomicBoolean anrAttachThreadDump = new AtomicBoolean(false);
@@ -102,6 +103,11 @@ public final class ObserveGodotPlugin extends GodotPlugin {
             lifecycleState.set(LifecycleState.CREATED);
         }
 
+        // Recovery collection can notify native code before the first lifecycle event.
+        nativeBridgeAvailable.set(ObserveNativeLibrary.load());
+        if (!nativeBridgeAvailable.get()) {
+            Log.w(ObserveAndroidCapabilities.PLUGIN_NAME, "Observe native library unavailable");
+        }
         var context = resolveContext(activity);
         var metadata = ObserveAndroidMetadata.collect(context);
         cachedMetadata.set(metadata);
